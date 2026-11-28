@@ -40,7 +40,7 @@ use crate::resolve_installation_id;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
 
-const GENERATOR_MODEL: &str = "gpt-5.4";
+const GENERATOR_MODEL: &str = "gpt-6-luna";
 const TRANSCRIPT_CHARS: usize = 12_000;
 const ITEM_CHARS: usize = 1_200;
 const INSTRUCTIONS: &str = "You generate the exact follow-up prompt Codex should send to itself next.\n\nReturn JSON matching the schema.\n\nRequirements:\n- Write one strong, concrete prompt in `prompt`.\n- Ground it in the recent session context and visible progress.\n- For `steps`, continue the current thread with the most valuable next work.\n- For `idea`, finish obvious follow-up work first; only branch into a new improvement if the current thread appears complete.\n- For `goal`, write only the next persisted /goal objective Codex should pursue after the completed goal, without the /goal prefix.\n- When review cadence is enabled, start with `Review:` and ask Codex to reassess the available reasoning summaries, tool trace, whether it is on track, what code search or extra context would help, and whether to pivot or continue.\n- Sound like an internal continuation prompt for Codex, not an explanation to a human.\n- Keep it concise but specific enough to produce a high-quality next turn.";

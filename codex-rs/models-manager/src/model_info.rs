@@ -24,13 +24,17 @@ pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig)
     if matches!(
         model.slug.as_str(),
         "gpt-6.2-sol"
+            | "gpt-6.2-astra"
             | "gpt-6.2-terra"
             | "gpt-6.1-sol"
             | "gpt-6.1-terra"
+            | "gpt-6-astra"
             | "gpt-6-sol"
+            | "gpt-6-luna"
             | "gpt-5.6-sol"
             | "gpt-5.6-terra"
             | "gpt-5.6-luna"
+            | "gpt-5.5"
     ) && let Ok(catalog) = crate::bundled_models_response()
         && let Some(bundled) = catalog
             .models

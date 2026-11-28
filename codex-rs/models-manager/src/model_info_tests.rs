@@ -10,6 +10,7 @@ use codex_protocol::openai_models::ConfirmationPolicies;
 use codex_protocol::openai_models::GranularApprovalMessages;
 use codex_protocol::openai_models::GuardianV2ModelConfig;
 use codex_protocol::openai_models::ModelTokenBudgetConfig;
+use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::MultiAgentMessages;
 use codex_protocol::openai_models::MultiAgentModeMessages;
 use codex_protocol::openai_models::MultiAgentRoleMessages;
@@ -27,28 +28,66 @@ fn config_with_personality(personality: Option<Personality>) -> ModelsManagerCon
 }
 
 #[test]
-fn sol_catalog_refresh_preserves_concise_prompt_and_other_messages() {
-    let mut model = crate::bundled_models_response()
-        .unwrap()
-        .models
+fn catalog_refresh_preserves_concise_prompt_for_every_listed_model() {
+    let models = crate::bundled_models_response().unwrap().models;
+    let concise = models
+        .iter()
+        .find(|model| model.slug == "gpt-6.2-sol")
+        .and_then(|model| model.model_messages.as_ref())
+        .and_then(|messages| messages.instructions_template.clone());
+
+    for mut model in models
         .into_iter()
-        .find(|model| model.slug == "gpt-6.1-sol")
-        .unwrap();
-    let expected = model.model_messages.clone();
-    model.model_messages.as_mut().unwrap().instructions_template =
-        Some("Backend verbose prompt".into());
+        .filter(|model| model.visibility == ModelVisibility::List)
+    {
+        let expected = model.model_messages.clone();
+        assert_eq!(
+            expected
+                .as_ref()
+                .and_then(|messages| messages.instructions_template.clone()),
+            concise,
+            "{}",
+            model.slug
+        );
+        model
+            .model_messages
+            .get_or_insert_default()
+            .instructions_template = Some("Backend verbose prompt".into());
 
-    let refreshed = with_config_overrides(model.clone(), &ModelsManagerConfig::default());
-    assert_eq!(refreshed.model_messages, expected);
+        let refreshed = with_config_overrides(model.clone(), &ModelsManagerConfig::default());
+        assert_eq!(refreshed.model_messages, expected, "{}", model.slug);
 
-    let config = ModelsManagerConfig {
-        base_instructions: Some("User instructions".to_string()),
-        ..Default::default()
+        let config = ModelsManagerConfig {
+            base_instructions: Some("User instructions".to_string()),
+            ..Default::default()
+        };
+        let overridden = with_config_overrides(model, &config);
+        let mut expected = expected.unwrap();
+        expected.instructions_template = config.base_instructions.map(Into::into);
+        assert_eq!(overridden.model_messages, Some(expected));
+    }
+}
+
+#[test]
+fn client_version_is_new_enough_for_every_bundled_model() {
+    // Model discovery rejects or hides models that need a newer client than we report.
+    let parse = |version: &str| -> Vec<u32> {
+        version
+            .split('.')
+            .map(|part| part.parse().unwrap())
+            .collect()
     };
-    let overridden = with_config_overrides(model, &config);
-    let mut expected = expected.unwrap();
-    expected.instructions_template = config.base_instructions.map(Into::into);
-    assert_eq!(overridden.model_messages, Some(expected));
+    let client = parse(&crate::client_version_to_whole());
+    let catalog: serde_json::Value = serde_json::from_str(include_str!("../models.json")).unwrap();
+
+    for model in catalog["models"].as_array().unwrap() {
+        let minimum = model["minimal_client_version"].as_str().unwrap();
+        assert!(
+            client >= parse(minimum),
+            "{} needs client {minimum}; raise the workspace version",
+            model["slug"]
+        );
+    }
 }
 
 #[test]

@@ -86,15 +86,16 @@ prompt for GPT-6.1 Sol and keeps the model's code-mode tool settings.
 Switches within one provider preserve its active endpoint and headers. Gateway
 model slugs select their provider unless a provider is explicitly pinned.
 
-Catalog refreshes preserve the bundled concise base prompt for GPT-6.1 Sol,
-GPT-6 Sol, and the GPT-5.6 Sol/Terra/Luna models while retaining refreshed tool,
-approval, and collaboration messages. A top-level `model_instructions_file`
+Every model listed in the picker ships with the concise Infinity base prompt.
+Catalog refreshes preserve it while retaining refreshed tool, approval, and
+collaboration messages. A top-level `model_instructions_file`
 can override the base prompt with your own instructions.
 
 Production releases use an Infinity version suffix, for example
-`0.159.3-infinity.1`, with the current upstream release version. The numeric
+`0.172.0-infinity.1`, with the current upstream release version. The numeric
 version is sent to model discovery; retaining an old fork version can hide
-models that are available in the current upstream client.
+models that are available in the current upstream client. Raise it as part of every
+upstream merge, to at least the highest `minimal_client_version` in the bundled catalog.
 
 Keep the upstream `codex` executable and the fork `codex-infinity` executable
 separate. Install the fork as a complete release package and point shell
