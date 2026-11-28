@@ -86,6 +86,7 @@ fn turn_diff_notifications_render_only_changes() -> anyhow::Result<()> {
         emit_final_message_on_shutdown: false,
         last_total_token_usage: None,
         last_turn_diff: String::new(),
+        stream_command_output_directly: false,
     };
     let first = "@@ -1 +1 @@\n-value=1\n+value=2";
     let changed = "@@ -1 +1 @@\n-value=1\n+value=3";

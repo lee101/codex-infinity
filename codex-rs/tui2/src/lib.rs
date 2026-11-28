@@ -24,10 +24,10 @@ use codex_core::config::load_config_as_toml_with_cli_overrides;
 use codex_core::config::resolve_oss_provider;
 use codex_core::config::set_project_trust_level;
 use codex_core::find_thread_path_by_id_str;
-use codex_git_utils::resolve_root_git_project_for_trust;
 use codex_core::get_platform_sandbox;
 use codex_core::protocol::AskForApproval;
 use codex_core::terminal::Multiplexer;
+use codex_git_utils::resolve_root_git_project_for_trust;
 use codex_protocol::config_types::AltScreenMode;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::TrustLevel;
@@ -432,7 +432,8 @@ async fn run_ratatui_app(
             .unwrap_or_else(|| initial_config.cwd.clone());
         match set_project_trust_level(&initial_config.codex_home, &target, TrustLevel::Trusted) {
             Ok(()) => {
-                initial_config = load_config_or_exit(cli_kv_overrides.clone(), overrides.clone()).await;
+                initial_config =
+                    load_config_or_exit(cli_kv_overrides.clone(), overrides.clone()).await;
             }
             Err(err) => {
                 warn!(

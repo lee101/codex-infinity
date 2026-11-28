@@ -235,10 +235,7 @@ impl ToolExecutor<ToolInvocation> for McpHandler {
         )
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -316,7 +313,7 @@ impl McpHandler {
             Arc::clone(&session),
             &step_context,
             &cancellation_token,
-            call_id.clone(),
+            &call_id,
             originating_call,
             &self.definition.tool_info,
             prepared_mcp_call,
@@ -433,7 +430,7 @@ impl CoreToolRuntime for McpHandler {
             return;
         }
 
-        let result = result.code_mode_result(&invocation.payload);
+        let result = result.code_mode_result(&invocation.payload).into_json();
         let Some(content) = result.get("content").and_then(Value::as_array) else {
             return;
         };
@@ -594,7 +591,7 @@ impl CoreToolRuntime for McpHandler {
         Some(PostToolUsePayload {
             tool_cwd: result.post_tool_use_cwd(),
             tool_name: self.hook_tool_name(),
-            tool_use_id: invocation.call_id.clone(),
+            tool_use_id: invocation.call_id.to_string(),
             tool_input: result.post_tool_use_input(&invocation.payload)?,
             tool_response,
         })
@@ -745,7 +742,7 @@ mod tests {
                 turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-mcp-pre".to_string(),
+                call_id: "call-mcp-pre".into(),
                 tool_name: codex_tools::ToolName::namespaced("memory", "create_entities"),
                 source: ToolCallSource::Direct,
                 payload,
@@ -781,7 +778,7 @@ mod tests {
                 turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-mcp-pre-builtin-like".to_string(),
+                call_id: "call-mcp-pre-builtin-like".into(),
                 tool_name: codex_tools::ToolName::namespaced("mcp__foo", "exec_command"),
                 source: ToolCallSource::Direct,
                 payload,
@@ -813,7 +810,7 @@ mod tests {
                     turn,
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
                     tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                    call_id: "call-mcp-rewrite-builtin-like".to_string(),
+                    call_id: "call-mcp-rewrite-builtin-like".into(),
                     tool_name: codex_tools::ToolName::namespaced("mcp__foo", "exec_command"),
                     source: ToolCallSource::Direct,
                     payload,
@@ -877,7 +874,7 @@ mod tests {
             turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-            call_id: "call-mcp-post".to_string(),
+            call_id: "call-mcp-post".into(),
             tool_name: codex_tools::ToolName::namespaced("filesystem", "read_file"),
             source: ToolCallSource::Direct,
             payload,

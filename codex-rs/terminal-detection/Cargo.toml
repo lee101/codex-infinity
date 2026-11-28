@@ -12,6 +12,7 @@ path = "src/lib.rs"
 workspace = true
 
 [dependencies]
+supports-color = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

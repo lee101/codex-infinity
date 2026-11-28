@@ -145,8 +145,7 @@ pub(super) fn sync(composer: &mut ChatComposer) {
                                 .push(LocalImageAttachment { placeholder, path });
                         }
                         RegisterPayload::Paste(pasted) => {
-                            let placeholder =
-                                composer.next_large_paste_placeholder(&pasted);
+                            let placeholder = composer.next_large_paste_placeholder(&pasted);
                             composer
                                 .draft
                                 .textarea

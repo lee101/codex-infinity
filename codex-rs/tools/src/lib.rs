@@ -1,8 +1,8 @@
 //! Shared tool definitions and Responses API tool primitives that can live
 //! outside `codex-core`.
 
-mod chat_tools;
 mod catalog_tool_message;
+mod chat_tools;
 mod code_mode;
 mod dynamic_tool;
 mod function_call_error;
@@ -25,13 +25,14 @@ mod tool_payload;
 mod tool_search;
 mod tool_spec;
 
-pub use chat_tools::create_tools_json_for_chat_completions_api;
 pub use catalog_tool_message::with_catalog_tool_message;
+pub use chat_tools::create_tools_json_for_chat_completions_api;
 pub use code_mode::augment_tool_spec_for_code_mode;
 pub use code_mode::code_mode_name_for_tool_name;
 pub use code_mode::collect_code_mode_exec_prompt_tool_definitions;
 pub use code_mode::collect_code_mode_tool_definitions;
 pub use code_mode::tool_spec_to_code_mode_tool_definition;
+pub use codex_code_mode::CodeModeToolResult;
 pub use codex_protocol::ToolName;
 pub use dynamic_tool::parse_dynamic_tool;
 pub use function_call_error::FunctionCallError;
@@ -58,9 +59,7 @@ pub use request_plugin_install::REQUEST_PLUGIN_INSTALL_PERSIST_KEY;
 pub use request_plugin_install::RequestPluginInstallArgs;
 pub use request_plugin_install::RequestPluginInstallMeta;
 pub use request_plugin_install::RequestPluginInstallResult;
-pub use request_plugin_install::all_requested_connectors_picked_up;
 pub use request_plugin_install::build_request_plugin_install_elicitation_request;
-pub use request_plugin_install::verified_connector_install_completed;
 pub use response_history::retain_tail_from_last_n_user_messages;
 pub use response_history::truncate_assistant_output_text_to_token_budget;
 pub use responses_api::FreeformTool;
@@ -87,6 +86,7 @@ pub use tool_call::TurnItemEmitter;
 pub use tool_config::ToolEnvironmentMode;
 pub use tool_config::request_user_input_available_modes;
 pub use tool_definition::ToolDefinition;
+pub use tool_discovery::DiscoverableConnectorInfo;
 pub use tool_discovery::DiscoverablePluginInfo;
 pub use tool_discovery::DiscoverableTool;
 pub use tool_discovery::DiscoverableToolAction;
@@ -100,10 +100,12 @@ pub use tool_discovery::TOOL_SEARCH_TOOL_NAME;
 pub use tool_discovery::ToolSearchSourceInfo;
 pub use tool_discovery::collect_request_plugin_install_entries;
 pub use tool_discovery::filter_request_plugin_install_discoverable_tools_for_client;
+pub use tool_executor::BorrowedToolCall;
 pub use tool_executor::ToolExecutor;
 pub use tool_executor::ToolExecutorFuture;
 pub use tool_executor::ToolExposure;
 pub use tool_executor::ToolExposures;
+pub use tool_executor::ToolInput;
 pub use tool_output::JsonToolOutput;
 pub use tool_output::ToolOutput;
 pub use tool_payload::ToolPayload;

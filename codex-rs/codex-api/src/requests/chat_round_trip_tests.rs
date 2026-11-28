@@ -47,6 +47,7 @@ async fn custom_tools_round_trip_through_request_stream_and_history() {
     assert_eq!(
         call,
         ResponseItem::CustomToolCall {
+            encrypted_content: None,
             id: None,
             status: None,
             call_id: "call-1".into(),
@@ -85,6 +86,8 @@ fn namespaced_functions_restore_and_invalid_custom_input_fails() {
     assert_eq!(
         restore_tool_call(&mapping, "cloud__launch".into(), "{}".into(), "c".into()).unwrap(),
         ResponseItem::FunctionCall {
+            encrypted_content: None,
+            status: None,
             id: None,
             name: "launch".into(),
             namespace: Some("cloud".into()),

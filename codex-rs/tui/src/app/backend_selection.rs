@@ -514,13 +514,15 @@ impl App {
         self.detach_current_thread_for_navigation(outgoing_session, Some(thread_id))
             .await;
         let destination = backends.session_at_mut(destination_slot);
-        self.store_active_thread_receiver().await;
+        self.save_active_thread_state().await;
         self.clear_active_thread().await;
         self.agents_overview.search_matches.clear();
         self.agents_overview.pending_usage = None;
         self.reset_agents_overview_usage_for_backend_switch();
         self.agents_overview.usage_disabled = false;
-        self.app_event_tx = AppEventSender::new(self.app_event_tx.app_event_tx.clone());
+        self.app_event_tx = self
+            .app_event_tx
+            .new_scope(self.app_event_tx.app_event_tx.clone());
         self.app_server_backend_id = Some(destination.backend_id());
         self.app_server_target = target;
         self.refresh_transcript_document_links();
@@ -542,7 +544,7 @@ impl App {
         self.file_search.on_user_query(String::new());
         self.bind_backend_workspace(destination, cwd);
         self.model_catalog = Arc::new(
-            ModelCatalog::new(bootstrap.available_models)
+            ModelCatalog::new(bootstrap.available_models, bootstrap.catalog_provider)
                 .for_backend(destination.backend_id(), &mut self.provider_writes)
                 .with_collaboration_modes(bootstrap.collaboration_modes),
         );
@@ -630,7 +632,10 @@ impl App {
             };
             let destination = backends.session_at_mut(destination_slot);
             self.cancel_cloud_inventory_refresh(destination).await;
-            let bootstrap = match destination.bootstrap(&settings.config).await {
+            let bootstrap = match self
+                .wait_for_opening_task(tui, destination.bootstrap(&settings.config))
+                .await
+            {
                 Ok(bootstrap) => bootstrap,
                 Err(error) => {
                     let message = format!("Failed to prepare the conversation: {error}");
@@ -663,7 +668,7 @@ impl App {
                     tui,
                     destination,
                     prepared,
-                    /*switched_backend*/ true,
+                    super::session_lifecycle::ResumeOrigin::BackendSwitch,
                 )
                 .await?;
             tui.frame_requester().schedule_frame();

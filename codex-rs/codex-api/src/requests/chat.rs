@@ -297,6 +297,8 @@ mod tests {
     fn builds_deepseek_thinking_request() {
         let input = vec![
             ResponseItem::Message {
+                encrypted_content: None,
+                status: None,
                 id: None,
                 role: "developer".into(),
                 content: vec![ContentItem::InputText {
@@ -306,6 +308,8 @@ mod tests {
                 internal_chat_message_metadata_passthrough: None,
             },
             ResponseItem::Message {
+                encrypted_content: None,
+                status: None,
                 id: None,
                 role: "user".into(),
                 content: vec![ContentItem::InputText {

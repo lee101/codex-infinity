@@ -353,7 +353,10 @@ mod tests {
             family.apply_patch_tool_type,
             Some(ApplyPatchToolType::Freeform)
         );
-        assert_eq!(family.default_reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            family.default_reasoning_effort,
+            Some(ReasoningEffort::Medium)
+        );
         assert_eq!(family.default_verbosity, Some(Verbosity::Low));
         assert_eq!(family.supports_parallel_tool_calls, true);
         assert_eq!(family.support_verbosity, true);
@@ -370,7 +373,10 @@ mod tests {
             family.apply_patch_tool_type,
             Some(ApplyPatchToolType::Freeform)
         );
-        assert_eq!(family.default_reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            family.default_reasoning_effort,
+            Some(ReasoningEffort::Medium)
+        );
         assert_eq!(family.default_verbosity, Some(Verbosity::Low));
         assert_eq!(family.supports_parallel_tool_calls, true);
         assert_eq!(family.support_verbosity, true);
