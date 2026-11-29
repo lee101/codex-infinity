@@ -211,9 +211,9 @@ async fn daemon_startup(command: &str) -> Result<()> {
             if command == "discovered" {
                 "tui.status_line=[\"model\",\"thread-id\",\"thread-name\"]\nfeatures.daemon_auto_start=false"
             } else if bedrock_onboarding {
-                "features.gcp_setup_wizard=false"
+                "features.gcp_setup_wizard=false\nfeatures.daemon_auto_start=true"
             } else {
-                ""
+                "features.daemon_auto_start=true"
             },
             serde_json::to_string(&workspace_path)?,
             if trust_restart {

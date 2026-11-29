@@ -1234,7 +1234,8 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::DaemonAutoStart,
         key: "daemon_auto_start",
         stage: Stage::Stable,
-        default_enabled: true,
+        // Infinity: the managed daemon installs upstream Codex, not this fork.
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::TuiWorkspace,

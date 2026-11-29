@@ -159,6 +159,19 @@ pub(super) async fn compatibility_warning(
         let client = app_server_connection::connect(target)
             .await
             .map_err(|_| "could not connect to check daemon feature settings".to_string())?;
+        // A different server would replace this build's models and prompts with its own.
+        if *allow_embedded_fallback
+            && let AppServerClient::Remote(remote) = &client
+            && let Some(version) = remote.server_version()
+            && version != env!("CARGO_PKG_VERSION")
+        {
+            let reason = format!(
+                "it runs Codex {version}, but this is {}",
+                env!("CARGO_PKG_VERSION")
+            );
+            let _ = client.shutdown().await;
+            return Err(reason);
+        }
         if requested.is_empty() {
             let _ = client.shutdown().await;
             return Ok(());

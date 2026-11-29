@@ -78,6 +78,17 @@ Rust callers constructing raw `ChatRequest` values should use `ChatRequest::new(
 headers)`; requests now retain private tool-routing metadata. `ChatRequestBuilder`
 configures that metadata automatically for adapted Codex tools.
 
+## Background app server
+
+The TUI runs its app server inside the `codex-infinity` process by default
+(`daemon_auto_start` is off). The managed daemon is installed and updated by
+upstream's installer, so it runs stock Codex: newer models can be missing and the
+Infinity prompts are lost. A daemon that is already running is reused only when its
+version matches this build.
+
+Enabling `features.daemon_auto_start`, or running `codex-infinity agents`, which
+always needs the daemon, brings back upstream's managed server.
+
 ## GPT-6.1 Sol and concise prompts
 
 Select the model with `codex -m gpt-6.1-sol`, or set `model = "gpt-6.1-sol"`

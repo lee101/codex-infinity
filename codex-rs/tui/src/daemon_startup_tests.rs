@@ -238,6 +238,61 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
     Ok(())
 }
 
+#[tokio::test]
+async fn running_daemon_is_reused_only_when_its_version_matches() -> color_eyre::Result<()> {
+    use codex_app_server_protocol::JSONRPCMessage;
+    use futures::SinkExt;
+    use futures::StreamExt;
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let own_version = env!("CARGO_PKG_VERSION");
+    for (server_version, expected) in [
+        (own_version, None),
+        (
+            "0.166.0",
+            Some(format!(
+                "Running without the shared background server: it runs Codex 0.166.0, but this is {own_version}."
+            )),
+        ),
+    ] {
+        let home = TempDir::new()?;
+        let config = ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .build()
+            .await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target = AppServerTarget::LocalDaemon {
+            endpoint: RemoteAppServerEndpoint::WebSocket {
+                websocket_url: format!("ws://{}", listener.local_addr()?),
+                auth_token: None,
+            },
+            allow_embedded_fallback: true,
+        };
+        let user_agent = format!("codex_cli_rs/{server_version} (Test OS; x86_64) rust");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let JSONRPCMessage::Request(request) = serde_json::from_str(&text).unwrap() else {
+                    continue;
+                };
+                assert_eq!(request.method, "initialize");
+                let response = json!({"id": request.id, "result": {"userAgent": user_agent}});
+                socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let warning = daemon_startup::compatibility_warning(&target, &config, &[]).await?;
+        server.await?;
+        assert_eq!(warning, expected, "{server_version}");
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn daemon_connection_rejects_unprotected_socket_before_handshake() -> color_eyre::Result<()> {
