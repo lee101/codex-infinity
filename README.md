@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Codex Infinity</h1>
 
-<p align="center"><code>npm i -g @codex-infinity/codex-infinity</code></p>
+<p align="center"><code>curl -fsSL https://codexinfinitystatic.codex-infinity.com/cli/latest/install.sh | bash</code></p>
 
 <p align="center"><strong>Codex Infinity</strong> is a smarter coding agent that can run forever.</p>
 
@@ -35,13 +35,22 @@ codex-infinity --full-auto --auto-next-steps
 
 ## Quickstart
 
+Install the latest Linux x86_64 release directly from [codex-infinity.com](https://codex-infinity.com) (recommended — we distribute via the installer and source builds rather than `npm install`):
+
 ```shell
-npm install -g @codex-infinity/codex-infinity
+curl -fsSL https://codexinfinitystatic.codex-infinity.com/cli/latest/install.sh | bash
+```
+
+Or build a complete package from source:
+
+```shell
+just assemble-codex-package --target x86_64-unknown-linux-gnu \
+  --cargo-profile release --package-dir /tmp/codex-infinity-package
 ```
 
 Then run `codex-infinity` to get started.
 
-By default, `codex-infinity` runs on `gpt-6.1-sol`. Override it with `-m/--model`, `-c model=...`, or your `~/.codex/config.toml`.
+By default, `codex-infinity` runs on `gpt-6.3-astra`. Override it with `-m/--model`, `-c model=...`, or your `~/.codex/config.toml`.
 
 ### Authentication
 
@@ -117,7 +126,7 @@ codex-infinity --auto-next-goal "/goal improve benchmark coverage"
 codex-infinity --yolo "add error handling to all API endpoints"
 
 # Use a specific model
-codex-infinity -m gpt-6.1-sol --auto-next-steps "optimize database queries"
+codex-infinity -m gpt-6.3-astra --auto-next-steps "optimize database queries"
 
 # Use local models
 codex-infinity --oss -m llama3 "explain this codebase"
@@ -166,13 +175,6 @@ export SCCACHE_CACHE_SIZE=50G
 ```
 
 Profile bottlenecks with `cargo build --timings` and check cache hits with `sccache --show-stats`.
-
-### Build npm package
-
-```bash
-cd codex-cli
-npm install
-```
 
 ### Project structure
 
