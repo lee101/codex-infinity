@@ -1,4 +1,6 @@
 use crate::McpRefreshReason;
+use crate::SleepFuture;
+use crate::SleepRequest;
 use crate::agent::LocalAgentControl;
 use codex_mcp::McpServerKey;
 use codex_protocol::ContextWindowId;
@@ -19,6 +21,9 @@ mod notification_tests;
 
 #[path = "patch_approval_tests.rs"]
 mod patch_approval_tests;
+
+#[path = "step_preparation_tests.rs"]
+mod step_preparation_tests;
 
 use super::mcp_refresh::McpRefresh;
 #[path = "turn_start_mcp_tests.rs"]
@@ -301,6 +306,8 @@ impl StepContext {
         Arc::new(Self {
             active_collaboration_mode: settings.active_collaboration_mode(/*previous*/ None),
             sampled_through_sequence: None,
+            native_realtime_origin: Default::default(),
+            worker_self_stop: None,
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
                 .config
@@ -324,6 +331,7 @@ impl StepContext {
             executor_hook_sources: Vec::new(),
             serving_assessment: None,
             guardian_probe: None,
+            hook_rewrote_input: false,
             extension_data: Arc::new(codex_extension_api::ExtensionData::new(turn.sub_id.clone())),
             mcp: Arc::new(codex_mcp::McpBinding::empty(mcp_config_for_test(
                 &turn.config,
@@ -665,8 +673,10 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
+            /*warmup_claimed*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
+            /*producer_span_link*/ None,
         ),
     )
     .await;
@@ -793,6 +803,58 @@ async fn request_mcp_server_elicitation_waits_for_user_response(
 }
 
 #[tokio::test]
+async fn timed_out_startup_prewarm_keeps_its_span_link() -> anyhow::Result<()> {
+    use crate::session::startup_prewarm::SessionStartupPrewarmHandle;
+    use crate::session::startup_prewarm::SessionStartupPrewarmResolution;
+    use anyhow::Context as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let (session, _) = make_session_and_context().await;
+    let exported = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exported.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("prewarm-timeout")));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let prewarm = info_span!(parent: None, "startup_prewarm");
+    let prewarm_context = prewarm.context().span().span_context().clone();
+    let link = codex_otel::SpanLink::capture(&prewarm);
+    session
+        .set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
+            tokio::spawn(std::future::pending().instrument(prewarm)),
+            /*warmup_claimed*/ Arc::default(),
+            Instant::now(),
+            Duration::ZERO,
+            link,
+        ))
+        .await;
+    let resolution = session
+        .consume_startup_prewarm_for_regular_turn(&CancellationToken::new())
+        .await;
+    assert!(matches!(
+        resolution,
+        SessionStartupPrewarmResolution::Unavailable {
+            status: "timed_out",
+            ..
+        }
+    ));
+    let spans = exported.get_finished_spans()?;
+    let resolve = spans
+        .iter()
+        .find(|span| span.name == "startup_prewarm.resolve")
+        .context("resolve span")?;
+    let [link] = resolve.links.links.as_slice() else {
+        anyhow::bail!("expected one link from the timed-out wait");
+    };
+    assert_eq!(link.span_context, prewarm_context);
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted() {
     let (sess, tc, rx) = make_session_and_context_with_rx().await;
     let (_tx, startup_prewarm_rx) = tokio::sync::oneshot::channel::<()>();
@@ -804,8 +866,10 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
+            /*warmup_claimed*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
+            /*producer_span_link*/ None,
         ),
     )
     .await;
@@ -841,10 +905,10 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
         root_turn_id,
         turn_id,
         reason,
-        error: _,
         started_at,
         completed_at,
         duration_ms,
+        ..
     }) = second.msg
     else {
         panic!("expected turn aborted event");
@@ -1211,6 +1275,7 @@ async fn start_managed_network_proxy_applies_execpolicy_network_rules() -> anyho
         &spec,
         &exec_policy,
         &permission_profile,
+        crate::NetworkProxyHosting::Local,
         SandboxType::None,
         /*network_policy_decider*/ None,
         /*blocked_request_observer*/ None,
@@ -1227,9 +1292,14 @@ async fn start_managed_network_proxy_applies_execpolicy_network_rules() -> anyho
     Ok(())
 }
 
+#[test_case(crate::NetworkProxyHosting::Local; "local")]
+#[test_case(crate::NetworkProxyHosting::ExecutorOnly; "executor only")]
 #[tokio::test]
-async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change() -> anyhow::Result<()> {
-    let (session, _turn_context) = make_session_and_context().await;
+async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change(
+    hosting: crate::NetworkProxyHosting,
+) -> anyhow::Result<()> {
+    let (mut session, _turn_context) = make_session_and_context().await;
+    session.services.network_proxy_hosting = hosting;
     let initial_permission_profile = PermissionProfile::workspace_write();
 
     let mut network_config = NetworkProxyConfig::default();
@@ -1255,6 +1325,7 @@ async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change() -> anyhow
         &spec,
         &Policy::empty(),
         &initial_permission_profile,
+        hosting,
         SandboxType::None,
         Some(Arc::clone(&network_policy_decider)),
         /*blocked_request_observer*/ None,
@@ -1310,10 +1381,18 @@ async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change() -> anyhow
         started_proxy.proxy().current_cfg().await?.allowed_domains(),
         Some(vec!["*.example.com".to_string()])
     );
+    assert_eq!(
+        started_proxy.proxy().local_runtime().is_some(),
+        hosting == crate::NetworkProxyHosting::Local
+    );
     #[cfg(windows)]
-    {
+    if hosting == crate::NetworkProxyHosting::Local {
         assert_eq!(
-            started_proxy.proxy().managed_proxy_routing(),
+            started_proxy
+                .proxy()
+                .local_runtime()
+                .unwrap()
+                .managed_proxy_routing(),
             ManagedProxyRouting::DedicatedListeners
         );
         let rebuilt_policy_decider = started_proxy
@@ -1434,7 +1513,11 @@ async fn danger_full_access_turns_do_not_expose_managed_network_proxy() -> anyho
     .await?;
 
     let turn_context = session.new_default_turn().await;
-    assert!(turn_context.network.is_none());
+    assert!(
+        turn_context
+            .network_for(&turn_context.permission_profile())
+            .is_none()
+    );
     Ok(())
 }
 
@@ -1529,7 +1612,7 @@ async fn danger_full_access_tool_attempts_do_not_enforce_managed_network() -> an
     .await?;
 
     let turn = session.new_default_turn().await;
-    assert!(turn.network.is_none());
+    assert!(turn.network_for(&turn.permission_profile()).is_none());
 
     let mut orchestrator = crate::tools::orchestrator::ToolOrchestrator::new();
     let mut tool = ProbeToolRuntime::default();
@@ -1545,8 +1628,8 @@ async fn danger_full_access_tool_attempts_do_not_enforce_managed_network() -> an
         .run(
             &mut tool,
             turn.initial_environments
-                .primary()
-                .expect("turn should have a primary environment"),
+                .resolve_env(/*target*/ None)
+                .expect("turn should have a default environment"),
             &tool_ctx,
         )
         .await
@@ -1992,6 +2075,7 @@ async fn refresh_runtime_config_refreshes_hooks() -> anyhow::Result<()> {
                     r#async: false,
                     status_message: None,
                     on_failure: None,
+                    include_workspace_roots: false,
                     additional_context_limit: None,
                 }],
             },
@@ -3279,6 +3363,7 @@ fn latest_token_usage_record_stops_at_compaction_checkpoint() {
         session_id: SessionId::from(thread_id),
         root_turn_id: "turn-1".to_string(),
         response_id: "response-1".to_string(),
+        model: None,
         usage: TokenUsage::default(),
         turn_token_usage: TokenUsage::default(),
         thread_token_usage: TokenUsage::default(),
@@ -3929,6 +4014,7 @@ async fn start_new_context_window_persists_checkpoint_state(clear_tools: bool) {
             name: "check_release".into(),
             description: "Check the release.".into(),
             input_schema: json!({"type": "object", "properties": {}}),
+            output_schema: None,
             defer_loading: false,
         },
     )];
@@ -3961,6 +4047,7 @@ async fn start_new_context_window_persists_checkpoint_state(clear_tools: bool) {
         session_id: SessionId::from(thread_id),
         root_turn_id: "turn-1".to_string(),
         response_id: "response-1".to_string(),
+        model: None,
         usage: TokenUsage::default(),
         turn_token_usage: TokenUsage::default(),
         thread_token_usage: TokenUsage::default(),
@@ -4105,10 +4192,17 @@ async fn record_initial_history_assigns_and_persists_id_for_forked_response_item
         metadata: Some(CodexHarnessMetadata::default()),
     };
 
+    let review = serde_json::from_value(json!({
+        "response_id": "parent-review",
+        "guardian": {"model": "reviewer", "parent_turn_id": "parent-turn"},
+        "token_usage": TokenUsage::default(),
+    }))
+    .expect("Guardian response");
     session
-        .record_initial_history(InitialHistory::Forked(vec![RolloutItem::ResponseItem(
-            response_item,
-        )]))
+        .record_initial_history(InitialHistory::Forked(vec![
+            RolloutItem::ResponseItem(response_item),
+            RolloutItem::EventMsg(EventMsg::RawResponseCompleted(review)),
+        ]))
         .await;
 
     let live_history = session.clone_history().await;
@@ -4139,6 +4233,13 @@ async fn record_initial_history_assigns_and_persists_id_for_forked_response_item
     else {
         panic!("expected resumed rollout history");
     };
+    assert!(!resumed.history.iter().any(|item| matches!(
+        item,
+        RolloutItem::EventMsg {
+            event: EventMsg::RawResponseCompleted(_),
+            ..
+        }
+    )));
     let persisted_item = resumed.history.iter().find_map(|item| match item {
         RolloutItem::ResponseItem(response_item) => Some(response_item),
         RolloutItem::DynamicToolsUpdated { .. }
@@ -4332,6 +4433,7 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
             codex_protocol::protocol::TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: turn_id.clone(),
+                client_turn_id: None,
                 root_turn_id: None,
                 trace_id: None,
                 started_at: None,
@@ -4354,6 +4456,7 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
             codex_protocol::protocol::TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id,
+                client_turn_id: None,
                 last_agent_message: None,
                 error: None,
                 started_at: None,
@@ -4732,6 +4835,12 @@ fn success_flag_true_with_no_error_and_content_used() {
 
 async fn open_thread_persistence(session: &mut Session) -> PathBuf {
     let config = session.get_config().await;
+    let history_mode = session
+        .state
+        .lock()
+        .await
+        .session_configuration
+        .history_mode;
     let live_thread = LiveThread::create(
         Arc::clone(&session.services.thread_store),
         CreateThreadParams {
@@ -4750,9 +4859,10 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
             dynamic_tools: session.dynamic_tools().await.to_vec(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
-            history_mode: Default::default(),
+            history_mode,
             subagent_history_start_ordinal: None,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -4777,7 +4887,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
         .expect("thread should have rollout path")
 }
 
-pub(super) async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
+pub(crate) async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
     let rollout_path = open_thread_persistence(session).await;
     session
         .ensure_rollout_materialized(PersistContext::Standard)
@@ -4787,6 +4897,17 @@ pub(super) async fn attach_thread_persistence(session: &mut Session) -> PathBuf 
         .await
         .expect("attached rollout should flush");
     rollout_path
+}
+
+pub(crate) async fn read_review_history(
+    session: &Session,
+    path: &std::path::Path,
+) -> InitialHistory {
+    session.drain_code_mode_messages().await;
+    session.flush_rollout().await.expect("flush review writes");
+    RolloutRecorder::get_rollout_history(path)
+        .await
+        .expect("read review history")
 }
 
 fn text_block(s: &str) -> serde_json::Value {
@@ -5042,6 +5163,7 @@ pub(crate) async fn make_session_configuration_for_tests() -> SessionConfigurati
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -5359,6 +5481,9 @@ async fn session_configuration_apply_permission_profile_preserves_existing_deny_
     let mut config = session.state.lock().await.session_configuration.clone();
     let cwd = tempfile::tempdir().expect("create temp dir");
     config.legacy_fallback_cwd = cwd.path().abs();
+    let mut remote = local(config.cwd().join("remote"));
+    remote.environment_id = "remote".into();
+    config.environments = vec![local(config.cwd().clone()), remote];
 
     let workspace_policy = SandboxPolicy::WorkspaceWrite {
         writable_roots: vec![config.cwd().clone()],
@@ -5380,6 +5505,12 @@ async fn session_configuration_apply_permission_profile_preserves_existing_deny_
     let mut existing = requested.clone();
     existing.glob_scan_max_depth = Some(GLOB_SCAN_MAX_DEPTH);
     existing.entries.push(deny_entry.clone());
+    existing.entries.push(FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::project_roots(Some("secret".into())),
+        },
+        FileSystemAccessMode::Deny,
+    ));
     config
         .set_permission_profile_for_tests(PermissionProfile::from_runtime_permissions(
             &existing,
@@ -5395,6 +5526,10 @@ async fn session_configuration_apply_permission_profile_preserves_existing_deny_
     for updates in [
         SessionSettingsUpdate {
             permission_profile: Some(permission_profile),
+            environments: Some(TurnEnvironmentSelections::new(
+                config.cwd().clone(),
+                vec![local(config.cwd().clone())],
+            )),
             ..Default::default()
         },
         SessionSettingsUpdate {
@@ -5404,6 +5539,11 @@ async fn session_configuration_apply_permission_profile_preserves_existing_deny_
     ] {
         let updated = session.apply_session_settings(&config, &updates).unwrap();
         assert_eq!(updated.file_system_sandbox_policy(&[]), expected);
+        for environment in &updated.environments {
+            let root = environment.cwd.to_abs_path().unwrap();
+            let policy = updated.file_system_sandbox_policy(std::slice::from_ref(environment));
+            assert!(!policy.can_read_local_path_with_cwd(&root.join("secret"), root.as_path()));
+        }
     }
     let next_cwd = tempfile::tempdir().unwrap();
     let git_dir = cwd.path().join("git-metadata");
@@ -5448,7 +5588,7 @@ async fn session_settings_preview_preserves_legacy_input_and_identity_clearing()
         vec![
             context
                 .initial_environments
-                .primary()
+                .resolve_env(/*target*/ None)
                 .unwrap()
                 .cwd()
                 .clone()
@@ -5672,7 +5812,6 @@ async fn active_profile_update_rebuilds_network_proxy_config(
     Ok(())
 }
 
-#[cfg_attr(windows, ignore)]
 #[tokio::test]
 async fn new_default_turn_uses_config_aware_skills_for_role_overrides() {
     let (session, _turn_context) = make_session_and_context().await;
@@ -5680,9 +5819,8 @@ async fn new_default_turn_uses_config_aware_skills_for_role_overrides() {
     let codex_home = parent_config.codex_home.clone();
     let skill_dir = codex_home.join("skills").join("demo");
     std::fs::create_dir_all(&skill_dir).expect("create skill dir");
-    let skill_path = skill_dir.join("SKILL.md");
     std::fs::write(
-        &skill_path,
+        skill_dir.join("SKILL.md"),
         "---\nname: demo-skill\ndescription: demo description\n---\n\n# Body\n",
     )
     .expect("write skill");
@@ -5715,15 +5853,12 @@ async fn new_default_turn_uses_config_aware_skills_for_role_overrides() {
     let role_path = codex_home.join("skills-role.toml");
     std::fs::write(
         &role_path,
-        format!(
-            r#"developer_instructions = "Stay focused"
+        r#"developer_instructions = "Stay focused"
 
 [[skills.config]]
-path = "{}"
+path = "skills/demo/SKILL.md"
 enabled = false
 "#,
-            skill_path.display()
-        ),
     )
     .expect("write role config");
 
@@ -5744,6 +5879,11 @@ enabled = false
         let mut state = session.state.lock().await;
         state.session_configuration.original_config_do_not_use = Arc::new(child_config);
     }
+
+    let prewarm = session
+        .new_startup_prewarm_turn_with_sub_id("role-prewarm".to_string())
+        .await;
+    assert!(prewarm.skills_snapshot().outcome().skills.is_empty());
 
     let child_turn = session
         .new_turn_with_default_settings("role-skill-turn".to_string(), Default::default())
@@ -6043,7 +6183,20 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
         .await;
 
     session.multi_agent_version = std::sync::OnceLock::from(MultiAgentVersion::V2);
+    Arc::make_mut(
+        &mut session
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .original_config_do_not_use,
+    )
+    .spawn_environment_ids = Some(Vec::new());
     let expected = CompactionResumeMetadata {
+        spawn_environment_grant: Some(codex_history::SpawnEnvironmentGrant {
+            thread_id: session.thread_id(),
+            environment_ids: Vec::new(),
+        }),
         next_item_ordinal: None,
         rejected_audio_file_ids: Default::default(),
         dynamic_tools: Some(Box::new(DynamicToolsSnapshot {
@@ -6055,6 +6208,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
         last_started_turn_id: Some(turn_context.sub_id.clone()),
         turn_attribution: Some(codex_history::TurnAttribution {
             turn_id: turn_context.sub_id.clone(),
+            client_turn_id: None,
             turn_trigger: Some("automation".to_string()),
             parent_turn_id: Some("parent-turn".to_string()),
             initiating_agent_path: Some(
@@ -6159,6 +6313,23 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
     else {
         panic!("unexpected compaction records: {compaction_items:#?}");
     };
+    // A crash can leave only the checkpoint. An empty grant must still deny all environments.
+    let checkpoint_only = |conversation_id| {
+        InitialHistory::Resumed(ResumedHistory {
+            history_revision: None,
+            conversation_id,
+            history: Arc::new(vec![RolloutItem::Compacted(compacted.clone())]),
+            rollout_path: None,
+        })
+    };
+    assert_eq!(
+        checkpoint_only(session.thread_id()).resumed_spawn_environment_ids(),
+        Some([].as_slice())
+    );
+    assert_eq!(
+        checkpoint_only(ThreadId::new()).resumed_spawn_environment_ids(),
+        None
+    );
     // A goal edit accepted after installation must not appear in either checkpoint history.
     session
         .record_user_goal_update(crate::context::UserGoalUpdate::Clear)
@@ -6233,6 +6404,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
                 TurnCompleteEvent {
                     root_turn_id: None,
                     turn_id,
+                    client_turn_id: None,
                     last_agent_message: None,
                     error: None,
                     started_at: None,
@@ -6390,10 +6562,10 @@ async fn mcp_runtime_keeps_local_backend_without_a_selected_local_environment() 
         &desired,
         crate::mcp::McpRuntimeProjection {
             config: (*mcp_config_for_test(&desired.config)).clone(),
+            ready_selected_capability_roots: Vec::new(),
             plugins_available: false,
             selected_plugins: Default::default(),
         },
-        &[],
         /*elicitation_reviewer*/ None,
     );
     assert_eq!(
@@ -6447,7 +6619,7 @@ async fn permission_profile_updates_apply_to_next_turn_environment() {
         let (session, active_turn) = make_session_and_context().await;
         let active_environment_config = active_turn
             .initial_environments
-            .primary()
+            .resolve_env(/*target*/ None)
             .expect("active turn environment")
             .config()
             .clone();
@@ -6481,7 +6653,7 @@ async fn permission_profile_updates_apply_to_next_turn_environment() {
                     .turn_environments
                     .snapshot()
                     .await
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("current environment")
                     .config(),
                 &active_environment_config,
@@ -6495,7 +6667,7 @@ async fn permission_profile_updates_apply_to_next_turn_environment() {
         };
         let next_environment = next_turn
             .initial_environments
-            .primary()
+            .resolve_env(/*target*/ None)
             .expect("next turn environment");
         let mut expected_environment_config = active_environment_config.clone();
         expected_environment_config.permission_profile =
@@ -6509,7 +6681,7 @@ async fn permission_profile_updates_apply_to_next_turn_environment() {
         assert_eq!(
             active_turn
                 .initial_environments
-                .primary()
+                .resolve_env(/*target*/ None)
                 .expect("active turn environment")
                 .config(),
             &active_environment_config
@@ -6547,7 +6719,7 @@ async fn relative_cwd_update_without_environments_resolves_under_session_cwd() {
 }
 
 #[tokio::test]
-async fn environment_settings_preserve_explicit_primary_cwd() {
+async fn environment_settings_preserve_explicit_executor_cwd() {
     let (session, _turn_context) = make_session_and_context().await;
     let (original_cwd, environment_cwd, environments) = {
         let state = session.state.lock().await;
@@ -6659,6 +6831,29 @@ async fn responses_metadata_uses_selected_harness_analytics_client() {
     }
 }
 
+pub(crate) async fn make_session_and_context_with_post_tool_use_hook(
+    matcher: &str,
+) -> (Session, TurnContext) {
+    let (session, mut turn) = make_session_and_context().await;
+    let hooks = session.hooks().reconfigured(HooksConfig {
+        feature_enabled: true,
+        ..HooksConfig::default()
+    });
+    session.services.hooks.store(Arc::new(hooks));
+    let TurnEnvironmentState::Ready(environment) = &mut turn.initial_environments.environments[0]
+    else {
+        panic!("primary environment should be ready");
+    };
+    environment.config_mut().environment_hooks = serde_json::from_value(json!({
+        "PostToolUse": [{
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": "echo"}]
+        }]
+    }))
+    .expect("valid PostToolUse hook");
+    (session, turn)
+}
+
 // todo: use online model info
 pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     let (tx_event, _rx_event) = async_channel::unbounded();
@@ -6699,6 +6894,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -6774,8 +6970,8 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     turn_environments.activate_configured(tx_event.clone());
     let environment = Arc::clone(
         resolved_turn_environments
-            .primary()
-            .expect("primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default environment")
             .environment(),
     );
     let plugins_manager = Arc::new(plugins_manager_for_config(
@@ -6805,6 +7001,10 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     )
     .expect("initialize test hooks");
     let services = SessionServices {
+        model_id_mapping: Arc::new(SessionModelIdMapping::new(
+            agent_control.session_id(),
+            Ok(Arc::new(codex_state::MemoryModelIdStore::default())),
+        )),
         mcp_runtime,
         mcp_handler_cache: Default::default(),
         unified_exec_manager: UnifiedExecProcessManager::new(
@@ -6855,6 +7055,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         .expect("test budget policy"),
         agent_control: Arc::new(agent_control),
         network_proxy: arc_swap::ArcSwapOption::from(None),
+        network_proxy_hosting: crate::NetworkProxyHosting::default(),
         network_proxy_audit_metadata: crate::config::NetworkProxyAuditMetadata::default(),
         managed_network_requirements_configured: false,
         network_approval: Arc::clone(&network_approval),
@@ -6894,6 +7095,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             Vec::new(),
         ),
         executed_tool_calls: executed_tool_calls.clone(),
+        critical_path_blockers: Default::default(),
         code_mode_service: crate::tools::code_mode::CodeModeService::new(
             thread_id,
             Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
@@ -6906,10 +7108,11 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
 
     let session = Session {
         thread_id,
+        is_resumed: false,
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
         outcome_reporting: None,
-        command_approval_publications: tokio_util::task::TaskTracker::new(),
+        approval_publications: tokio_util::task::TaskTracker::new(),
         preserve_review_writes: false,
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
@@ -6923,6 +7126,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         features: config.features.clone(),
 
         isolation: codex_extension_api::SessionIsolation::Inherit,
+        skip_executor_capability_discovery: false,
         tool_policy: Arc::default(),
         windows_sandbox_proxy_settings_mode:
             codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
@@ -7053,6 +7257,7 @@ async fn make_session_with_config_and_rx(
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -7131,6 +7336,7 @@ async fn make_session_with_config_and_rx(
         skills_service,
         plugins_manager,
         mcp_manager,
+        crate::NetworkProxyHosting::Local,
         Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
         Arc::new(codex_extension_api::ExtensionRegistryBuilder::new().build()),
         codex_extension_api::ExtensionDataInit::default(),
@@ -7139,12 +7345,14 @@ async fn make_session_with_config_and_rx(
         /*reserved_thread_id*/ None,
         environment_manager,
         /*inherited_environments*/ None,
+        /*inherited_model_id_mapping*/ None,
         /*analytics_events_client*/ None,
         crate::passthrough_image_store(),
         Arc::new(codex_thread_store::LocalThreadStore::new(
             codex_thread_store::LocalThreadStoreConfig::from_config(config.as_ref()),
             /*state_db*/ None,
         )),
+        /*create_preparation*/ None,
         /*resume_preparation*/ None,
         codex_rollout_trace::ThreadTraceContext::disabled(),
         /*attestation_provider*/ None,
@@ -7195,6 +7403,7 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -7274,6 +7483,7 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
         skills_service,
         plugins_manager,
         mcp_manager,
+        crate::NetworkProxyHosting::Local,
         Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
         Arc::new(codex_extension_api::ExtensionRegistryBuilder::new().build()),
         codex_extension_api::ExtensionDataInit::default(),
@@ -7282,6 +7492,7 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
         /*reserved_thread_id*/ None,
         environment_manager,
         /*inherited_environments*/ None,
+        /*inherited_model_id_mapping*/ None,
         /*analytics_events_client*/ None,
         crate::passthrough_image_store(),
         Arc::new(codex_thread_store::LocalThreadStore::new(
@@ -7295,6 +7506,7 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
                 .expect("state db should initialize"),
             ),
         )),
+        /*create_preparation*/ None,
         /*resume_preparation*/ None,
         codex_rollout_trace::ThreadTraceContext::disabled(),
         /*attestation_provider*/ None,
@@ -7424,34 +7636,6 @@ async fn resumed_copied_fork_ignores_source_history_base() {
 
     assert_eq!(session.thread_id(), thread_id);
     assert_eq!(session.forked_from_ordinal_exclusive, None);
-}
-
-#[tokio::test]
-async fn notify_request_permissions_response_ignores_unmatched_call_id() {
-    let (session, turn_context) = make_session_and_context().await;
-    let active_turn = ActiveTurn::default();
-    *session.active_turn.lock().await = Some(active_turn);
-
-    session
-        .notify_request_permissions_response(
-            "missing",
-            codex_protocol::request_permissions::RequestPermissionsResponse {
-                permissions: RequestPermissionProfile {
-                    network: Some(codex_protocol::models::NetworkPermissions {
-                        enabled: Some(true),
-                    }),
-                    ..RequestPermissionProfile::default()
-                },
-                scope: PermissionGrantScope::Turn,
-                strict_auto_review: false,
-            },
-        )
-        .await;
-
-    assert_eq!(
-        turn_context.granted_permissions(codex_exec_server::LOCAL_ENVIRONMENT_ID),
-        None
-    );
 }
 
 #[tokio::test]
@@ -7641,8 +7825,8 @@ async fn request_permissions_emits_event_when_granular_policy_allows_requests() 
         async move {
             let environment = turn_context
                 .initial_environments
-                .primary()
-                .expect("primary environment")
+                .resolve_env(/*target*/ None)
+                .expect("default environment")
                 .selection();
             session
                 .request_permissions_for_environment(
@@ -7681,7 +7865,7 @@ async fn request_permissions_emits_event_when_granular_policy_allows_requests() 
     assert_eq!(request.cwd, Some(turn_cwd.into()));
 
     session
-        .notify_request_permissions_response(&request.call_id, expected_response.clone())
+        .answer_permissions(request.reply_id.unwrap(), expected_response.clone())
         .await;
 
     let response = tokio::time::timeout(StdDuration::from_secs(1), handle)
@@ -7717,8 +7901,8 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
         .expect("test setup should allow updating approval policy");
     let current_environment = turn_context_mut
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     let current_environment_config = current_environment.config().clone();
     let environment = TurnEnvironment {
@@ -7756,7 +7940,8 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
         .environments
         .push(TurnEnvironmentState::Ready(environment));
 
-    let registry = ToolRegistry::with_handler_for_test(Arc::new(RequestPermissionsHandler));
+    let registry =
+        ToolRegistry::with_handler_for_test(Arc::new(RequestPermissionsHandler::default()));
     let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     let handle = tokio::spawn({
@@ -7773,7 +7958,7 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
                 cancellation_token: CancellationToken::new(),
                 tracker,
                 call_id: call_id.into(),
-                tool_name: codex_tools::ToolName::plain("request_permissions"),
+                tool_name: codex_tools::ToolName::namespaced("permissions", "request_permissions"),
                 source: ToolCallSource::Direct,
                 native_call: None,
                 environments: Default::default(),
@@ -7816,8 +8001,8 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
     assert_eq!(request.permissions, expected_permissions);
 
     session
-        .notify_request_permissions_response(
-            &request.call_id,
+        .answer_permissions(
+            request.reply_id.unwrap(),
             codex_protocol::request_permissions::RequestPermissionsResponse {
                 permissions: request.permissions,
                 scope: PermissionGrantScope::Turn,
@@ -7851,7 +8036,8 @@ async fn request_permissions_tool_rejects_invalid_requests(
     environment.selection.cwd = PathUri::parse("file:///workspace/%FF").expect("non-UTF8 cwd");
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
-    let registry = ToolRegistry::with_handler_for_test(Arc::new(RequestPermissionsHandler));
+    let registry =
+        ToolRegistry::with_handler_for_test(Arc::new(RequestPermissionsHandler::default()));
     let invocation = ToolInvocation {
         session: Arc::new(session),
         step_context,
@@ -7859,7 +8045,7 @@ async fn request_permissions_tool_rejects_invalid_requests(
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
         call_id: "call-1".into(),
-        tool_name: codex_tools::ToolName::plain("request_permissions"),
+        tool_name: codex_tools::ToolName::namespaced("permissions", "request_permissions"),
         source: ToolCallSource::Direct,
         native_call: None,
         environments: Default::default(),
@@ -7927,8 +8113,8 @@ async fn request_permissions_response_materializes_session_cwd_grants_before_rec
         async move {
             let environment = turn_context
                 .initial_environments
-                .primary()
-                .expect("primary environment")
+                .resolve_env(/*target*/ None)
+                .expect("default environment")
                 .selection();
             session
                 .request_permissions_for_environment(
@@ -7960,8 +8146,8 @@ async fn request_permissions_response_materializes_session_cwd_grants_before_rec
         PathUri::try_from(request.cwd.clone().expect("request cwd")).expect("request cwd URI");
 
     session
-        .notify_request_permissions_response(
-            &request.call_id,
+        .answer_permissions(
+            request.reply_id.unwrap(),
             codex_protocol::request_permissions::RequestPermissionsResponse {
                 permissions: request.permissions,
                 scope: PermissionGrantScope::Session,
@@ -8023,8 +8209,8 @@ async fn request_permissions_is_auto_denied_when_granular_policy_blocks_tool_req
     let call_id = "call-1".to_string();
     let environment = turn_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .selection();
     let response = session
         .request_permissions_for_environment(
@@ -8213,7 +8399,7 @@ fn submission_dispatch_span_uses_debug_for_realtime_audio() {
 }
 
 #[tokio::test]
-async fn turn_environments_set_primary_environment() {
+async fn turn_environments_set_default_environment() {
     let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
     let selected_cwd =
         AbsolutePathBuf::try_from(session.get_config().await.cwd.as_path().join("selected"))
@@ -8238,13 +8424,13 @@ async fn turn_environments_set_primary_environment() {
     assert_eq!(turn_environments.turn_environments().count(), 1);
     let turn_environment = turn_context
         .initial_environments
-        .primary()
-        .expect("primary environment should be set");
+        .resolve_env(/*target*/ None)
+        .expect("default environment should be set");
     assert!(std::sync::Arc::ptr_eq(
         turn_environment.environment(),
         turn_environments
-            .primary()
-            .expect("primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default environment")
             .environment()
     ));
     assert!(
@@ -8265,8 +8451,8 @@ async fn turn_environments_set_primary_environment() {
             .turn_environments
             .snapshot()
             .await
-            .primary_environment()
-            .expect("stored primary environment")
+            .default_environment()
+            .expect("stored default environment")
     };
     assert!(Arc::ptr_eq(
         &stored_environment,
@@ -8278,8 +8464,8 @@ async fn turn_environments_set_primary_environment() {
         &stored_environment,
         default_turn
             .initial_environments
-            .primary()
-            .expect("default turn primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default turn default environment")
             .environment()
     ));
 }
@@ -8356,13 +8542,13 @@ async fn task_turn_does_not_overlay_legacy_fallback_cwd_onto_stored_thread_envir
     assert_eq!(turn_environments.turn_environments().count(), 1);
     let turn_environment = turn_context
         .initial_environments
-        .primary()
-        .expect("primary environment should be set");
+        .resolve_env(/*target*/ None)
+        .expect("default environment should be set");
     assert!(std::sync::Arc::ptr_eq(
         turn_environment.environment(),
         turn_environments
-            .primary()
-            .expect("primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default environment")
             .environment()
     ));
     #[allow(deprecated)]
@@ -8390,7 +8576,12 @@ async fn task_turn_honors_empty_stored_thread_environments() {
         .new_turn_with_default_settings("task".into(), Default::default())
         .await;
 
-    assert!(turn_context.initial_environments.primary().is_none());
+    assert!(
+        turn_context
+            .initial_environments
+            .resolve_env(/*target*/ None)
+            .is_err()
+    );
     assert!(
         turn_context
             .initial_environments
@@ -8412,71 +8603,7 @@ async fn task_turn_honors_empty_stored_thread_environments() {
 }
 
 #[tokio::test]
-async fn primary_environment_uses_first_turn_environment() {
-    let (_session, mut turn_context) = make_session_and_context().await;
-    let first_environment = turn_context
-        .initial_environments
-        .primary()
-        .expect("primary environment")
-        .clone();
-    #[allow(deprecated)]
-    let second_cwd = turn_context.cwd.join("second");
-    let second_cwd_uri = codex_utils_path_uri::PathUri::from_abs_path(&second_cwd);
-    let first_environment_config = first_environment.config().clone();
-    turn_context
-        .initial_environments
-        .environments
-        .push(TurnEnvironmentState::Ready(TurnEnvironment::new(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: "second".to_string(),
-                cwd: second_cwd_uri.clone(),
-                workspace_roots: Vec::new(),
-                config: EnvironmentConfigState::Ready(first_environment_config),
-            },
-            first_environment.config_origin,
-            Arc::clone(first_environment.environment()),
-            /*shell*/ None,
-        )));
-
-    assert_eq!(
-        turn_context
-            .initial_environments
-            .primary()
-            .expect("primary environment")
-            .selection
-            .environment_id,
-        first_environment.selection.environment_id
-    );
-    assert_eq!(
-        turn_context
-            .initial_environments
-            .turn_environments()
-            .find(|environment| environment.selection.environment_id == "second")
-            .expect("second environment")
-            .cwd(),
-        &second_cwd_uri
-    );
-    assert_eq!(
-        turn_context
-            .initial_environments
-            .turn_environments()
-            .count(),
-        2
-    );
-    assert_eq!(
-        turn_context
-            .initial_environments
-            .turn_environments()
-            .nth(1)
-            .expect("second environment")
-            .cwd(),
-        &second_cwd_uri
-    );
-}
-
-#[tokio::test]
-async fn empty_turn_environments_clear_primary_environment() {
+async fn empty_turn_environments_clear_default_environment() {
     let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
 
     let (turn_context, _) = session
@@ -8494,7 +8621,12 @@ async fn empty_turn_environments_clear_primary_environment() {
         .await
         .expect("turn should start");
 
-    assert!(turn_context.initial_environments.primary().is_none());
+    assert!(
+        turn_context
+            .initial_environments
+            .resolve_env(/*target*/ None)
+            .is_err()
+    );
     assert!(
         turn_context
             .initial_environments
@@ -8642,6 +8774,7 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -8782,6 +8915,7 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() -> anyhow::Re
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -9070,6 +9204,7 @@ where
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -9144,8 +9279,8 @@ where
     turn_environments.activate_configured(tx_event.clone());
     let environment = Arc::clone(
         resolved_turn_environments
-            .primary()
-            .expect("primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default environment")
             .environment(),
     );
     let plugins_manager = Arc::new(plugins_manager_for_config(
@@ -9175,6 +9310,10 @@ where
     )
     .expect("initialize test hooks");
     let services = SessionServices {
+        model_id_mapping: Arc::new(SessionModelIdMapping::new(
+            agent_control.session_id(),
+            Ok(Arc::new(codex_state::MemoryModelIdStore::default())),
+        )),
         mcp_runtime,
         mcp_handler_cache: Default::default(),
         unified_exec_manager: UnifiedExecProcessManager::new(
@@ -9225,6 +9364,7 @@ where
         .expect("test budget policy"),
         agent_control: Arc::new(agent_control),
         network_proxy: arc_swap::ArcSwapOption::from(None),
+        network_proxy_hosting: crate::NetworkProxyHosting::default(),
         network_proxy_audit_metadata: crate::config::NetworkProxyAuditMetadata::default(),
         managed_network_requirements_configured: false,
         network_approval: Arc::clone(&network_approval),
@@ -9264,6 +9404,7 @@ where
             Vec::new(),
         ),
         executed_tool_calls: executed_tool_calls.clone(),
+        critical_path_blockers: Default::default(),
         code_mode_service: crate::tools::code_mode::CodeModeService::new(
             thread_id,
             Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
@@ -9276,10 +9417,11 @@ where
 
     let session = Arc::new(Session {
         thread_id,
+        is_resumed: false,
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
         outcome_reporting: None,
-        command_approval_publications: tokio_util::task::TaskTracker::new(),
+        approval_publications: tokio_util::task::TaskTracker::new(),
         preserve_review_writes: false,
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
@@ -9293,6 +9435,7 @@ where
         features: config.features.clone(),
 
         isolation: codex_extension_api::SessionIsolation::Inherit,
+        skip_executor_capability_discovery: false,
         tool_policy: Arc::default(),
         windows_sandbox_proxy_settings_mode:
             codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
@@ -9575,6 +9718,7 @@ async fn refresh_mcp_servers_uses_latest_state_for_existing_turns() {
     let rematerialized_old = session
         .mcp_runtime_for_step(
             &turn_context,
+            &turn_context.model_info().slug,
             &[],
             /*captured_executor_discovery_v2*/ None,
             /*required_servers*/ &[],
@@ -9758,6 +9902,7 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
         server_name: "browser-use".to_string(),
         server_key: McpServerKey::unscoped("browser-use"),
         request_id: rmcp::model::NumberOrString::Number(7),
+        traceparent: None,
         elicitation: codex_rmcp_client::Elicitation::Mcp(
             rmcp::model::ElicitRequestParams::FormElicitationParams {
                 meta: Some(rmcp::model::RequestMetaObject::from(
@@ -9874,7 +10019,7 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
         .expect("session should select its executor environment");
     let mut owner_config = next_turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("ready environment")
         .config()
         .clone();
@@ -10026,7 +10171,7 @@ async fn capability_roots_require_turn_environment_selection() {
     let (mut session, turn_context) = make_session_and_context().await;
     let mut environment = turn_context
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("ready local environment")
         .clone();
     let root = codex_protocol::capabilities::SelectedCapabilityRoot {
@@ -10080,7 +10225,7 @@ async fn conflicting_ready_environment_root_ids_keep_first_location() {
     ];
     let local_environment = turn_context
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("ready local environment");
     let mut turn_environments = Vec::new();
     for selected_root in &selected_roots {
@@ -10154,8 +10299,8 @@ async fn capability_discovery_uses_environment_permission_profile() {
     turn_context.windows_sandbox_level = WindowsSandboxLevel::RestrictedToken;
     let mut environment = turn_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     let mut file_system_policy = PermissionProfile::read_only().file_system_sandbox_policy();
     file_system_policy.entries.push(FileSystemSandboxEntry {
@@ -10433,8 +10578,8 @@ async fn record_context_updates_emits_environment_item_for_cwd_changes() {
     let cwd = test_path_buf("/new-repo").abs();
     let environment = current_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     let environment_config = environment.config().clone();
     current_context.initial_environments.environments[0] =
@@ -10479,8 +10624,8 @@ async fn record_context_updates_use_environment_permission_profile_and_workspace
         .expect("unrestricted permission profile should be allowed");
     let mut previous_environment = previous_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     previous_environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
@@ -10495,8 +10640,8 @@ async fn record_context_updates_use_environment_permission_profile_and_workspace
         .await;
     let environment = current_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     let cwd = environment.cwd().clone();
     let workspace_root = current_context.config.cwd.join("selected-workspace");
@@ -10580,8 +10725,8 @@ async fn record_context_updates_omits_environment_item_when_disabled() {
     current_context.config = Arc::new(config);
     let environment = current_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     let environment_config = environment.config().clone();
     current_context.initial_environments.environments[0] =
@@ -10811,6 +10956,7 @@ impl codex_extension_api::ContextContributor for PromptExtensionTestContributor 
         &'a self,
         _session_store: &'a codex_extension_api::ExtensionData,
         thread_store: &'a codex_extension_api::ExtensionData,
+        _step_store: &'a codex_extension_api::ExtensionData,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Vec<codex_extension_api::PromptFragment>> + Send + 'a>,
     > {
@@ -11117,8 +11263,8 @@ async fn turn_context_item_stores_local_cwd() {
     let (_session, mut turn_context) = make_session_and_context().await;
     let environment = turn_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     let cwd = PathUri::parse("file:///C:/windows").expect("Windows cwd URI");
     let environment_config = environment.config().clone();
@@ -11760,6 +11906,7 @@ async fn attach_in_memory_thread_store(
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -12054,6 +12201,7 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
         .capture_step_context(primary_turn, &CancellationToken::new())
         .await
         .expect("capture primary step");
+    let (capture, _guard) = step_preparation_tests::capture_preparation_logs().unwrap();
     let fallback = session
         .capture_speculative_step_context(turn, &CancellationToken::new())
         .await
@@ -12123,6 +12271,42 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
             .map(Arc::as_ptr),
         Some(Arc::as_ptr(expected)),
     );
+    if matches!(first_attempt, FirstAttempt::Retries) {
+        assert!(
+            fallback
+                .extension_data
+                .get::<super::PendingPreparation>()
+                .is_none()
+        );
+        // Retaining the same candidate again must not log it twice.
+        session.set_last_known_step_context(&fallback).await;
+    }
+    let logs = std::fs::read_to_string(capture.path()).unwrap();
+    let summaries = logs
+        .lines()
+        .filter(|line| line.contains("step_preparation_us"))
+        .collect::<Vec<_>>();
+    match first_attempt {
+        FirstAttempt::Succeeds => assert!(summaries.is_empty()),
+        FirstAttempt::Retries => {
+            assert_eq!(summaries.len(), 1);
+            assert!(summaries[0].contains("retained=true"));
+            assert!(summaries[0].contains("deferred_us="));
+            assert!(summaries[0].contains(&format!("thread_id={}", session.thread_id)));
+            assert!(summaries[0].contains(&format!("turn_id={}", fallback.turn.sub_id)));
+            let id = fallback
+                .extension_data
+                .get::<super::PreparationId>()
+                .unwrap()
+                .0;
+            let key = format!("preparation_id={id}");
+            assert!(summaries[0].contains(&key));
+            assert!(
+                logs.lines()
+                    .any(|line| line.contains("world_state.build") && line.contains(&key))
+            );
+        }
+    }
     assert_eq!(
         requests
             .requests()
@@ -12473,7 +12657,7 @@ async fn abort_gracefully_emits_marker_before_turn_aborted() {
     assert!(rx.try_recv().is_err());
 }
 
-async fn submit_steer_only(
+pub(super) async fn submit_steer_only(
     sess: &Arc<Session>,
     input: Vec<ResolvedUserInput>,
     expected_turn_id: &str,
@@ -12997,6 +13181,7 @@ async fn steered_input_reopens_mailbox_delivery_for_current_turn() {
             TurnInput::UserInput {
                 metadata: crate::session::UserInputMetadata {
                     acceptance_order: Some(0),
+                    native_realtime_origin: codex_extension_api::NativeRealtimeOrigin::Typed,
                     ..Default::default()
                 },
                 content: vec![ResolvedUserInput::text("follow up".to_string())],
@@ -13052,6 +13237,7 @@ async fn stale_defer_mailbox_delivery_does_not_override_steered_input() {
             TurnInput::UserInput {
                 metadata: crate::session::UserInputMetadata {
                     acceptance_order: Some(0),
+                    native_realtime_origin: codex_extension_api::NativeRealtimeOrigin::Typed,
                     ..Default::default()
                 },
                 content: vec![ResolvedUserInput::text("follow up".to_string())],

@@ -28,6 +28,7 @@ fn add_from_api_key(servers: &mut HashMap<String, McpServerConfig>, api_key: Opt
                 http_headers: None,
                 env_http_headers: None,
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             auth: Default::default(),
             environment_id: crate::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),

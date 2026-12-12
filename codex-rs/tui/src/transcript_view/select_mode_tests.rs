@@ -325,14 +325,7 @@ fn configured_pager_page_motion_moves_the_select_cursor() {
         /*x*/ 0, /*y*/ 1, /*width*/ 32, /*height*/ 3,
     );
     let mut parked = Buffer::empty(parked_area);
-    view.render_parked(
-        parked_area,
-        &mut parked,
-        &cells,
-        /*active*/ None,
-        /*auxiliary*/ &[],
-        /*collapse_turn_details*/ false,
-    );
+    view.render_passive(parked_area, &mut parked, &cells);
     assert_eq!(view.position, saved_position);
     assert!(super::super::tests::text(&parked).contains("line 6"));
     let mut active = Buffer::empty(parked_area);
@@ -717,7 +710,7 @@ fn beginning_motion_finishes_at_the_first_grapheme_after_paging() {
     cells.insert(/*index*/ 0, cell(&["older"]));
     view.history_loaded(&cells, 0..1);
     view.history = TranscriptHistoryState::Complete;
-    view.complete_select_beginning(&cells);
+    view.finish_jump_to_beginning(&cells);
     press(&mut view, &cells, KeyCode::Char('v'));
     assert_eq!(view.selected_text(&cells).as_deref(), Some("o"));
 }

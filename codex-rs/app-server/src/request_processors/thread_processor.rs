@@ -24,16 +24,23 @@ use super::thread_lifecycle::thread_closing_for_resume;
 use super::*;
 use crate::connection_rpc_gate::ConnectionRpcGate;
 use crate::error_code::method_not_found;
+use crate::thread_image_references as images;
 use crate::thread_sample::SampleTask;
 use crate::thread_sample::SampleThread;
 use crate::thread_sample::generate_sample;
+use crate::turn_metadata::TurnCache;
 use codex_app_server_protocol::SelectedCapabilityRoot;
 use codex_app_server_protocol::ThreadHistoryMode as ApiThreadHistoryMode;
+use codex_app_server_protocol::ThreadImageReadParams;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadItemOutputDeferral;
 use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadItemRows;
 use codex_app_server_protocol::ThreadItemsListAnchor;
 use codex_app_server_protocol::ThreadItemsListCursor;
+use codex_app_server_protocol::ThreadItemsListPage;
+use codex_app_server_protocol::ThreadListRows;
+use codex_app_server_protocol::ThreadMetadataListParams;
 use codex_app_server_protocol::ThreadRevertParams;
 use codex_app_server_protocol::ThreadRevertResponse;
 use codex_app_server_protocol::ThreadRevertedNotification;
@@ -45,6 +52,7 @@ use codex_app_server_protocol::ThreadSectionAppearance;
 use codex_app_server_protocol::ThreadSectionChangedNotification;
 use codex_app_server_protocol::ThreadSectionMoveParams;
 use codex_app_server_protocol::ThreadSectionMoveResponse;
+use codex_app_server_protocol::ThreadTurnsListTurn;
 use codex_config::types::WindowsSandboxModeToml;
 use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ThreadIdleCause;
@@ -58,6 +66,7 @@ use codex_thread_store::LocalHistoryAccount;
 use codex_thread_store::PendingDaybreakPreference;
 use codex_thread_store::PersistContext;
 use codex_thread_store::StoredThreadSearchResult;
+use codex_thread_store::ThreadHistoryHead;
 use codex_thread_store::ThreadSearchObserver;
 use codex_thread_store::ThreadSearchSourceKind;
 use codex_utils_path_uri::LegacyAppPathString;
@@ -554,6 +563,7 @@ fn validate_dynamic_tools(tools: &[DynamicToolSpec]) -> Result<(), String> {
 
 #[derive(Clone)]
 pub(crate) struct ThreadRequestProcessor {
+    turn_cache: Arc<TurnCache>,
     pub(super) auth_manager: Arc<AuthManager>,
     pub(crate) thread_manager: Arc<ThreadManager>,
     pub(super) outgoing: Arc<OutgoingMessageSender>,
@@ -568,7 +578,7 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) thread_goal_processor: ThreadGoalRequestProcessor,
     pub(super) state_db: Option<StateDbHandle>,
     pub(super) log_db: Option<LogDbLayer>,
-    pub(super) background_tasks: TaskTracker,
+    pub(crate) background_tasks: TaskTracker,
     pub(super) sample_responses: Arc<crate::thread_sample::SampleResponseRegistry>,
     pub(super) skills_watcher: Arc<SkillsWatcher>,
     pub(super) turn_cost_worker: Option<crate::turn_cost_worker::TurnCostWorkerHandle>,
@@ -617,6 +627,7 @@ impl ThreadRequestProcessor {
         sample_responses: Arc<crate::thread_sample::SampleResponseRegistry>,
     ) -> Self {
         Self {
+            turn_cache: TurnCache::start(config.sqlite_config(), &thread_store),
             auth_manager,
             thread_manager,
             outgoing,
@@ -716,6 +727,7 @@ impl ThreadRequestProcessor {
 
     pub(crate) async fn thread_sample(
         &self,
+        request_id: &ConnectionRequestId,
         params: ThreadSampleParams,
         rpc_gate: Arc<ConnectionRpcGate>,
         context: RequestContext,
@@ -743,6 +755,8 @@ impl ThreadRequestProcessor {
             },
             &self.background_tasks,
             rpc_gate,
+            &self.outgoing,
+            request_id,
         )
         .await
     }
@@ -1051,10 +1065,29 @@ impl ThreadRequestProcessor {
     pub(crate) async fn thread_turns_list(
         &self,
         params: ThreadTurnsListParams,
+        experimental_api_enabled: bool,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.thread_turns_list_response_inner(params)
+        self.thread_turns_list_response_inner(params, experimental_api_enabled)
+            .await
+            .map(Some)
+    }
+
+    fn local_store(&self) -> Option<&LocalThreadStore> {
+        self.thread_store.as_any().downcast_ref()
+    }
+
+    pub(crate) async fn thread_metadata_list(
+        &self,
+        params: ThreadMetadataListParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let store = self
+            .local_store()
+            .ok_or_else(|| unsupported_thread_store_operation("list_metadata"))?;
+        self.turn_cache
+            .list(store, params)
             .await
             .map(|response| Some(response.into()))
+            .map_err(paginated_history_list_error)
     }
 
     pub(crate) async fn thread_items_list(
@@ -1070,6 +1103,7 @@ impl ThreadRequestProcessor {
             }
         };
         let started = std::time::Instant::now();
+        let defer_images = params.defer_images;
         let result = self.thread_items_list_response_inner(params).await;
         let page = result.as_ref().ok();
         tracing::debug!(
@@ -1079,18 +1113,83 @@ impl ThreadRequestProcessor {
             has_next_page = page.map(|page| page.next_cursor.is_some()),
             duration_ms = started.elapsed().as_millis() as u64,
             success = result.is_ok(),
-            "thread/items/list finished"
+            "thread/items/list page load finished"
         );
-        result.map(|response| Some(response.into()))
+        let page = result?;
+        let data = self.thread_item_rows(page.data, defer_images).await?;
+        let page = ThreadItemsListPage {
+            data,
+            next_cursor: page.next_cursor,
+            backwards_cursor: page.backwards_cursor,
+        };
+        Ok(Some(page.into()))
+    }
+
+    async fn thread_item_rows(
+        &self,
+        entries: Vec<ThreadItemEntry>,
+        defer_images: bool,
+    ) -> Result<ThreadItemRows, JSONRPCErrorError> {
+        if defer_images
+            && entries
+                .iter()
+                .any(|entry| images::may_have_inline_image(&entry.item))
+            && self.can_defer_images().await
+        {
+            return tokio::task::spawn_blocking(move || images::project_items(entries))
+                .await
+                .map_err(|_| internal_error("image reference worker failed"));
+        }
+        Ok(ThreadListRows::Original(entries))
+    }
+
+    async fn can_defer_images(&self) -> bool {
+        // Each deferred image read reloads the containing SQLite item. Keep images
+        // inline on NFS and when we cannot determine the filesystem type.
+        matches!(self.config.sqlite_config().is_nfs().await, Ok(false))
     }
 
     pub(crate) async fn thread_items_read(
         &self,
         params: ThreadItemsReadParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        Self::read_thread_items(self.thread_store.as_ref(), params)
-            .await
-            .map(|response| Some(response.into()))
+        let defer_images = params.defer_images;
+        let response = Self::read_thread_items(self.thread_store.as_ref(), params).await?;
+        let data = self.thread_item_rows(response.data, defer_images).await?;
+        Ok(Some(ThreadItemsReadResponse { data }.into()))
+    }
+
+    pub(crate) async fn thread_image_read(
+        &self,
+        params: ThreadImageReadParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let page = Self::read_thread_items(
+            self.thread_store.as_ref(),
+            ThreadItemsReadParams {
+                thread_id: params.thread_id,
+                turn_id: params.turn_id.clone(),
+                item_ids: vec![params.item_id.clone()],
+                defer_images: false,
+                defer_output: None,
+            },
+        )
+        .await?;
+        let item = page
+            .data
+            .into_iter()
+            .find(|entry| entry.turn_id == params.turn_id && entry.item.id() == params.item_id)
+            .ok_or_else(|| invalid_request("image is unavailable"))?;
+        let image = tokio::task::spawn_blocking(move || {
+            images::read_image(
+                item.item.payload,
+                params.index as usize,
+                params.source_key.as_deref(),
+            )
+        })
+        .await
+        .map_err(|_| internal_error("image read worker failed"))?
+        .ok_or_else(|| invalid_request("image is unavailable"))?;
+        Ok(Some(image.into()))
     }
 
     pub(crate) async fn thread_timeline_list(
@@ -1320,6 +1419,7 @@ impl ThreadRequestProcessor {
         request_context: RequestContext,
     ) -> Result<(), JSONRPCErrorError> {
         let ThreadStartParams {
+            use_search_mcp,
             model,
             model_provider,
             allow_provider_model_fallback,
@@ -1400,6 +1500,7 @@ impl ThreadRequestProcessor {
             developer_instructions,
             personality,
         );
+        typesafe_overrides.use_search_mcp = use_search_mcp;
         typesafe_overrides.ephemeral = ephemeral;
         let listener_task_context = self.listener_task_context();
         let request_trace = request_context.request_trace();
@@ -1457,7 +1558,15 @@ impl ThreadRequestProcessor {
     }
 
     pub(crate) async fn clear_all_thread_listeners(&self) {
-        self.thread_state_manager.clear_all_listeners().await;
+        let registrations = self.thread_state_manager.clear_all_listeners().await;
+        // Stopping filesystem watches can block for seconds on macOS.
+        // Keep the watcher alive on the blocking worker so cleanup
+        // doesn't delay SessionEnd hooks.
+        let watcher = Arc::clone(&self.skills_watcher);
+        tokio::task::spawn_blocking(move || {
+            drop(registrations);
+            drop(watcher);
+        });
     }
 
     pub(crate) async fn shutdown_threads(&self) {
@@ -2328,20 +2437,13 @@ impl ThreadRequestProcessor {
                 "thread/revert only supports paginated threads",
             ));
         }
-        let mut config = thread.config().await.as_ref().clone();
         // Give the replacement its own pending lifetime before removal revokes the old runtime.
-        let ema_cancellation = config
+        let ema_cancellation = thread
+            .config()
+            .await
             .config_layer_stack
             .mcp_ema_cancellation()
             .for_startup();
-        config.config_layer_stack = config
-            .config_layer_stack
-            .with_mcp_ema_cancellation(ema_cancellation);
-        let runtime_snapshot = ThreadRevertRuntimeSnapshot {
-            config,
-            settings: thread.restorable_thread_settings().await,
-            client_mcp_extensions: thread.client_mcp_extensions(),
-        };
 
         // Subscribe before shutdown so a pending idle unload either rejects this request or can
         // no longer race the replacement runtime. The same listener then drains Core's shutdown
@@ -2399,6 +2501,18 @@ impl ThreadRequestProcessor {
                 "thread {thread_id} listener stopped before draining shutdown events"
             ))
         })?;
+        // Shutdown drains accepted settings changes. Capture their final values
+        // before replacing the runtime, even if the user reverted during a save.
+        let mut config = thread.config().await.as_ref().clone();
+        config.config_layer_stack = config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(ema_cancellation);
+        let runtime_snapshot = ThreadRevertRuntimeSnapshot {
+            config,
+            settings: thread.restorable_thread_settings().await,
+            client_mcp_extensions: thread.client_mcp_extensions(),
+        };
+
         // The listener is drained: even an interrupted turn is durable now. Inspect only the
         // suffix being reverted and remember the revision, not a collection of turn IDs.
         let receipt_to_retire = async {
@@ -2601,6 +2715,23 @@ impl ThreadRequestProcessor {
                 "rollout path missing after reloading thread {thread_id}"
             ))
         })?;
+        // Revert can drop a session-only override. Refresh subscribers before they
+        // see thread/reverted and send their cached settings back on the next turn.
+        if let Some(notification) =
+            thread_settings_updated_notification(thread_id, &codex_thread).await
+        {
+            let subscribers = self
+                .thread_state_manager
+                .subscribed_connection_ids(thread_id)
+                .await;
+            ThreadScopedOutgoingMessageSender::new(
+                Arc::clone(&self.outgoing),
+                subscribers,
+                thread_id,
+            )
+            .send_server_notification(ServerNotification::ThreadSettingsUpdated(notification))
+            .await;
+        }
         // Revert keeps the existing thread state and subscriptions across the internal reload.
         // Start the replacement listener from that state instead of depending on the requesting
         // connection still being open.
@@ -2628,12 +2759,11 @@ impl ThreadRequestProcessor {
             thread_status,
             /*has_live_in_progress_turn*/ false,
         );
-        let (turns_backwards_cursor, items_backwards_cursor) =
-            Self::paginated_resume_backwards_cursors(self.thread_store.as_ref(), thread_id).await?;
+        let history_head = Self::read_history_head(self.thread_store.as_ref(), thread_id).await?;
         Ok(ThreadRevertResponse {
             thread,
-            turns_backwards_cursor,
-            items_backwards_cursor,
+            turns_backwards_cursor: history_head.turns_backwards_cursor,
+            items_backwards_cursor: history_head.items_backwards_cursor,
         })
     }
 
@@ -3393,16 +3523,21 @@ impl ThreadRequestProcessor {
         include_turns: bool,
         loaded_thread: &CodexThread,
     ) -> Result<Thread, ThreadReadViewError> {
+        if loaded_thread.config().await.ephemeral {
+            if include_turns {
+                return Err(ThreadReadViewError::InvalidRequest(
+                    "ephemeral threads do not support includeTurns".to_string(),
+                ));
+            }
+            let config_snapshot = loaded_thread.configured_snapshot().await;
+            return build_thread_from_loaded_snapshot(loaded_thread, &config_snapshot)
+                .map_err(ThreadReadViewError::JsonRpc);
+        }
+
         let persisted = self
             .load_persisted_thread_for_read(thread_id, /*include_turns*/ false)
             .await?;
         let config_snapshot = loaded_thread.configured_snapshot().await;
-        if include_turns && config_snapshot.ephemeral {
-            return Err(ThreadReadViewError::InvalidRequest(
-                "ephemeral threads do not support includeTurns".to_string(),
-            ));
-        }
-
         let mut thread = if let Some(mut thread) = persisted {
             if thread.path.is_none() {
                 thread.path = loaded_thread.rollout_path();
@@ -3456,14 +3591,17 @@ impl ThreadRequestProcessor {
     async fn thread_turns_list_response_inner(
         &self,
         params: ThreadTurnsListParams,
-    ) -> Result<ThreadTurnsListResponse, JSONRPCErrorError> {
+        experimental_api_enabled: bool,
+    ) -> Result<ClientResponsePayload, JSONRPCErrorError> {
         let ThreadTurnsListParams {
             thread_id,
+            defer_images,
             cursor,
             limit,
             sort_direction,
             items_view,
         } = params;
+        let items_view = items_view.unwrap_or(TurnItemsView::Summary);
         let thread_uuid = ThreadId::from_string(&thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
         match self
@@ -3476,15 +3614,32 @@ impl ThreadRequestProcessor {
             .await
         {
             Ok(thread) if thread.history_mode == ThreadHistoryMode::Paginated => {
-                return self
+                let page = self
                     .paginated_thread_turns_list_response(
                         thread_uuid,
                         cursor,
                         limit,
                         sort_direction,
                         items_view,
+                        experimental_api_enabled,
                     )
-                    .await;
+                    .await?;
+                if defer_images
+                    && items_view == TurnItemsView::Summary
+                    && page
+                        .data
+                        .iter()
+                        .flat_map(|entry| &entry.turn.items)
+                        .any(images::may_have_inline_image)
+                    && self.can_defer_images().await
+                {
+                    let projected =
+                        tokio::task::spawn_blocking(move || images::project_summaries(page))
+                            .await
+                            .map_err(|_| internal_error("image reference worker failed"))?;
+                    return Ok(projected.into());
+                }
+                return Ok(page.into());
             }
             Ok(_) => {}
             Err(ThreadStoreError::InvalidRequest { message })
@@ -3534,9 +3689,10 @@ impl ThreadRequestProcessor {
                 cursor: cursor.as_deref(),
                 limit,
                 sort_direction: sort_direction.unwrap_or(SortDirection::Desc),
-                items_view: items_view.unwrap_or(TurnItemsView::Summary),
+                items_view,
             },
         )
+        .map(ClientResponsePayload::from)
     }
 
     async fn thread_search_occurrences_response_inner(
@@ -3604,9 +3760,9 @@ impl ThreadRequestProcessor {
         cursor: Option<String>,
         limit: Option<u32>,
         sort_direction: Option<SortDirection>,
-        items_view: Option<TurnItemsView>,
+        items_view: TurnItemsView,
+        experimental_api_enabled: bool,
     ) -> Result<ThreadTurnsListResponse, JSONRPCErrorError> {
-        let items_view = items_view.unwrap_or(TurnItemsView::Summary);
         let page_size = thread_turns_page_size(limit);
         let sort_direction = match sort_direction.unwrap_or(SortDirection::Desc) {
             SortDirection::Asc => StoreSortDirection::Asc,
@@ -3619,44 +3775,52 @@ impl ThreadRequestProcessor {
             TurnItemsView::Summary => StoredTurnItemsView::Summary,
             TurnItemsView::Full => StoredTurnItemsView::NotLoaded,
         };
-        let page = self
-            .thread_store
-            .list_turns(StoreListTurnsParams {
-                thread_id,
-                include_archived: true,
-                cursor,
-                page_size,
-                sort_direction,
-                items_view: stored_items_view,
-            })
-            .await
-            .map_err(|err| match err {
-                ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-                ThreadStoreError::Unsupported { operation } => {
-                    unsupported_thread_store_operation(operation)
-                }
-                ThreadStoreError::ThreadNotFound { thread_id } => {
-                    invalid_request(format!("no rollout found for thread id {thread_id}"))
-                }
-                err => internal_error(format!("failed to list thread history: {err}")),
-            })?;
+        let params = StoreListTurnsParams {
+            thread_id,
+            include_archived: true,
+            cursor,
+            page_size,
+            sort_direction,
+            items_view: stored_items_view,
+        };
+        let metadata_store = self
+            .local_store()
+            .filter(|_| experimental_api_enabled && items_view == TurnItemsView::Summary);
+        let page = if let Some(store) = metadata_store {
+            store
+                .list_turns_with_sources(params, /*turn_id*/ None)
+                .await
+        } else {
+            self.thread_store.list_turns(params).await
+        }
+        .map_err(paginated_history_list_error)?;
+        let mut cache = self.turn_cache.open_reader(&page.turns).await;
         let mut turns = Vec::with_capacity(page.turns.len());
         for turn in page.turns {
+            let metadata = TurnCache::records(
+                cache.as_deref_mut(),
+                thread_id,
+                &turn,
+                /*after*/ None,
+                /*limit*/ 16,
+            )
+            .await;
             let mut turn = stored_turn_to_api_turn(turn, items_view)?;
             if matches!(items_view, TurnItemsView::Full) {
                 turn.items = self
                     .paginated_turn_full_items(thread_id, turn.id.as_str())
                     .await?;
             }
-            turns.push(turn);
+            turns.push(ThreadTurnsListTurn { turn, metadata });
         }
+        drop(cache);
         let loaded_thread = self.thread_manager.get_thread(thread_id).await.ok();
         let has_live_running_thread = match loaded_thread.as_ref() {
             Some(thread) => matches!(thread.agent_status().await, AgentStatus::Running),
             None => false,
         };
         normalize_thread_turns_status(
-            &mut turns,
+            turns.iter_mut().map(|entry| &mut entry.turn),
             self.thread_watch_manager
                 .loaded_status_for_thread(&thread_id.to_string())
                 .await,
@@ -3664,6 +3828,9 @@ impl ThreadRequestProcessor {
         );
         Ok(ThreadTurnsListResponse {
             data: turns,
+            items_revision: page
+                .items_revision
+                .filter(|_| items_view == TurnItemsView::NotLoaded || metadata_store.is_some()),
             next_cursor: page.next_cursor,
             backwards_cursor: page.backwards_cursor,
         })
@@ -3725,10 +3892,11 @@ impl ThreadRequestProcessor {
                     cursor.clone(),
                     Some(THREAD_TURNS_MAX_LIMIT as u32),
                     Some(SortDirection::Asc),
-                    Some(TurnItemsView::Full),
+                    TurnItemsView::Full,
+                    /*experimental_api_enabled*/ false,
                 )
                 .await?;
-            turns.extend(page.data);
+            turns.extend(page.data.into_iter().map(|entry| entry.turn));
             let Some(next_cursor) = page.next_cursor else {
                 return Ok(turns);
             };
@@ -3751,7 +3919,8 @@ impl ThreadRequestProcessor {
             /*cursor*/ None,
             params.limit,
             params.sort_direction,
-            params.items_view,
+            params.items_view.unwrap_or(TurnItemsView::Summary),
+            /*experimental_api_enabled*/ false,
         )
         .await
         .map(Into::into)
@@ -3783,37 +3952,14 @@ impl ThreadRequestProcessor {
             .await
     }
 
-    pub(super) async fn paginated_resume_backwards_cursors(
+    pub(super) async fn read_history_head(
         thread_store: &dyn ThreadStore,
         thread_id: ThreadId,
-    ) -> Result<(Option<String>, Option<String>), JSONRPCErrorError> {
-        let turns_page = thread_store
-            .list_turns(StoreListTurnsParams {
-                thread_id,
-                include_archived: true,
-                cursor: None,
-                page_size: 1,
-                sort_direction: StoreSortDirection::Desc,
-                items_view: StoredTurnItemsView::NotLoaded,
-            })
+    ) -> Result<ThreadHistoryHead, JSONRPCErrorError> {
+        thread_store
+            .read_history_head(thread_id)
             .await
-            .map_err(paginated_history_list_error)?;
-        let items_page = thread_store
-            .list_items(StoreListItemsParams {
-                item_ids: None,
-                thread_id,
-                turn_id: None,
-                include_archived: true,
-                position: None,
-                page_size: 1,
-                sort_direction: StoreSortDirection::Desc,
-                sort_key: StoreItemSortKey::CreatedAtOrdinal,
-                after_updated_at_ordinal: None,
-                before_updated_at_ordinal: None,
-            })
-            .await
-            .map_err(paginated_history_list_error)?;
-        Ok((turns_page.backwards_cursor, items_page.backwards_cursor))
+            .map_err(paginated_history_list_error)
     }
 
     async fn thread_items_list_response_inner(
@@ -3822,6 +3968,7 @@ impl ThreadRequestProcessor {
     ) -> Result<ThreadItemsListResponse, JSONRPCErrorError> {
         let ThreadItemsListParams {
             thread_id,
+            defer_images: _,
             turn_id,
             cursor,
             limit,
@@ -3878,19 +4025,8 @@ impl ThreadRequestProcessor {
                 }
                 err => internal_error(format!("failed to list thread items: {err}")),
             })?;
-        let mut data = Vec::with_capacity(page.items.len());
-        for stored_item in page.items {
-            let mut entry = stored_thread_item_to_entry(stored_item)?;
-            if let Some(options) = &defer_output
-                && entry.completed_at_ms.is_some()
-            {
-                entry.output_deferred = defer_item_output(&mut entry.item.payload, options);
-            }
-            data.push(entry);
-        }
-
         Ok(ThreadItemsListResponse {
-            data,
+            data: stored_thread_items_to_entries(page.items, defer_output.as_ref())?,
             next_cursor: page.next_cursor,
             backwards_cursor: page.backwards_cursor,
         })
@@ -3909,6 +4045,8 @@ impl ThreadRequestProcessor {
             thread_id,
             turn_id,
             item_ids,
+            defer_images: _,
+            defer_output,
         } = params;
         let thread_id = ThreadId::from_string(&thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
@@ -3937,13 +4075,9 @@ impl ThreadRequestProcessor {
                 }
                 err => internal_error(format!("failed to read thread items: {err}")),
             })?;
-        let data = page
-            .items
-            .into_iter()
-            .map(stored_thread_item_to_entry)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(ThreadItemsReadResponse { data })
+        Ok(ThreadItemsReadResponse {
+            data: stored_thread_items_to_entries(page.items, defer_output.as_ref())?,
+        })
     }
 
     async fn load_thread_turns_list_history(
@@ -4133,6 +4267,7 @@ impl ThreadRequestProcessor {
         };
 
         let ThreadResumeParams {
+            use_search_mcp,
             thread_id,
             history,
             path,
@@ -4388,6 +4523,7 @@ impl ThreadRequestProcessor {
             developer_instructions,
             personality,
         );
+        typesafe_overrides.use_search_mcp = use_search_mcp;
         if typesafe_overrides.approval_policy.is_none()
             && let Some(value) = request_overrides
                 .as_mut()
@@ -4639,22 +4775,17 @@ impl ThreadRequestProcessor {
                     /*has_live_in_progress_turn*/ false,
                 );
                 let config_snapshot = codex_thread.config_snapshot().await;
-                let (turns_backwards_cursor, items_backwards_cursor) =
+                let history_head =
                     if matches!(config_snapshot.history_mode, ThreadHistoryMode::Paginated) {
-                        match Self::paginated_resume_backwards_cursors(
-                            self.thread_store.as_ref(),
-                            thread_id,
-                        )
-                        .await
-                        {
-                            Ok(cursors) => cursors,
+                        match Self::read_history_head(self.thread_store.as_ref(), thread_id).await {
+                            Ok(history_head) => history_head,
                             Err(error) => {
                                 self.outgoing.send_error(request_id, error).await;
                                 return Ok(ControlFlow::Break(()));
                             }
                         }
                     } else {
-                        (None, None)
+                        ThreadHistoryHead::default()
                     };
                 let sandbox = config_snapshot.sandbox_policy().into();
                 let active_permission_profile = thread_response_active_permission_profile(
@@ -4723,8 +4854,9 @@ impl ThreadRequestProcessor {
                     collaboration_mode: Some(config_snapshot.collaboration_mode),
                     multi_agent_mode: MultiAgentMode::ExplicitRequestOnly,
                     initial_turns_page,
-                    turns_backwards_cursor,
-                    items_backwards_cursor,
+                    turns_backwards_cursor: history_head.turns_backwards_cursor,
+                    items_backwards_cursor: history_head.items_backwards_cursor,
+                    items_revision: history_head.items_revision,
                 };
 
                 let connection_id = request_id.connection_id;
@@ -5451,7 +5583,8 @@ impl ThreadRequestProcessor {
                 "`experimentalDisablePredictionMcp` requires `experimentalPredictionMode: true`",
             ));
         }
-        let has_config_overrides = params.model.is_some()
+        let has_config_overrides = params.use_search_mcp.is_some()
+            || params.model.is_some()
             || params.model_provider.is_some()
             || params.service_tier.is_some()
             || params.cwd.is_some()
@@ -5477,6 +5610,7 @@ impl ThreadRequestProcessor {
             ));
         }
         let ThreadForkParams {
+            use_search_mcp,
             thread_id,
             experimental_prediction_mode,
             experimental_disable_prediction_mcp,
@@ -5722,6 +5856,7 @@ impl ThreadRequestProcessor {
             developer_instructions,
             /*personality*/ None,
         );
+        typesafe_overrides.use_search_mcp = use_search_mcp;
         typesafe_overrides.ephemeral = ephemeral.then_some(true);
         let restore_approval_policy = typesafe_overrides.approval_policy.is_none();
         let restore_approvals_reviewer = typesafe_overrides.approvals_reviewer.is_none()
@@ -6303,9 +6438,7 @@ impl ThreadRequestProcessor {
                         .as_ref()
                         .is_none_or(|filter| source_kind_matches(&source, filter))
                     && cwd_filters.as_ref().is_none_or(|expected_cwds| {
-                        expected_cwds.iter().any(|expected_cwd| {
-                            path_utils::paths_match_after_normalization(&it.cwd, expected_cwd)
-                        })
+                        codex_rollout::matches_cwd_filters(&it.cwd, expected_cwds)
                     })
                 {
                     filtered.push(it);
@@ -6522,7 +6655,8 @@ fn build_thread_turns_page_response(
     apply_thread_turns_items_view(&mut turns, options.items_view);
     let page = paginate_thread_turns(turns, options.cursor, options.limit, options.sort_direction)?;
     Ok(ThreadTurnsListResponse {
-        data: page.turns,
+        data: page.turns.into_iter().map(Into::into).collect(),
+        items_revision: None,
         next_cursor: page.next_cursor,
         backwards_cursor: page.backwards_cursor,
     })
@@ -6577,8 +6711,8 @@ fn reconstruct_thread_turns_for_turns_list(
     turns
 }
 
-pub(super) fn normalize_thread_turns_status(
-    turns: &mut [Turn],
+pub(super) fn normalize_thread_turns_status<'a>(
+    turns: impl IntoIterator<Item = &'a mut Turn>,
     loaded_status: ThreadStatus,
     has_live_in_progress_turn: bool,
 ) {
@@ -6691,17 +6825,24 @@ fn is_deferrable_mcp_result(result: &codex_app_server_protocol::McpToolCallResul
     has_text
 }
 
-fn stored_thread_item_to_entry(
-    stored_item: codex_thread_store::StoredThreadItem,
-) -> Result<ThreadItemEntry, JSONRPCErrorError> {
-    let item = stored_thread_item_to_api_item(&stored_item)?;
-    Ok(ThreadItemEntry {
-        turn_id: stored_item.turn_id,
-        output_deferred: false,
-        started_at_ms: item.started_at_ms,
-        completed_at_ms: item.completed_at_ms,
-        item,
-    })
+fn stored_thread_items_to_entries(
+    items: Vec<codex_thread_store::StoredThreadItem>,
+    defer_output: Option<&ThreadItemOutputDeferral>,
+) -> Result<Vec<ThreadItemEntry>, JSONRPCErrorError> {
+    let mut entries = Vec::with_capacity(items.len());
+    for stored_item in items {
+        let mut item = stored_thread_item_to_api_item(&stored_item)?;
+        let output_deferred = item.completed_at_ms.is_some()
+            && defer_output.is_some_and(|options| defer_item_output(&mut item.payload, options));
+        entries.push(ThreadItemEntry {
+            turn_id: stored_item.turn_id,
+            output_deferred,
+            started_at_ms: item.started_at_ms,
+            completed_at_ms: item.completed_at_ms,
+            item,
+        });
+    }
+    Ok(entries)
 }
 
 fn stored_turn_to_api_turn(
@@ -6727,6 +6868,7 @@ fn stored_turn_to_api_turn(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Turn {
         id: turn.turn_id,
+        client_turn_id: turn.client_turn_id,
         root_turn_id: turn.root_turn_id,
         items,
         items_view,

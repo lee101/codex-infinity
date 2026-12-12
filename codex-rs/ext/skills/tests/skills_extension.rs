@@ -1030,7 +1030,7 @@ async fn selected_executor_catalog_caches_root_selections_per_turn_and_reuses_di
         .await;
 
     let prompt_fragments = registry.context_contributors()[0]
-        .contribute_thread_context(&session_store, &thread_store)
+        .contribute_thread_context(&session_store, &thread_store, &step_store)
         .await;
     assert!(prompt_fragments.is_empty());
 
@@ -1080,7 +1080,6 @@ async fn selected_executor_catalog_caches_root_selections_per_turn_and_reuses_di
             environments: vec![codex_extension_api::TurnInputEnvironment {
                 environment_id: turn_environment.environment_id.clone(),
                 cwd: turn_environment.cwd.clone(),
-                is_primary: true,
                 fs: &FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS),
             }],
         },
@@ -2732,7 +2731,6 @@ async fn root_qualified_locator_selects_only_the_matching_executor_skill() -> Te
             environments: vec![codex_extension_api::TurnInputEnvironment {
                 environment_id: "env-1".to_string(),
                 cwd: PathUri::parse("file:///workspace")?,
-                is_primary: true,
                 fs: &FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS),
             }],
         },
@@ -2826,7 +2824,7 @@ async fn model_context_window_scales_executor_and_cloud_catalogs() -> TestResult
     model_info.context_window = Some(10_000);
 
     let thread_fragments = registry.context_contributors()[0]
-        .contribute_thread_context(&session_store, &thread_store)
+        .contribute_thread_context(&session_store, &thread_store, &ExtensionData::new("step"))
         .await;
     assert!(thread_fragments.is_empty());
 
@@ -3428,6 +3426,7 @@ fn test_entry(
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TestConfig {
     include_instructions: bool,
+    catalog_layout: Option<codex_config::SkillCatalogLayout>,
     catalog_deltas_enabled: bool,
     omit_descriptions: bool,
     bundled_skills_enabled: bool,
@@ -3437,6 +3436,7 @@ struct TestConfig {
 fn default_config() -> TestConfig {
     TestConfig {
         include_instructions: true,
+        catalog_layout: Default::default(),
         catalog_deltas_enabled: false,
         omit_descriptions: false,
         bundled_skills_enabled: true,
@@ -3447,6 +3447,7 @@ fn default_config() -> TestConfig {
 fn skills_extension_config(config: &TestConfig) -> SkillsExtensionConfig {
     SkillsExtensionConfig {
         include_instructions: config.include_instructions,
+        catalog_layout: config.catalog_layout,
         catalog_deltas_enabled: config.catalog_deltas_enabled,
         omit_descriptions: config.omit_descriptions,
         max_context_tokens: None,

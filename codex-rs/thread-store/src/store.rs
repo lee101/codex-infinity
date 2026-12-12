@@ -1,4 +1,5 @@
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::realtime::RealtimeItem;
 use codex_rollout::ResponseItemEnvelope;
@@ -57,6 +58,7 @@ use crate::StoredThreadSection;
 use crate::StoredThreadSectionsPage;
 use crate::ThreadAttachmentOwnerPage;
 use crate::ThreadAttachmentPage;
+use crate::ThreadHistoryHead;
 use crate::ThreadMetadataPatch;
 use crate::ThreadOccurrenceSearchPage;
 use crate::ThreadPage;
@@ -106,6 +108,37 @@ impl ThreadStoreResumePreparation {
 impl fmt::Debug for ThreadStoreResumePreparation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ThreadStoreResumePreparation")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Data a [`ThreadStore`] has prepared before Core creates a thread.
+///
+/// Core does not inspect this value. It gives the value back to the store when creating the
+/// thread, allowing the store to reuse work started before Core startup. The value can only be
+/// used once because it may own resources that cannot be copied.
+pub struct ThreadStoreCreatePreparation {
+    state: Box<dyn Any + Send>,
+}
+
+impl ThreadStoreCreatePreparation {
+    pub fn new<T: Any + Send>(state: T) -> Self {
+        Self {
+            state: Box::new(state),
+        }
+    }
+
+    pub fn downcast<T: Any + Send>(self) -> Result<T, Self> {
+        match self.state.downcast::<T>() {
+            Ok(state) => Ok(*state),
+            Err(state) => Err(Self { state }),
+        }
+    }
+}
+
+impl fmt::Debug for ThreadStoreCreatePreparation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadStoreCreatePreparation")
             .finish_non_exhaustive()
     }
 }
@@ -173,6 +206,22 @@ pub trait ThreadStore: Any + Send + Sync {
 
     /// Creates a new live thread.
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()>;
+
+    /// Creates a thread using implementation-owned state prepared before Core startup.
+    ///
+    /// Stores should only override this when they also produce the preparation. Creation and
+    /// failure cleanup guarantees are the same as [`Self::create_thread`].
+    fn create_thread_with_preparation(
+        &self,
+        _params: CreateThreadParams,
+        _preparation: ThreadStoreCreatePreparation,
+    ) -> ThreadStoreFuture<'_, ()> {
+        Box::pin(async {
+            Err(ThreadStoreError::Unsupported {
+                operation: "create_thread_with_preparation",
+            })
+        })
+    }
 
     /// Stages host-owned metadata for a thread ID reserved before Core starts the thread.
     ///
@@ -286,6 +335,33 @@ pub trait ThreadStore: Any + Send + Sync {
         &self,
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredThreadHistory>;
+
+    /// Returns canonical session metadata; filesystem stores read only the rollout header.
+    fn read_session_meta(
+        &self,
+        params: LoadThreadHistoryParams,
+    ) -> ThreadStoreFuture<'_, SessionMeta> {
+        Box::pin(async move {
+            let thread_id = params.thread_id;
+            let find_meta = |items: Vec<RolloutItem>| {
+                items.into_iter().find_map(|item| match item {
+                    RolloutItem::SessionMeta(meta) if meta.meta.id == thread_id => Some(meta.meta),
+                    _ => None,
+                })
+            };
+            match self.load_latest_model_context(params.clone()).await {
+                Ok(context) => {
+                    if let Some(meta) = find_meta(context.items) {
+                        return Ok(meta);
+                    }
+                }
+                Err(ThreadStoreError::Unsupported { .. }) => {}
+                Err(err) => return Err(err),
+            }
+            find_meta(self.load_history(params).await?.items)
+                .ok_or(ThreadStoreError::ThreadNotFound { thread_id })
+        })
+    }
 
     /// Loads one logical call from authoritative persisted history. Separated-frame stores
     /// must override this method to include their frame table; a lagging projection must fail
@@ -715,6 +791,12 @@ pub trait ThreadStore: Any + Send + Sync {
         })
     }
 
+    /// Returns the latest turn and item cursors, including for archived threads.
+    /// Stores can read these together to avoid loading the underlying item payloads.
+    fn read_history_head(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ThreadHistoryHead> {
+        Box::pin(default_read_history_head(self, thread_id))
+    }
+
     /// Lists turns within a stored thread.
     fn list_turns(&self, _params: ListTurnsParams) -> ThreadStoreFuture<'_, TurnPage> {
         Box::pin(async {
@@ -870,4 +952,41 @@ pub trait ThreadStore: Any + Send + Sync {
             Ok(())
         })
     }
+}
+
+pub(crate) async fn default_read_history_head(
+    store: &(impl ThreadStore + ?Sized),
+    thread_id: ThreadId,
+) -> ThreadStoreResult<ThreadHistoryHead> {
+    // Read the item revision before the item cursor. A matching revision on a later
+    // turn page then covers that cursor as well as any intervening item reads.
+    let turns_page = store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: true,
+            cursor: None,
+            page_size: 1,
+            sort_direction: crate::SortDirection::Desc,
+            items_view: crate::StoredTurnItemsView::NotLoaded,
+        })
+        .await?;
+    let items_page = store
+        .list_items(ListItemsParams {
+            item_ids: None,
+            thread_id,
+            turn_id: None,
+            include_archived: true,
+            position: None,
+            page_size: 1,
+            sort_direction: crate::SortDirection::Desc,
+            sort_key: crate::ItemSortKey::CreatedAtOrdinal,
+            after_updated_at_ordinal: None,
+            before_updated_at_ordinal: None,
+        })
+        .await?;
+    Ok(ThreadHistoryHead {
+        turns_backwards_cursor: turns_page.backwards_cursor,
+        items_backwards_cursor: items_page.backwards_cursor,
+        items_revision: turns_page.items_revision,
+    })
 }

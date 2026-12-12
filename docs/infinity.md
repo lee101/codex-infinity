@@ -103,7 +103,7 @@ collaboration messages. A top-level `model_instructions_file`
 can override the base prompt with your own instructions.
 
 Production releases use an Infinity version suffix, for example
-`0.172.0-infinity.1`, with the current upstream release version. The numeric
+`0.177.0-infinity.1`, with the current upstream release version. The numeric
 version is sent to model discovery; retaining an old fork version can hide
 models that are available in the current upstream client. Raise it as part of every
 upstream merge, to at least the highest `minimal_client_version` in the bundled catalog.

@@ -33,6 +33,7 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
+use core_test_support::AnswerPrompt;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::SEARCH_CALENDAR_CREATE_TOOL;
 use core_test_support::apps_test_server::SEARCH_CALENDAR_NAMESPACE;
@@ -228,12 +229,11 @@ impl McpServerContributor<Config> for AppsMcpServerContributor {
                 McpServerContribution::HostedApps {
                     config,
                     protocol_mode: None,
+                    request_hook: None,
+                    auth_provider: None,
                 }
             } else {
-                McpServerContribution::Set {
-                    name: CODEX_APPS_MCP_SERVER_NAME.to_string(),
-                    config,
-                }
+                McpServerContribution::set(CODEX_APPS_MCP_SERVER_NAME.to_string(), config)
             };
             vec![contribution]
         })
@@ -275,7 +275,8 @@ fn format_labeled_requests_snapshot(
     )
 }
 
-fn configure_deferred_tool_world_state_without_agents(config: &mut Config) {
+fn configure_mcp_only_deferred_tools(config: &mut Config) {
+    config.experimental_request_user_input_enabled = false;
     config.update_plan_enabled = true;
     config.agents_enabled = false;
 }
@@ -640,13 +641,13 @@ impl CloudRefreshFixture {
         extensions.mcp_server_contributor(contributor.clone());
         extensions.turn_lifecycle_contributor(Arc::new(PublishServer {
             contributor,
-            server: McpServerContribution::Set {
-                name: "calendar".to_string(),
-                config: Box::new(serde_json::from_value(json!({
+            server: McpServerContribution::set(
+                "calendar".to_string(),
+                Box::new(serde_json::from_value(json!({
                     "url": format!("{}/api/codex/ps/mcp", apps.chatgpt_base_url),
                     "default_tools_approval_mode": "approve",
                 }))?),
-            },
+            ),
         }));
         let skills = Arc::new(PendingCatalog::default());
         extensions.turn_lifecycle_contributor(skills.clone());
@@ -909,10 +910,10 @@ async fn deferred_mcp_reprojection_waits_for_turn_start_and_binds_refreshed_tool
         .await?;
     let initial_projections = contributor.observed_markers.lock().unwrap().len();
 
-    *contributor.contributions.lock().unwrap() = vec![McpServerContribution::Set {
-        name: "refreshed".to_string(),
-        config: Box::new(test.config.mcp_servers.get()["initial"].clone()),
-    }];
+    *contributor.contributions.lock().unwrap() = vec![McpServerContribution::set(
+        "refreshed".to_string(),
+        Box::new(test.config.mcp_servers.get()["initial"].clone()),
+    )];
     test.codex.reproject_mcp_on_next_turn();
     test.codex.reproject_mcp_on_next_turn();
 
@@ -1461,7 +1462,7 @@ async fn apps_tool_pages_expose_shared_connector_namespaces_to_the_model() -> Re
         .await;
     let response = mount_sse_sequence(&server, completed_response_sequence(/*count*/ 1)).await;
     let mut builder = search_capable_apps_builder(apps_server.chatgpt_base_url)
-        .with_config(configure_deferred_tool_world_state_without_agents);
+        .with_config(configure_mcp_only_deferred_tools);
     let test = builder.build_with_auto_env(&server).await?;
     wait_for_mcp_server(&test.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
     test.submit_turn("Which apps are available?").await?;
@@ -1722,15 +1723,18 @@ async fn code_mode_refreshes_direct_tool_routing_between_turns(
                 "calendar declaration on turn {index}",
             );
             if index > 0 && !expect_direct {
-                let removed = format!("- {SEARCH_CALENDAR_NAMESPACE}");
+                let deferred = format!(
+                    "- {SEARCH_CALENDAR_NAMESPACE}.{SEARCH_CALENDAR_CREATE_TOOL} → mcp__codex_apps__calendar_create_event"
+                );
                 assert!(
                     appended.iter().any(|item| {
                         item["role"] == "developer"
-                            && item["content"][0]["text"]
-                                .as_str()
-                                .is_some_and(|text| text.lines().any(|line| line == removed))
+                            && item["content"][0]["text"].as_str().is_some_and(|text| {
+                                text.contains("now deferred")
+                                    && text.lines().any(|line| line == deferred)
+                            })
                     }),
-                    "missing calendar removal on turn {index}"
+                    "missing calendar deferral on turn {index}"
                 );
             }
             previous_input.clone_from(input);
@@ -1761,7 +1765,7 @@ async fn deferred_tool_world_state_tracks_initial_unchanged_and_removed_namespac
     let apps_server = AppsTestServer::mount_searchable(&server).await?;
     let response = mount_sse_sequence(&server, completed_response_sequence(/*count*/ 3)).await;
     let mut builder = search_capable_apps_builder(apps_server.chatgpt_base_url.clone())
-        .with_config(configure_deferred_tool_world_state_without_agents);
+        .with_config(configure_mcp_only_deferred_tools);
     let test = builder.build_with_auto_env(&server).await?;
     wait_for_mcp_server(&test.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
 
@@ -1850,8 +1854,8 @@ async fn initially_empty_deferred_tool_world_state_is_not_rendered_or_persisted(
 
     let server = responses::start_mock_server().await;
     let response = mount_sse_sequence(&server, completed_response_sequence(/*count*/ 1)).await;
-    let mut builder = core_test_support::test_codex::test_codex()
-        .with_config(configure_deferred_tool_world_state_without_agents);
+    let mut builder =
+        core_test_support::test_codex::test_codex().with_config(configure_mcp_only_deferred_tools);
     let test = builder.build_with_auto_env(&server).await?;
     test.submit_turn("inspect empty deferred tools").await?;
 
@@ -1889,7 +1893,7 @@ async fn deferred_tool_world_state_survives_resume_without_duplicate_updates() -
     let apps_server = AppsTestServer::mount_searchable(&server).await?;
     let response = mount_sse_sequence(&server, completed_response_sequence(/*count*/ 2)).await;
     let mut builder = search_capable_apps_builder(apps_server.chatgpt_base_url.clone())
-        .with_config(configure_deferred_tool_world_state_without_agents);
+        .with_config(configure_mcp_only_deferred_tools);
     let initial = builder.build_with_auto_env(&server).await?;
     wait_for_mcp_server(&initial.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
     initial
@@ -1922,7 +1926,7 @@ async fn deferred_tool_world_state_survives_resume_without_duplicate_updates() -
         })
     );
     let mut resume_builder = search_capable_apps_builder(apps_server.chatgpt_base_url)
-        .with_config(configure_deferred_tool_world_state_without_agents);
+        .with_config(configure_mcp_only_deferred_tools);
     let resumed = resume_builder.restart(&server, &initial).await?;
     drop(initial);
     wait_for_mcp_server(&resumed.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
@@ -2079,9 +2083,9 @@ async fn apps_guidance_and_deferred_namespace_appear_after_recovery_within_a_tur
     );
 
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -2089,7 +2093,7 @@ async fn apps_guidance_and_deferred_namespace_appear_after_recovery_within_a_tur
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -2285,9 +2289,9 @@ async fn code_mode_discovered_apps_tool_survives_startup_failure_and_recovers() 
     })
     .await;
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: discovered.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &discovered,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -2295,7 +2299,7 @@ async fn code_mode_discovered_apps_tool_survives_startup_failure_and_recovers() 
                     },
                 )]),
             },
-        })
+        )
         .await?;
 
     // This prompt is after the invocation in the second cell: the function must still exist,
@@ -2335,9 +2339,9 @@ async fn code_mode_discovered_apps_tool_survives_startup_failure_and_recovers() 
         .send(())
         .expect("the shared Apps retry should still be waiting");
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: invoked.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &invoked,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -2345,7 +2349,7 @@ async fn code_mode_discovered_apps_tool_survives_startup_failure_and_recovers() 
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))

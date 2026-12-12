@@ -205,7 +205,7 @@ pub struct ThreadSectionAppearance {
 pub struct Thread {
     /// Identifier for this thread. Codex-generated thread IDs are UUIDv7.
     pub id: String,
-    /// Current environments for a loaded thread, in priority order, primary first.
+    /// Current environments for a loaded thread. Only a sole selection is the default.
     /// `null` means the thread is not loaded or the server does not expose its selection.
     /// An empty list means no environments are selected. This does not report connection status.
     #[experimental("thread.environments")]
@@ -397,16 +397,19 @@ impl<'de> Deserialize<'de> for Thread {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct Turn {
+#[schemars(rename = "Turn")]
+#[ts(export_to = "v2/", concrete(Item = ThreadItem))]
+pub struct Turn<Item = ThreadItem> {
     /// Identifier for this turn. Codex-generated turn IDs are UUIDv7.
     pub id: String,
+    /// Opaque identifier supplied by the caller when starting this turn, if any.
+    pub client_turn_id: Option<String>,
     /// ID of the first turn in the chain of work that led to this turn.
     /// Pass this as `rootTurnId` when starting work on behalf of this turn.
     /// May be null in older history or a `review/start` response.
     pub root_turn_id: Option<String>,
     /// Thread items currently included in this turn payload.
-    pub items: Vec<ThreadItem>,
+    pub items: Vec<Item>,
     /// Describes how much of `items` has been loaded for this turn.
     #[serde(default)]
     pub items_view: TurnItemsView,

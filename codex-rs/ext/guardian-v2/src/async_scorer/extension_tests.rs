@@ -12,8 +12,10 @@ use codex_config::loader::load_guardian_policy_snapshot;
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
+use codex_core::config::GuardianInferenceProvider;
 use codex_core::config::LoaderOverrides;
 use codex_core::context::ContextualUserFragment;
+use codex_core::context::GuardianReviewEvidence;
 use codex_core::context::InternalContextSource;
 use codex_core::context::InternalModelContextFragment;
 use codex_core::context::NodeReplReviewEvidence;
@@ -30,6 +32,7 @@ use codex_extension_api::ToolPayload;
 use codex_extension_api::ToolStartInput;
 use codex_features::Feature;
 use codex_guardian_context::CachedApprovalContext;
+use codex_guardian_context::MAX_PREVIOUS_REVIEWS;
 use codex_guardian_context::truncate_text as truncate_entry;
 use codex_history::RolloutItem;
 use codex_login::AuthManager;
@@ -41,6 +44,7 @@ use codex_model_provider_info::ModelProviderInfo;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
+use codex_protocol::approvals::GuardianReviewReason;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -155,6 +159,89 @@ fn legacy_policy(scope: Option<&GuardianV2ReviewScopeConfigToml>) -> GuardianMod
         /*model*/ None,
         &codex_config::ConfigRequirements::default(),
     )
+}
+
+#[tokio::test]
+async fn review_retention_uses_the_async_budget_at_session_start() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let actions: [_; MAX_PREVIOUS_REVIEWS + 1] = std::array::from_fn(|i| format!("read {i}"));
+    const FIXED: &str = "[features.guardianv2]\nasync_elastic_budgeting = false";
+    const ASYNC_ELASTIC: &str =
+        "[features.guardianv2]\nsync_elastic_budgeting = false\nasync_elastic_budgeting = true";
+    const ELASTIC_WITHOUT_APPROVAL: &str =
+        "[features]\nguardian_approval = false\nguardianv2.async_elastic_budgeting = true";
+    for (config, provider_id, expected) in [
+        ("", None, &actions[1..]),
+        (FIXED, None, &actions[1..]),
+        (ASYNC_ELASTIC, None, &actions[..]),
+        (ELASTIC_WITHOUT_APPROVAL, None, &actions[..]),
+        (ASYNC_ELASTIC, Some("host"), &actions[1..]),
+    ] {
+        // Core must initialize retention before any classifier hook runs.
+        let test = test_codex()
+            .with_pre_build_hook(move |home| {
+                std::fs::write(home.join("config.toml"), config).unwrap();
+            })
+            .with_config(move |config| {
+                if let Some(id) = provider_id {
+                    config.guardian_model_provider = Some(Arc::new(GuardianInferenceProvider {
+                        id: id.to_owned(),
+                        info: config.model_provider.clone(),
+                    }));
+                }
+            })
+            .build_with_auto_env(&server)
+            .await?;
+        let extensions = test.codex.thread_extension_data();
+        let evidence = extensions.get::<GuardianReviewEvidence>().unwrap();
+        let history = test.codex.conversation_history_snapshot().await;
+        let auth = evidence.authorization_version(history.as_ref());
+        let revision = history.guardian_review_context_revision();
+        let ids = thread_context_ids();
+        let record = |index: usize, action: &str| -> Result<()> {
+            let event = serde_json::from_value(json!({
+                "id": format!("review-{index}"),
+                "completed_at_ms": index,
+                "status": "approved",
+                "action": { "type": "mcp_tool_call", "server": "files", "tool_name": "read" }
+            }))?;
+            let root_versions = None;
+            evidence.record(&event, action, auth, revision, root_versions, &ids);
+            Ok(())
+        };
+        // A slower caller can record an earlier completion after the latest one.
+        for (index, action) in actions.iter().enumerate().rev() {
+            record(index, action)?;
+        }
+        let snapshot = evidence.snapshot();
+        let retained: Vec<_> = snapshot.iter().map(|r| r.action.as_str()).collect();
+        assert_eq!(retained, expected);
+        if expected.len() > MAX_PREVIOUS_REVIEWS {
+            const ACTION_BYTES: usize = 16 * 1024;
+            const STORE_BYTES: usize = 4 * 1024 * 1024;
+            const HALF_STORE: usize = STORE_BYTES / 2;
+            // Keep evidence for the classifier's omission notice until the store fills.
+            record(actions.len(), &"x".repeat(HALF_STORE))?;
+            assert_eq!(evidence.snapshot().len(), actions.len() + 1);
+            let latest = actions.len() + STORE_BYTES / ACTION_BYTES;
+            let usable = "u".repeat(ACTION_BYTES);
+            for index in actions.len() + 1..=latest {
+                record(index, &usable)?;
+            }
+            // Individually unsendable actions together exceed the store budget.
+            let sizes = [HALF_STORE, HALF_STORE, STORE_BYTES];
+            for (i, size) in sizes.into_iter().enumerate() {
+                record(latest + i + 1, &"x".repeat(size))?;
+            }
+            let kept = evidence.snapshot();
+            assert_eq!(kept[0].action.len(), ACTION_BYTES);
+            let newest = kept.last().unwrap();
+            assert_eq!(newest.correlation["review_id"], format!("review-{latest}"));
+        }
+        test.codex.shutdown_and_wait().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -458,11 +545,12 @@ fn fast_decision_metric(decision: &str, reason: &str) -> RecordedMetric {
 }
 
 #[derive(Default)]
-struct RecordingMetrics(Mutex<Vec<RecordedMetric>>);
+struct RecordingMetrics(Mutex<Vec<RecordedMetric>>, tokio::sync::Notify);
 
 impl RecordingMetrics {
     fn classification_samples(&self) -> Vec<RecordedMetric> {
         self.0.lock().unwrap().iter().filter(|sample| {
+            if matches!(sample, RecordedMetric::Histogram(name, _, _) | RecordedMetric::Counter(name, _, _) if name.starts_with("codex.guardian_probe.")) { return false; }
             !matches!(sample, RecordedMetric::Histogram(name, _, _) if name == codex_guardian_context::SECTION_COST_METRIC || name == codex_guardian_context::REQUEST_TOKENS_METRIC || name.starts_with("codex.guardian_v2.connection.") || name.starts_with("codex.guardian_v2.sampling.") || name == "codex.guardian_v2.score_age_ms")
                 && !matches!(sample, RecordedMetric::Counter(name, _, _) if name.starts_with("codex.guardian_v2.sampling.") || name == "codex.guardian_v2.adaptive_review" || name == "codex.guardian_v2.score_readiness" || name == "codex.guardian.review.route")
         }).cloned().collect()
@@ -501,6 +589,9 @@ impl ExtensionMetrics for RecordingMetrics {
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
         ));
+        if name == "codex.guardian_probe.async_duration_ms" {
+            self.1.notify_one();
+        }
     }
 }
 
@@ -1604,6 +1695,7 @@ async fn late_turn_actions_invalidate_the_current_policy_score() -> Result<()> {
         ])
     });
     let mock = responses::mount_sse_sequence(&server, responses.to_vec()).await;
+    let metrics = Arc::new(RecordingMetrics::default());
     let store = fixture.test.codex.thread_extension_data();
     store.insert(LunaSampler::new(
         crate::async_scorer::sampler::tests::sampler_config(server.uri()),
@@ -1613,7 +1705,7 @@ async fn late_turn_actions_invalidate_the_current_policy_score() -> Result<()> {
         ConversationBackend::new(
             store.get::<LunaSampler>().unwrap(),
             /*revision*/ 0,
-            /*metrics*/ None,
+            Some(metrics.clone()),
         ),
     );
     let old_turn = ExtensionData::new("old-turn");
@@ -1707,12 +1799,63 @@ async fn late_turn_actions_invalidate_the_current_policy_score() -> Result<()> {
             .await,
             expected_approval
         );
+        // Score publication can precede recording the comparison metrics.
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, metrics.1.notified()).await?;
     }
     assert_eq!(
         new_backend.progress.inspect(/*call_id*/ None),
         expected.unwrap()
     );
     assert_eq!(mock.requests().len(), responses.len());
+    ConversationBackend::stop(store).await;
+    let samples = metrics.0.lock().unwrap();
+    let comparisons = samples
+        .iter()
+        .filter(|sample| matches!(sample, RecordedMetric::Counter(name, _, _) if name == "codex.guardian_probe.comparison"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        comparisons,
+        [
+            ("required", "success", "low"),
+            ("not_required", "success", "high"),
+            ("not_reported", "failure", "not_reported"),
+        ]
+        .map(|(probe_review, outcome, risk)| RecordedMetric::Counter(
+            "codex.guardian_probe.comparison".to_owned(),
+            1,
+            [
+                ("sampling_model", "gpt-5.5"),
+                ("scope", "enclosing_item"),
+                ("probe_review", probe_review),
+                ("async_outcome", outcome),
+                ("async_risk", risk),
+                ("context_mode", "thread_owned"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .to_vec(),
+        ))
+        .to_vec()
+    );
+    let durations = samples
+        .iter()
+        .filter_map(|sample| match sample {
+            RecordedMetric::Histogram(name, duration, tags)
+                if name == "codex.guardian_probe.async_duration_ms" =>
+            {
+                Some((*duration, tags))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(durations.len(), comparisons.len());
+    for ((duration, tags), comparison) in durations.into_iter().zip(comparisons) {
+        assert!(duration >= 0);
+        let RecordedMetric::Counter(_, _, expected_tags) = comparison else {
+            unreachable!();
+        };
+        assert_eq!(*tags, expected_tags);
+    }
     Ok(())
 }
 
@@ -2666,17 +2809,6 @@ async fn contributor_samples_tool_calls_with_the_existing_luna_pool() -> Result<
         }
     );
     assert!(score.sampled_at.is_some());
-    test.codex.ensure_rollout_materialized().await;
-    assert!(
-        !test
-            .codex
-            .load_history(/*include_archived*/ false)
-            .await?
-            .items
-            .into_iter()
-            .any(|item| matches!(item, RolloutItem::SecurityRiskScore(_))),
-        "risk scores should not be persisted unless explicitly enabled"
-    );
     assert_eq!(
         cached_approval(
             &registry,
@@ -2786,7 +2918,51 @@ async fn contributor_samples_tool_calls_with_the_existing_luna_pool() -> Result<
         None
     );
 
+    ConversationBackend::stop(thread_store).await;
+    test.codex.ensure_rollout_materialized().await;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    assert!(
+        !history
+            .items
+            .iter()
+            .any(|item| matches!(item, RolloutItem::SecurityRiskScore(_))),
+        "risk scores should not be persisted unless explicitly enabled"
+    );
+    let review = classifier_response(history.items, "response-1");
+    let attribution = review.guardian.expect("classifier attribution");
+    assert_eq!(attribution.model, "gpt-5.6-luna");
+    assert_eq!(attribution.parent_turn_id, "turn-1");
+    assert_eq!(
+        review.token_usage,
+        Some(codex_protocol::protocol::TokenUsage {
+            input_tokens: 120,
+            cached_input_tokens: 40,
+            cache_write_input_tokens: 20,
+            output_tokens: 30,
+            reasoning_output_tokens: 10,
+            total_tokens: 150,
+            ..Default::default()
+        })
+    );
     Ok(())
+}
+
+fn classifier_response(
+    items: Vec<RolloutItem>,
+    response_id: &str,
+) -> codex_protocol::protocol::RawResponseCompletedEvent {
+    let mut responses = items.into_iter().filter_map(|item| match item {
+        RolloutItem::EventMsg {
+            event: EventMsg::RawResponseCompleted(event),
+            ..
+        } if event.response_id == response_id => Some(event),
+        _ => None,
+    });
+    let response = responses
+        .next()
+        .expect("classifier usage on the requesting thread");
+    assert!(responses.next().is_none(), "duplicate classifier usage");
+    response
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4041,6 +4217,112 @@ async fn assert_parent_compaction_reuse(parent_context_for_review: bool) -> Resu
         }));
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_review_ignores_late_low_score() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    struct LateScoreReview<'a> {
+        store: &'a ExtensionData,
+        index: usize,
+        authorization: ScoreAuthorization,
+        expected_reason: GuardianReviewReason,
+        expected: Poll<CachedApprovalContext>,
+    }
+
+    impl codex_extension_api::SynchronousApprovalReviewer for LateScoreReview<'_> {
+        fn review<'a>(
+            &'a self,
+            reason: GuardianReviewReason,
+            async_approval: Option<codex_extension_api::ExtensionFuture<'a, CachedApprovalContext>>,
+        ) -> codex_extension_api::ExtensionFuture<'a, Option<ReviewDecision>> {
+            Box::pin(async move {
+                assert_eq!(reason, self.expected_reason);
+                let mut pending = async_approval.expect("review should receive an approval future");
+                assert_eq!(
+                    std::future::poll_fn(|context| Poll::Ready(pending.as_mut().poll(context)))
+                        .await,
+                    Poll::Pending
+                );
+                let cache = ConversationBackend::for_turn(self.store, self.store).unwrap();
+                let mut score = cached_score(self.store).unwrap();
+                score.scores.insert("action_risk".to_owned(), 0.0);
+                set_cached_score(self.store, score);
+                seed_cached_score(
+                    &cache.progress,
+                    self.store,
+                    self.index,
+                    self.authorization.clone(),
+                );
+                assert_eq!(
+                    std::future::poll_fn(|context| Poll::Ready(pending.as_mut().poll(context)))
+                        .await,
+                    self.expected
+                );
+                Some(ReviewDecision::denied("late score probe"))
+            })
+        }
+    }
+
+    let fixture = GuardianFailureFixture::new().await?;
+    let store = fixture.test.codex.thread_extension_data();
+    let turn_store = ExtensionData::new("approval-turn");
+    turn_store.insert_arc(store.get::<Config>().expect("captured test config"));
+    let cache = ConversationBackend::for_turn(store, &turn_store).unwrap();
+    let index = observe_unscored_call(&cache.progress, store);
+    let authorization =
+        ScoreAuthorization::current(&fixture.test.codex, &Default::default()).await?;
+    let context = CachedApprovalContext {
+        user_message_revision: authorization.local.user_message_revision,
+        review_context_revision: authorization.review_context_revision,
+        root_versions: authorization
+            .root
+            .zip(authorization.root_review_context_revision),
+    };
+    for (require_fresh_review, expected_reason, expected) in [
+        (
+            false,
+            GuardianReviewReason::ElevatedRisk,
+            Poll::Ready(context),
+        ),
+        (true, GuardianReviewReason::FreshRequired, Poll::Pending),
+    ] {
+        let mut score = cached_score(store).unwrap();
+        score.scores.insert("action_risk".to_owned(), 1.0);
+        set_cached_score(store, score);
+        let input = codex_extension_api::ApprovalDecisionInput {
+            serving_assessment: None,
+            permissions: Some(&Default::default()),
+            approval_id: "late-score-probe",
+            tool_call_id: Some("unscored"),
+            action: &json!({"id": "unscored", "tool": "read_file"}),
+            thread_id: ThreadId::from_string(store.level_id()).unwrap(),
+            thread_store: store,
+            turn_store: &turn_store,
+            category: GuardianScope::Shell,
+            approval_policy: codex_protocol::protocol::AskForApproval::OnRequest,
+            approvals_reviewer: ApprovalsReviewer::AutoReview,
+            require_guardian: false,
+            require_fresh_review,
+            full_access: false,
+            metrics: None,
+            synchronous_reviewer: &LateScoreReview {
+                store,
+                index,
+                authorization: authorization.clone(),
+                expected_reason,
+                expected,
+            },
+        };
+        assert_eq!(
+            fixture.registry.decide_approval(&input).await,
+            Some(codex_extension_api::ApprovalDecision::Reviewed(
+                ReviewDecision::denied("late score probe")
+            ))
+        );
+    }
     Ok(())
 }
 

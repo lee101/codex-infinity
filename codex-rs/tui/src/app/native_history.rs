@@ -13,11 +13,15 @@ struct PendingCell {
     appended_result: bool,
     source: Arc<dyn HistoryCell>,
     owner: std::sync::Weak<dyn HistoryCell>,
+    /// Original render sources while an interrupted reply has only partly drained.
+    interrupted_sources: Option<Arc<[Arc<dyn HistoryCell>]>>,
 }
 
 #[derive(Default)]
 pub(super) struct NativeHistory {
     pending: VecDeque<PendingCell>,
+    /// Width shared by all printed fragments of the current answer, if any.
+    pub(super) streamed_width: Option<u16>,
 }
 
 pub(super) fn is_pending(cell: &dyn HistoryCell) -> bool {
@@ -31,6 +35,27 @@ impl NativeHistory {
         self.pending
             .iter()
             .any(|entry| Arc::ptr_eq(&entry.source, cell))
+    }
+
+    /// Retire a corrected fragment's queued output and return its printed prefix.
+    pub(super) fn take_printed_sources(
+        &mut self,
+        cell: &Arc<dyn HistoryCell>,
+    ) -> Vec<Arc<dyn HistoryCell>> {
+        let owner = Arc::downgrade(cell);
+        let Some(next) = self.pending.iter().find(|entry| entry.owner.ptr_eq(&owner)) else {
+            return vec![cell.clone()];
+        };
+        let printed = next
+            .interrupted_sources
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .take_while(|source| !Arc::ptr_eq(source, &next.source))
+            .cloned()
+            .collect();
+        self.pending.retain(|entry| !entry.owner.ptr_eq(&owner));
+        printed
     }
 
     pub(super) fn insert(&mut self, cell: &Arc<dyn HistoryCell>) -> bool {
@@ -47,6 +72,7 @@ impl NativeHistory {
             appended_result: false,
             source: cell.clone(),
             owner: Arc::downgrade(cell),
+            interrupted_sources: None,
         });
     }
 
@@ -63,6 +89,7 @@ impl NativeHistory {
             appended_result: true,
             source: Arc::new(result.clone()),
             owner: Arc::downgrade(owner),
+            interrupted_sources: None,
         });
         true
     }
@@ -89,10 +116,20 @@ impl NativeHistory {
                     appended_result: false,
                     source: consolidated.clone(),
                     owner: Arc::downgrade(consolidated),
+                    interrupted_sources: None,
                 },
             );
         } else {
+            let mut sources = None;
+            let interrupted = consolidated
+                .as_any()
+                .downcast_ref::<history_cell::AgentMarkdownCell>()
+                .is_some_and(|cell| cell.interrupted_item.is_some());
             for entry in self.pending.iter_mut().filter(|entry| belongs(entry)) {
+                if interrupted && entry.interrupted_sources.is_none() {
+                    entry.interrupted_sources =
+                        Some(Arc::clone(sources.get_or_insert_with(|| previous.into())));
+                }
                 entry.owner = Arc::downgrade(consolidated);
             }
         }
@@ -126,6 +163,7 @@ impl NativeHistory {
 
     /// A deliberate native resize/rollback replay supersedes queued settled output.
     pub(super) fn replayed(&mut self) {
+        self.streamed_width = None;
         let mut blocked = false;
         self.pending.retain(|entry| {
             blocked |= is_pending(entry.source.as_ref());
@@ -153,7 +191,7 @@ impl App {
             self.native_history.pending.pop_front();
         }
         for cell in ready {
-            self.render_inserted_history_cell(tui, &cell, /*deferred*/ false);
+            self.render_inserted_history_cell(tui, &cell);
         }
         if self
             .native_history

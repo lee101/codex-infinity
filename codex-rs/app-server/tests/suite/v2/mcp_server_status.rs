@@ -299,6 +299,7 @@ async fn mcp_server_status_discovers_thread_inventory(
             .request(|request_id| ClientRequest::McpServerStatusList {
                 request_id,
                 params: ListMcpServerStatusParams {
+                    connector_id: None,
                     environment_id: None,
                     thread_id: Some(thread.id.clone()),
                     server_name,
@@ -375,6 +376,7 @@ async fn mcp_server_status_list_discovers_only_the_requested_page() -> Result<()
             .request(|request_id| ClientRequest::McpServerStatusList {
                 request_id,
                 params: ListMcpServerStatusParams {
+                    connector_id: None,
                     environment_id: None,
                     thread_id: None,
                     server_name: None,
@@ -409,6 +411,82 @@ async fn mcp_server_status_list_discovers_only_the_requested_page() -> Result<()
     Ok(())
 }
 
+#[test_case(false, McpServerStatusDetail::Full; "standalone")]
+#[test_case(true, McpServerStatusDetail::ToolsAndAuthOnly; "thread runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_server_status_filters_tools_by_connector(
+    thread_runtime: bool,
+    detail: McpServerStatusDetail,
+) -> Result<()> {
+    let server = MockServer::start().await;
+    let tools = vec![
+        json!({
+            "name": "search",
+            "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+            "_meta": {"connector_id": "finder"},
+        }),
+        json!({
+            "name": "open",
+            "inputSchema": {"type": "object"},
+            "_meta": {"connectorId": "finder"},
+        }),
+        json!({
+            "name": "send",
+            "inputSchema": {"type": "object"},
+            "_meta": {"connector_id": "mail"},
+        }),
+        json!({"name": "other", "inputSchema": {"type": "object"}}),
+    ];
+    let apps =
+        AppsTestServer::mount_with_tools(&server, Arc::new(std::sync::Mutex::new(tools))).await?;
+    let (_home, mut app_server) = start_resource_test_app_server(
+        &apps.chatgpt_base_url,
+        &server.uri(),
+        ResourceTestEnvironment::Auto,
+    )
+    .await?;
+    let thread_id = if thread_runtime {
+        Some(
+            app_server
+                .start_thread(ThreadStartParams::default())
+                .await?
+                .thread
+                .id,
+        )
+    } else {
+        None
+    };
+    let request = |request_id, connector_id: Option<&str>| ClientRequest::McpServerStatusList {
+        request_id,
+        params: ListMcpServerStatusParams {
+            cursor: None,
+            limit: None,
+            detail: Some(detail),
+            thread_id: thread_id.clone(),
+            server_name: Some("codex_apps".to_string()),
+            connector_id: connector_id.map(str::to_owned),
+            environment_id: None,
+        },
+    };
+    let filtered: ListMcpServerStatusResponse =
+        app_server.request(|id| request(id, Some("finder"))).await?;
+    let unknown: ListMcpServerStatusResponse = app_server
+        .request(|id| request(id, Some("unknown")))
+        .await?;
+    let mut expected: ListMcpServerStatusResponse =
+        app_server.request(|id| request(id, None)).await?;
+    assert_eq!(expected.data.len(), 1);
+    assert_eq!(expected.data[0].tools.len(), 4);
+    expected.data[0]
+        .tools
+        .retain(|_, tool| matches!(tool.name.as_str(), "search" | "open"));
+    assert_eq!(expected.data[0].tools.len(), 2);
+    assert_eq!(filtered, expected);
+    expected.data[0].tools.clear();
+    assert_eq!(unknown, expected);
+    Ok(())
+}
+
 #[test_case(false; "standalone")]
 #[test_case(true; "thread runtime")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -438,6 +516,7 @@ async fn full_mcp_server_status_skips_codex_apps_resource_templates(
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 cursor: None,
                 limit: None,
@@ -966,6 +1045,7 @@ async fn oauth_login_automatically_selects_callback_specific_cimd_without_metada
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
@@ -996,7 +1076,7 @@ async fn mcp_server_status_list_returns_raw_server_and_tool_names(plugin: bool) 
     let (mcp_server_url, mcp_server_handle) =
         start_mcp_server("look-up.raw", /*tools_error*/ None).await?;
     let codex_home = TempDir::new()?;
-    let endpoint = format!("{mcp_server_url}/mcp?secret=not-for-clients");
+    let endpoint = format!("{mcp_server_url}/mcp?mode=view");
     let http_config = if plugin {
         "[features]\nplugins = true\n".to_string()
     } else {
@@ -1057,6 +1137,7 @@ async fn mcp_server_status_list_returns_raw_server_and_tool_names(plugin: bool) 
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
@@ -1077,6 +1158,7 @@ async fn mcp_server_status_list_returns_raw_server_and_tool_names(plugin: bool) 
     assert!(failed.tools.is_empty());
     assert_eq!(failed.server_capabilities, None);
     assert_eq!(failed.http_origin, None);
+    assert_eq!(failed.http_url, None);
     assert!(
         failed
             .tools_error
@@ -1105,6 +1187,8 @@ async fn mcp_server_status_list_returns_raw_server_and_tool_names(plugin: bool) 
         plugin.then_some("sample@debug")
     );
     assert_eq!(status.http_origin.as_deref(), Some(mcp_server_url.as_str()));
+    assert_eq!(status.http_url.as_deref(), Some(&endpoint));
+    assert!(!format!("{status:?}").contains(&endpoint));
     assert_eq!(
         status.tools.keys().cloned().collect::<BTreeSet<_>>(),
         BTreeSet::from(["look-up.raw".to_string()])
@@ -1166,6 +1250,7 @@ MCP_TEST_PID_FILE = {}
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
@@ -1181,6 +1266,7 @@ MCP_TEST_PID_FILE = {}
     std::fs::remove_file(&barrier_file)?;
     let second_request_id = mcp
         .send_list_mcp_server_status_request(ListMcpServerStatusParams {
+            connector_id: None,
             environment_id: None,
             server_name: None,
             cursor: None,
@@ -1251,6 +1337,7 @@ async fn dormant_thread_status_returns_live_inventory_without_waking_the_thread(
             .request(|request_id| ClientRequest::McpServerStatusList {
                 request_id,
                 params: ListMcpServerStatusParams {
+                    connector_id: None,
                     thread_id: Some(second.thread.id.clone()),
                     server_name: None,
                     environment_id: None,
@@ -1323,6 +1410,7 @@ url = "{mcp_server_url}/mcp"
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
@@ -1338,6 +1426,7 @@ url = "{mcp_server_url}/mcp"
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
@@ -1396,6 +1485,7 @@ async fn mcp_server_status_list_reports_thread_runtime_connections() -> Result<(
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
@@ -1437,6 +1527,7 @@ async fn mcp_server_status_list_reports_thread_runtime_connections() -> Result<(
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
@@ -1522,6 +1613,7 @@ async fn mcp_server_status_list_reports_disconnected_stdio_transport() -> Result
                     .request(|request_id| ClientRequest::McpServerStatusList {
                         request_id,
                         params: ListMcpServerStatusParams {
+                            connector_id: None,
                             environment_id: None,
                             server_name: None,
                             cursor: None,
@@ -1571,6 +1663,7 @@ async fn mcp_server_status_retains_capabilities_when_tool_discovery_fails() -> R
             .request(|request_id| ClientRequest::McpServerStatusList {
                 request_id,
                 params: ListMcpServerStatusParams {
+                    connector_id: None,
                     environment_id: None,
                     server_name: None,
                     cursor: None,
@@ -1757,6 +1850,7 @@ async fn mcp_server_status_list_tools_and_auth_only_skips_slow_inventory_calls()
 
     let request_id = mcp
         .send_list_mcp_server_status_request(ListMcpServerStatusParams {
+            connector_id: None,
             environment_id: None,
             server_name: None,
             cursor: None,
@@ -1813,6 +1907,7 @@ url = "{underscore_server_url}/mcp"
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
@@ -1940,6 +2035,7 @@ async fn mcp_server_status_keeps_same_named_environment_inventory_separate() -> 
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 thread_id: Some(thread.id.clone()),
                 server_name: None,
@@ -1991,6 +2087,7 @@ async fn mcp_server_status_keeps_same_named_environment_inventory_separate() -> 
             .request(|request_id| ClientRequest::McpServerStatusList {
                 request_id,
                 params: ListMcpServerStatusParams {
+                    connector_id: None,
                     environment_id: None,
                     thread_id: Some(thread.id.clone()),
                     server_name: None,
@@ -2025,6 +2122,7 @@ async fn mcp_server_status_keeps_same_named_environment_inventory_separate() -> 
             .request(|request_id| ClientRequest::McpServerStatusList {
                 request_id,
                 params: ListMcpServerStatusParams {
+                    connector_id: None,
                     thread_id: Some(thread.id.clone()),
                     server_name: Some("notes".to_string()),
                     environment_id: environment_id.map(str::to_owned),

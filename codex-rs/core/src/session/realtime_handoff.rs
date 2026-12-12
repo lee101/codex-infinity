@@ -1,7 +1,9 @@
 //! Routes realtime input through ordinary admission and publishes its durable history projection.
 
+use super::InputOrigin;
 use super::session::Session;
 use super::turn_input;
+use crate::realtime_conversation::AttestedHandoffSource;
 use crate::realtime_conversation::RealtimeConversationManager;
 use crate::realtime_history::handoff::HandoffSettlement;
 use crate::realtime_history::handoff::PreparedRealtimeInput;
@@ -30,8 +32,8 @@ use codex_utils_output_truncation::TruncationPolicy;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// A canceled seal has an unknown durable outcome and cannot leave the live thread usable.
-struct RealtimeSealGuard {
+/// Cancellation requires recovery until live history and any handoff ID reflect the seal.
+pub(super) struct RealtimeSealGuard {
     conversation: Option<Arc<RealtimeConversationManager>>,
 }
 
@@ -109,7 +111,7 @@ impl Session {
         prepared: &PreparedRealtimeInput,
         settings_event: Option<EventMsg>,
         policy: TruncationPolicy,
-    ) -> std::io::Result<ResponseItemEnvelope> {
+    ) -> std::io::Result<(ResponseItemEnvelope, RealtimeSealGuard)> {
         if self.conversation.history_recovery_required() {
             return Err(std::io::Error::other(
                 "realtime history recovery is required",
@@ -172,17 +174,17 @@ impl Session {
         state
             .history
             .record_sealed_realtime_input(&envelope, staged_retained_context, policy);
-        seal_guard.disarm();
         if let Some(source) = fresh_source {
             envelope.metadata.get_or_insert_default().retained_source = Some(source);
         }
-        Ok(envelope)
+        Ok((envelope, seal_guard))
     }
 
     pub(crate) async fn route_realtime_handoff(
         self: &Arc<Self>,
         handoff: &codex_protocol::protocol::RealtimeHandoffRequested,
         preserve_transcript: bool,
+        source: Option<&AttestedHandoffSource>,
     ) -> Result<(), &'static str> {
         let history = match &self.realtime_history {
             Some(history) if history.lock().await.frames_enabled() => history,
@@ -191,12 +193,17 @@ impl Session {
                     handoff,
                     preserve_transcript,
                 ) {
-                    return self.route_realtime_text_input(text).await;
+                    return self
+                        .route_realtime_text_input(
+                            text,
+                            source.map(|source| source.media_call_id.as_str()),
+                        )
+                        .await;
                 }
                 return Ok(());
             }
         };
-        let prepared = {
+        let (prepared, media_call_id) = {
             let mut state = history.lock().await;
             let Some(prepared) = state.prepare_handoff(handoff) else {
                 return Ok(());
@@ -204,7 +211,12 @@ impl Session {
             if !state.reserve_handoff(prepared.id) {
                 return Ok(());
             }
-            prepared
+            let media_call_id = state.live_media_call_id(
+                source.filter(|_| prepared.cached_envelope.is_none()),
+                &prepared.session_id,
+                &prepared.sources,
+            );
+            (prepared, media_call_id)
         };
         let submission_id = prepared.id.to_string();
         let mode = if let Some(envelope) = &prepared.cached_envelope {
@@ -238,12 +250,16 @@ impl Session {
                     ..Default::default()
                 });
         request.user_item_uuid = Some(prepared.id);
-        match turn_input::handle_realtime_handoff(
+        match turn_input::admit(
             self,
-            request,
+            &tracing::Span::none(),
+            request.into(),
             mode,
             submission_id.clone(),
-            prepared.id,
+            Some(turn_input::RealtimeAdmission {
+                handoff_id: Some(prepared.id),
+                media_call_id,
+            }),
         )
         .await
         {
@@ -271,18 +287,28 @@ impl Session {
         }
     }
 
-    async fn route_realtime_text_input(self: &Arc<Self>, text: String) -> Result<(), &'static str> {
+    async fn route_realtime_text_input(
+        self: &Arc<Self>,
+        text: String,
+        media_call_id: Option<&str>,
+    ) -> Result<(), &'static str> {
         let submission_id = Uuid::now_v7().to_string();
-        let submission = turn_input::handle(
+        let request = TurnInputRequest::user_input(vec![ResolvedUserInput::text(text)]).on_start(
+            TurnStartOptions {
+                turn_trigger: Some("realtime".to_string()),
+                ..Default::default()
+            },
+        );
+        let submission = turn_input::admit(
             self,
-            TurnInputRequest::user_input(vec![ResolvedUserInput::text(text)]).on_start(
-                TurnStartOptions {
-                    turn_trigger: Some("realtime".to_string()),
-                    ..Default::default()
-                },
-            ),
+            &tracing::Span::none(),
+            request.into(),
             TurnInputMode::StartOrSteer,
             submission_id.clone(),
+            Some(turn_input::RealtimeAdmission {
+                handoff_id: None,
+                media_call_id,
+            }),
         )
         .await;
         match submission {
@@ -384,10 +410,11 @@ impl Session {
             .ok_or_else(|| std::io::Error::other("realtime handoff is no longer pending"))
     }
 
-    pub(crate) async fn finish_realtime_handoff(
+    pub(super) async fn finish_realtime_handoff(
         &self,
         prepared: &PreparedRealtimeInput,
         envelope: &ResponseItemEnvelope,
+        mut seal_guard: RealtimeSealGuard,
     ) {
         if let Some(history) = &self.realtime_history {
             history
@@ -395,6 +422,7 @@ impl Session {
                 .await
                 .finish_handoff(prepared.id, envelope.item.turn_id());
         }
+        seal_guard.disarm();
         self.publish_realtime_acceptance(&prepared.new_items).await;
         if let Some(receipt) = envelope.realtime_handoff_item() {
             self.publish_realtime_acceptance(std::slice::from_ref(&receipt))
@@ -455,13 +483,23 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "Keep durable carryover and live model history in the same order as agent input."
     )]
-    pub(crate) async fn record_realtime_carryover(&self, instruction: &str) -> std::io::Result<()> {
+    pub(crate) async fn record_realtime_carryover(
+        &self,
+        instruction: &str,
+        source: Option<&AttestedHandoffSource>,
+    ) -> std::io::Result<()> {
         let history = self
             .realtime_history
             .as_ref()
             .ok_or_else(|| std::io::Error::other("realtime history is disabled"))?;
-        let Some(prepared) = history.lock().await.prepare_carryover(instruction) else {
-            return Ok(());
+        let (prepared, media_call_id) = {
+            let mut state = history.lock().await;
+            let Some(prepared) = state.prepare_carryover(instruction) else {
+                return Ok(());
+            };
+            let media_call_id =
+                state.live_media_call_id(source, &prepared.session_id, &prepared.sources);
+            (prepared, media_call_id)
         };
         let receipt = prepared
             .receipt
@@ -473,6 +511,11 @@ impl Session {
         records.push(receipt.clone());
         let context = self.new_inject_items_context().await;
         {
+            // A checkpoint freezes history before it publishes the replacement.
+            // Order the receipt and live append together on either side of it.
+            // Never wait for this permit while holding the realtime history lock.
+            let _checkpoint = super::thread_settings::acquire_persistence_lock(self).await;
+            let active = self.active_turn.lock().await;
             let mut state = self.state.lock().await;
             self.live_thread_for_persistence("retain realtime context")
                 .map_err(std::io::Error::other)?
@@ -483,6 +526,9 @@ impl Session {
                 std::slice::from_mut(&mut input),
                 context.model_info().truncation_policy.into(),
             );
+            if let Some(task) = active.as_ref().and_then(|turn| turn.task.as_ref()) {
+                InputOrigin::transcript(media_call_id).record(&task.turn_context);
+            }
         }
         history
             .lock()

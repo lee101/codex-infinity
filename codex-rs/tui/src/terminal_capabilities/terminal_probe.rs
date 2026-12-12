@@ -16,12 +16,22 @@ use std::time::Duration;
 #[cfg(unix)]
 mod startup_replay;
 
+#[cfg(all(test, unix))]
+#[path = "terminal_probe/exit_report_tests.rs"]
+mod exit_report_tests;
+
 #[cfg(any(windows, test))]
 #[path = "terminal_probe/windows_replay.rs"]
 mod windows_replay;
 
 /// Default wall-clock budget for each terminal probe or startup probe group.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(/*millis*/ 250);
+
+/// Query bracketed paste and Win32 reporting with the shared event reader paused.
+#[cfg(windows)]
+pub(crate) fn prepare_framed_paste() -> std::io::Result<Option<crossterm::event::Win32InputMode>> {
+    crossterm::event::prepare_windows_framed_paste(DEFAULT_TIMEOUT)
+}
 
 /// A complete foreground/background pair from the Windows probe or a test fixture.
 #[cfg(any(windows, test))]
@@ -40,6 +50,14 @@ fn alternate_scroll_report(input: &[u8]) -> Option<bool> {
         b"\x1b[?1007;0$y" | b"\x1b[?1007;2$y" | b"\x1b[?1007;4$y" => Some(false),
         _ => None,
     }
+}
+
+#[cfg(unix)]
+fn find_device_status(buffer: &[u8]) -> Option<()> {
+    buffer
+        .windows(4)
+        .any(|bytes| matches!(bytes, b"\x1b[0n" | b"\x1b[3n"))
+        .then_some(())
 }
 
 #[cfg(unix)]
@@ -69,6 +87,10 @@ mod imp {
     const MAX_TERMINAL_CSI_BYTES: usize = 64;
 
     static DA1_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn da1_supported() -> bool {
+        DA1_SUPPORTED.load(Ordering::Relaxed)
+    }
 
     /// Results from the TUI's one-shot startup terminal probe.
     #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
@@ -267,7 +289,7 @@ mod imp {
     /// Wait for both replies, retaining a lone background when the probe ends.
     pub(crate) fn default_colors(timeout: Duration) -> io::Result<Option<DefaultColors>> {
         let mut tty = Tty::open()?;
-        tty.write_all(b"\x1B]10;?\x1B\\\x1B]11;?\x1B\\")?;
+        tty.write_all(crate::terminal_palette::DEFAULT_COLOR_QUERY)?;
         let mut colors = None;
         read_until(&mut tty, timeout, |buffer| {
             colors = parse_default_colors(buffer);
@@ -287,21 +309,28 @@ mod imp {
         read_until(&mut tty, timeout, |buffer| parse_cursor_position(buffer))
     }
 
-    /// A DA1 reply follows reports the terminal generated before we disabled reporting.
-    pub(crate) fn wait_for_exit_reports() -> io::Result<()> {
-        if !DA1_SUPPORTED.load(Ordering::Relaxed) {
+    /// Wait for a reply ordered after the reports generated before we disabled input modes.
+    pub(crate) fn wait_for_exit_reports(mouse_was_active: bool) -> io::Result<()> {
+        let use_da1 = da1_supported();
+        if !use_da1 && !mouse_was_active {
             return Ok(());
         }
         let mut tty = Tty::open()?;
-        tty.write_all(b"\x1b[c")?;
+        // Mouse reports can still be in flight when startup missed its DA1 deadline.
+        // Use DSR 5 so a delayed startup DA1 cannot acknowledge the exit instead.
+        tty.write_all(if use_da1 { b"\x1b[c" } else { b"\x1b[5n" })?;
         read_until(&mut tty, Duration::from_secs(/*secs*/ 2), |buffer| {
-            let reply = find_primary_device_attributes(buffer);
+            let reply = if use_da1 {
+                find_primary_device_attributes(buffer)
+            } else {
+                super::find_device_status(buffer)
+            };
             // Keep a possible split reply and discard older input so bursts cannot fill the probe.
             let keep = b"\x1b[?".len() + MAX_TERMINAL_CSI_BYTES;
             buffer.drain(..buffer.len().saturating_sub(keep));
             reply
         })?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no DA1 reply"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no terminal exit reply"))
     }
 
     /// Runs the optional terminal queries needed during TUI startup under one shared deadline.
@@ -333,10 +362,12 @@ mod imp {
             query.extend_from_slice(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
         }
         // DA1 finishes keyboard detection and establishes whether we can use it at exit.
-        query.extend_from_slice(b"\x1B[c\x1B[6n\x1B]10;?\x1B\\\x1B]11;?\x1B\\");
+        query.extend_from_slice(b"\x1B[c\x1B[6n");
+        query.extend_from_slice(crate::terminal_palette::DEFAULT_COLOR_QUERY);
         if query_identity {
             query.extend_from_slice(b"\x1B[>c");
         }
+        let color_reply_deadline = Instant::now() + Duration::from_secs(/*secs*/ 2);
         tty.write_all(&query)?;
 
         let mut buffer = Vec::new();
@@ -348,9 +379,17 @@ mod imp {
             probe_kitty_graphics,
             &mut buffer,
         );
-        let (replay, kitty_graphics, implicit_bidi) =
-            parse_startup_input(&buffer, probe_kitty_graphics, probe_bidi);
-        crossterm::event::buffer_input(&replay)?;
+        let super::startup_replay::StartupInput {
+            replay,
+            kitty_graphics,
+            implicit_bidi,
+            pending_color_replies,
+        } = parse_startup_input(&buffer, probe_kitty_graphics, probe_bidi);
+        crossterm::event::buffer_input_with_pending_color_replies(
+            &replay,
+            pending_color_replies,
+            color_reply_deadline.saturating_duration_since(Instant::now()),
+        )?;
         let saw_da1 = find_primary_device_attributes(&buffer).is_some();
         DA1_SUPPORTED.store(saw_da1, Ordering::Relaxed);
         result.map(|probe| StartupProbe {
@@ -865,12 +904,15 @@ mod imp {
             );
             let mut expected_replay = vec![b'x'; 2_048];
             expected_replay.extend_from_slice(b"\x1B[20;10R\x1B[?64;1;2c\x1B[?7u");
+            let parsed = parse_startup_input(
+                &buffer, /*probe_kitty_graphics*/ false, /*probe_bidi*/ false,
+            );
             assert_eq!(
-                parse_startup_input(
-                    &buffer, /*probe_kitty_graphics*/ false, /*probe_bidi*/ false
-                ),
+                (parsed.replay, parsed.kitty_graphics, parsed.implicit_bidi),
                 (expected_replay, false, None)
             );
+            assert!(!parsed.pending_color_replies.foreground);
+            assert!(!parsed.pending_color_replies.background);
         }
 
         #[test]
@@ -910,9 +952,13 @@ fn parse_osc_color(buffer: &[u8], slot: u8) -> Option<(u8, u8, u8)> {
 
 #[cfg(any(unix, test))]
 fn parse_default_colors(buffer: &[u8]) -> Option<crate::terminal_palette::DefaultColors> {
-    let bg = parse_osc_color(buffer, /*slot*/ 11)?;
-    let fg = parse_osc_color(buffer, /*slot*/ 10);
-    Some(crate::terminal_palette::DefaultColors { fg, bg })
+    let mut replies = crate::terminal_palette::ColorReplies::default();
+    for slot in [10, 11] {
+        if let Some(rgb) = parse_osc_color(buffer, slot) {
+            replies.record(slot, rgb);
+        }
+    }
+    replies.colors()
 }
 
 #[cfg(any(unix, windows, test))]
@@ -930,30 +976,10 @@ fn osc_payload_end(buffer: &[u8]) -> Option<(usize, usize)> {
 
 #[cfg(any(unix, windows, test))]
 fn parse_osc_rgb(payload: &str) -> Option<(u8, u8, u8)> {
-    let (prefix, values) = payload.trim().split_once(':')?;
-    if !prefix.eq_ignore_ascii_case("rgb") && !prefix.eq_ignore_ascii_case("rgba") {
-        return None;
+    match crossterm::style::Color::from_osc_rgb(payload)? {
+        crossterm::style::Color::Rgb { r, g, b } => Some((r, g, b)),
+        _ => None,
     }
-
-    let mut parts = values.split('/');
-    let r = parse_osc_component(parts.next()?)?;
-    let g = parse_osc_component(parts.next()?)?;
-    let b = parse_osc_component(parts.next()?)?;
-    if prefix.eq_ignore_ascii_case("rgba") {
-        parse_osc_component(parts.next()?)?;
-    }
-    parts.next().is_none().then_some((r, g, b))
-}
-
-#[cfg(any(unix, windows, test))]
-fn parse_osc_component(component: &str) -> Option<u8> {
-    if !(1..=4).contains(&component.len()) {
-        return None;
-    }
-
-    let value = u32::from(u16::from_str_radix(component, /*radix*/ 16).ok()?);
-    let maximum = (1_u32 << (component.len() * 4)) - 1;
-    Some((value * u32::from(u8::MAX) / maximum) as u8)
 }
 
 #[cfg(any(unix, windows, test))]

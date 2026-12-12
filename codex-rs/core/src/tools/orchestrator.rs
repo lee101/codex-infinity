@@ -69,9 +69,7 @@ impl ToolOrchestrator {
             &tool_ctx.step_context.environments,
             attempt.enforce_managed_network,
             network_approval_spec,
-        )
-        .await
-        {
+        ) {
             Ok(network_approval) => network_approval,
             Err(err) => return (Err(err), None),
         };
@@ -290,7 +288,7 @@ impl ToolOrchestrator {
                     )
                     .is_enabled()
         } else {
-            turn_ctx.network.is_some()
+            turn_ctx.network_for(permission_profile).is_some()
         };
         let sandbox_preference = tool.sandbox_preference();
         let policy_requires_sandbox = sandbox_manager.should_sandbox(

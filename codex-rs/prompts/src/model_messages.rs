@@ -9,6 +9,7 @@ use codex_protocol::openai_models::IndirectDescriptionPrefixes;
 use codex_protocol::openai_models::McpResourceToolMessages;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelMessages;
+use codex_protocol::openai_models::PersistentTurnBudget;
 use codex_protocol::openai_models::ToolDescriptionPrefixes;
 use codex_protocol::openai_models::ToolMessage;
 use permissions::ResolvedApprovalMessages;
@@ -136,6 +137,7 @@ impl<'a> ResolvedModelMessages<'a> {
         ResolvedMultiAgentMessages::new(
             self.catalog_messages
                 .and_then(|messages| messages.multi_agent.as_ref()),
+            codex_protocol::protocol::MultiAgentVersion::V2,
         )
     }
 
@@ -186,6 +188,15 @@ impl<'a> ResolvedModelMessages<'a> {
     pub fn confirmation_policies(&self) -> Option<&'a ConfirmationPolicies> {
         self.catalog_messages
             .and_then(|messages| messages.confirmation_policies.as_ref())
+    }
+
+    /// Selects overrides for the freeform asynchronous message tool.
+    pub fn send_message_to_user_async(self) -> Option<&'a ToolMessage> {
+        self.catalog_messages?
+            .tools
+            .as_ref()?
+            .send_message_to_user_async
+            .as_ref()
     }
 
     /// Resolves the asynchronous user-input tool description.
@@ -310,6 +321,10 @@ impl<'a> ResolvedModelMessages<'a> {
     /// Selects wait's parameter schema. Exec uses a harness-owned freeform grammar.
     pub fn code_mode_wait_parameters_override(&self) -> Option<&'a str> {
         self.code_mode()?.wait.as_ref()?.parameters.as_deref()
+    }
+
+    pub fn persistent_turn_budget(&self) -> Option<&'a PersistentTurnBudget> {
+        self.catalog_messages?.persistent_turn_budget.as_ref()
     }
 
     /// Resolves persistent-mode instructions without deciding whether the mode is active.

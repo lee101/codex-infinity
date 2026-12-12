@@ -11,6 +11,7 @@ use crate::terminal_hyperlinks::lines_with_sources_eq;
 use crate::terminal_hyperlinks::remap_source_wrapped_line;
 use crate::wrapping::url_preserving_wrap_options;
 use crate::wrapping::word_wrap_line_with_source;
+pub(crate) use codex_utils_cli::sanitize_terminal_text as sanitize_user_text;
 use std::borrow::Cow;
 
 #[derive(Debug)]
@@ -23,7 +24,13 @@ pub(crate) struct UserHistoryCell {
 }
 
 #[derive(Debug, Default)]
-pub(crate) enum UserMessagePresentation {
+pub(crate) struct UserMessagePresentation {
+    kind: UserMessageKind,
+    cloud_prompt_id: Option<String>,
+}
+
+#[derive(Debug, Default)]
+enum UserMessageKind {
     #[default]
     Typed,
     Spoken,
@@ -35,70 +42,6 @@ pub(crate) enum UserMessagePresentation {
         /// Capture the session directory so relative Markdown links resolve the same way on reflow.
         cwd: PathBuf,
     },
-}
-
-/// Remove CSI sequences and control characters, preserving tabs and newlines.
-pub(crate) fn sanitize_user_text(text: Cow<'_, str>) -> Cow<'_, str> {
-    fn sanitize_borrowed(text: &str) -> Cow<'_, str> {
-        let mut remaining = Some(text);
-        let mut spans = std::iter::from_fn(move || {
-            let current = remaining.take()?;
-            let mut escaped = false;
-            let Some((prefix, suffix)) = current.split_once(|ch: char| {
-                escaped = ch == '\x1b';
-                escaped || ch.is_control() && !matches!(ch, '\n' | '\t')
-            }) else {
-                return Some(current);
-            };
-
-            remaining = if escaped && let Some(sequence) = suffix.strip_prefix('[') {
-                sequence
-                    .split_once(|ch: char| ('@'..='~').contains(&ch))
-                    .map(|(_, tail)| tail)
-            } else {
-                Some(suffix)
-            };
-            Some(prefix)
-        })
-        .filter(|span| !span.is_empty());
-
-        let first = spans.next().unwrap_or_default();
-        let Some(second) = spans.next() else {
-            return Cow::Borrowed(first);
-        };
-
-        Cow::Owned([first, second].into_iter().chain(spans).fold(
-            String::with_capacity(text.len()),
-            |mut acc, span| {
-                acc.push_str(span);
-                acc
-            },
-        ))
-    }
-
-    match text {
-        Cow::Borrowed(text) => sanitize_borrowed(text),
-        Cow::Owned(mut text) => match sanitize_borrowed(&text) {
-            Cow::Owned(sanitized) => Cow::Owned(sanitized),
-            Cow::Borrowed(retained) => {
-                if retained.is_empty() {
-                    text.clear();
-                } else if retained.len() != text.len() {
-                    // Cannot underflow because retained is a subslice of text.
-                    // I'd normally assert that here but this crate denies
-                    // clippy::expect_used.
-                    let start = retained.as_ptr().addr() - text.as_ptr().addr();
-                    let end = start + retained.len();
-
-                    // Truncate before draining because truncate is constant
-                    // time while drain is linear in the size of the receiver.
-                    text.truncate(end);
-                    drop(text.drain(..start));
-                }
-                Cow::Owned(text)
-            }
-        },
-    }
 }
 
 /// Build logical lines for a user message with styled text elements.
@@ -181,13 +124,22 @@ fn user_message_element_style(style: Style, accent: Color) -> Style {
 }
 
 impl UserHistoryCell {
+    pub(crate) fn cloud_prompt_id(&self) -> Option<&str> {
+        self.presentation.cloud_prompt_id.as_deref()
+    }
+
+    pub(crate) fn with_cloud_prompt_id(mut self, id: Option<String>) -> Self {
+        self.presentation.cloud_prompt_id = id;
+        self
+    }
+
     pub(crate) fn with_async_replies(
         mut self,
         replies: Vec<AsyncQuestionReply>,
         cwd: &Path,
     ) -> Self {
         if !replies.is_empty() {
-            self.presentation = UserMessagePresentation::AsyncReplies {
+            self.presentation.kind = UserMessageKind::AsyncReplies {
                 replies,
                 cwd: cwd.to_owned(),
             };
@@ -196,12 +148,12 @@ impl UserHistoryCell {
     }
 
     pub(crate) fn is_spoken(&self) -> bool {
-        matches!(self.presentation, UserMessagePresentation::Spoken)
+        matches!(self.presentation.kind, UserMessageKind::Spoken)
     }
 
     pub(crate) fn uses_markdown(&self) -> bool {
         // Inline elements use byte ranges in the literal prompt.
-        matches!(self.presentation, UserMessagePresentation::Typed) && self.text_elements.is_empty()
+        matches!(self.presentation.kind, UserMessageKind::Typed) && self.text_elements.is_empty()
     }
 
     pub(crate) fn has_visible_content(&self) -> bool {
@@ -276,7 +228,7 @@ impl HistoryCell for UserHistoryCell {
         ));
 
         let (wrapped_message, copy_as_prose) =
-            if let UserMessagePresentation::AsyncReplies { replies, cwd } = &self.presentation {
+            if let UserMessageKind::AsyncReplies { replies, cwd } = &self.presentation.kind {
                 (
                     super::async_replies::render(replies, cwd, usize::from(wrap_width)),
                     false,
@@ -608,6 +560,7 @@ impl HistoryCell for PendingAgentMessageCell {
 pub(crate) struct AgentMarkdownCell {
     /// Reply identity used for completion replacement and corrected copy ordering.
     pub(crate) interrupted_item: Option<(String, String)>,
+    pub(crate) completed_item_id: Option<String>,
     pub(crate) phase: Option<codex_protocol::models::MessagePhase>,
     markdown_source: String,
     copy_source: Option<String>,
@@ -662,6 +615,7 @@ impl AgentMarkdownCell {
                 .then(MarkdownRenderCache::default);
         Self {
             interrupted_item: None,
+            completed_item_id: None,
             markdown_source,
             copy_source: None,
             phase: None,
@@ -671,6 +625,11 @@ impl AgentMarkdownCell {
             spoken_artifacts: false,
             question_titles: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_completed_item(mut self, id: Option<String>) -> Self {
+        self.completed_item_id = id;
+        self
     }
 
     pub(crate) fn with_phase(
@@ -880,13 +839,13 @@ pub(crate) fn new_user_prompt(
         text_elements,
         local_image_paths,
         remote_image_urls,
-        presentation: UserMessagePresentation::Typed,
+        presentation: UserMessagePresentation::default(),
     }
 }
 
 pub(crate) fn new_spoken_user_prompt(message: String) -> UserHistoryCell {
     let mut cell = new_user_prompt(message, Vec::new(), Vec::new(), Vec::new());
-    cell.presentation = UserMessagePresentation::Spoken;
+    cell.presentation.kind = UserMessageKind::Spoken;
     cell
 }
 

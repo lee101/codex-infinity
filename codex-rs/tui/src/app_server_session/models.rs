@@ -25,13 +25,16 @@ pub(super) async fn startup_list(
     handle: AppServerRequestHandle,
     request_id: RequestId,
     server_version: Option<&str>,
+    launch_provider: Option<String>,
 ) -> Result<StartupModels, TypedRequestError> {
     if mode == ThreadParamsMode::Cloud {
-        // Cloud supplies the model on activation. Discover choices on picker demand.
+        // Cloud supplies the model on activation. Discover choices after activation.
         return Ok(StartupModels::default());
     }
     // Bind the list to the ID from this bootstrap, even if the default changes mid-request.
-    if let Some(provider) = startup_catalog_provider(&handle, server_version).await {
+    let explicit = launch_provider.is_some();
+    if let Some(provider) = startup_catalog_provider(&handle, server_version, launch_provider).await
+    {
         match list(
             mode,
             handle.clone(),
@@ -50,6 +53,11 @@ pub(super) async fn startup_list(
             Err(err) => return Err(err),
         }
     }
+    // An unscoped catalog may belong to a different provider. OSS launches
+    // already carry a model, so they can start without catalog metadata.
+    if explicit {
+        return Ok(StartupModels::default());
+    }
     let models = list(mode, handle, request_id, /*model_provider*/ None).await?;
     Ok(StartupModels {
         provider: None,
@@ -60,12 +68,16 @@ pub(super) async fn startup_list(
 async fn startup_catalog_provider(
     handle: &AppServerRequestHandle,
     server_version: Option<&str>,
+    launch_provider: Option<String>,
 ) -> Option<String> {
     // Older remote servers (including local daemons) silently ignore modelProvider.
     // Even 0.168 supports modelProvider/list without supporting the selector.
     let version = semver::Version::parse(server_version?).ok()?;
     if version < semver::Version::new(0, 169, 0) {
         return None;
+    }
+    if launch_provider.is_some() {
+        return launch_provider;
     }
     let page = tokio::time::timeout(
         std::time::Duration::from_secs(/*secs*/ 2),
@@ -78,6 +90,37 @@ async fn startup_catalog_provider(
 }
 
 impl AppServerSession {
+    pub(crate) fn persistent_available_for_new_chat(
+        &self,
+        config: &super::Config,
+        provider: &str,
+        model: Option<&str>,
+        catalog: Option<&crate::model_catalog::ModelCatalog>,
+    ) -> bool {
+        if self.thread_params_mode == ThreadParamsMode::Cloud
+            || self.catalog_override.as_deref() != config.model_catalog.as_ref()
+        {
+            return false;
+        }
+        // The session only tracks the bootstrap provider. The picker also caches
+        // models for other providers visited on this backend.
+        let (models, default_model) = if self.catalog_provider.as_deref() == Some(provider) {
+            (
+                self.available_models.as_slice(),
+                self.default_model.as_deref(),
+            )
+        } else if let Some(catalog) = catalog
+            && catalog.backend == Some(self.backend_id())
+        {
+            let models = catalog.models_for(&Some(provider.to_owned()));
+            let default = models.iter().find(|m| m.is_default).or(models.first());
+            (models, default.map(|m| m.model.as_str()))
+        } else {
+            return false;
+        };
+        crate::model_catalog::migrate_goals_for_new_chat(models, model.or(default_model))
+    }
+
     pub(crate) fn set_available_models(&mut self, models: Vec<ModelPreset>) {
         if let Some(default) = models
             .iter()
@@ -93,8 +136,16 @@ impl AppServerSession {
         &self,
         request_id: Uuid,
         provider: Option<&str>,
+        timeout: Option<std::time::Duration>,
         app_event_tx: AppEventSender,
     ) {
+        if self.has_daemon_provider_override() && provider.is_none() {
+            app_event_tx.send(AppEvent::ModelsLoaded {
+                request_id,
+                result: Ok(Vec::new()),
+            });
+            return;
+        }
         let models = list(
             self.thread_params_mode,
             self.request_handle(),
@@ -104,7 +155,13 @@ impl AppServerSession {
                 .map(str::to_owned),
         );
         tokio::spawn(async move {
-            let result = models.await.map_err(|err| err.to_string());
+            let result = async { models.await.map_err(|err| err.to_string()) };
+            let result = match timeout {
+                Some(timeout) => tokio::time::timeout(timeout, result)
+                    .await
+                    .unwrap_or_else(|_| Err("Model discovery timed out".into())),
+                None => result.await,
+            };
             app_event_tx.send(AppEvent::ModelsLoaded { request_id, result });
         });
     }

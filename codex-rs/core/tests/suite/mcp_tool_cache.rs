@@ -300,6 +300,8 @@ pub(super) async fn apps_requests_during_peer_discovery(
                             .expect("child Apps MCP config"),
                     ),
                     protocol_mode: None,
+                    request_hook: None,
+                    auth_provider: None,
                 }]
             })
         }
@@ -533,11 +535,11 @@ async fn cached_http_mcp_starts_lazily_for_subagents(
         else {
             unreachable!("expected HTTP transport");
         };
-        *http_headers_helper = Some(if cfg!(windows) {
+        *http_headers_helper = Some(codex_config::McpHttpHeadersHelper::new(if cfg!(windows) {
             r#"echo {"X-Cache-Test":"helper"}"#.to_string()
         } else {
             r#"printf '{"X-Cache-Test":"helper"}'"#.to_string()
-        });
+        }));
         subagent_config.mcp_servers.set(servers)?;
     }
     let NewThread {

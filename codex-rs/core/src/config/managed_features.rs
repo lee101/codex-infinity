@@ -279,7 +279,12 @@ fn parse_feature_requirements(
         if key == Feature::Personality.key() || key == Feature::PluginDiscoveryPrefetch.key() {
             continue;
         }
-        if key == Feature::Worktrees.key() || key == Feature::RealtimeConversation.key() {
+        if [
+            Feature::Worktrees.key(),
+            Feature::RealtimeConversation.key(),
+        ]
+        .contains(&key.as_str())
+        {
             push_feature_requirement_warning(
                 &mut startup_warnings,
                 format!(
@@ -402,7 +407,6 @@ pub(crate) fn validate_explicit_feature_settings_in_config_toml(
     cfg: &ConfigToml,
     feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
 ) -> std::io::Result<()> {
-    resolve_runtime_auth_mode(cfg, feature_requirements)?;
     let Some(Sourced {
         value: feature_requirements,
         source,

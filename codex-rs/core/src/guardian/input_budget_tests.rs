@@ -154,6 +154,7 @@ async fn finalization_exports_loss_totals_only_for_accepted_input(window: i64) {
 
 fn required_context(text: String) -> ComposedContext {
     let action = PlannedAction {
+        arguments_truncated: false,
         tool_descriptions: None,
         kind: PlannedActionKind::Command { json: text },
         reason: None,
@@ -212,8 +213,10 @@ async fn cancelled_startup_does_not_record_unselected_review_evidence() {
         .set_session_startup_prewarm(
             crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
                 tokio::spawn(std::future::pending()),
+                /*warmup_claimed*/ Arc::default(),
                 std::time::Instant::now(),
                 crate::client::WEBSOCKET_CONNECT_TIMEOUT,
+                /*producer_span_link*/ None,
             ),
         )
         .await;

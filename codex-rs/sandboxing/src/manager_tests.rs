@@ -415,6 +415,67 @@ fn test_request<'a>(
 
 #[cfg(unix)]
 #[test]
+fn helper_rebinds_temporary_directory_and_workspace_grants() -> anyhow::Result<()> {
+    use FileSystemAccessMode::Read;
+    use FileSystemAccessMode::Write;
+
+    let directory = TempDir::new()?;
+    let cwd = PathUri::from_host_native_path(directory.path().canonicalize()?)?;
+    let operation = SandboxManager::for_file_system_helpers().operation;
+    for (workspace, scratch, access) in [
+        ("a", "one", Read),
+        ("a", "two", Read),
+        ("b", "two", Read),
+        ("b", "two", Write),
+        ("a", "three", Read),
+        ("b", "three", Read),
+    ] {
+        let workspace = cwd.join(workspace)?;
+        let scratch = cwd.join(scratch)?;
+        let special =
+            |value, access| FileSystemSandboxEntry::new(FileSystemPath::Special { value }, access);
+        let profile = |entries| {
+            PermissionProfile::from_runtime_permissions(
+                &FileSystemSandboxPolicy::restricted(entries),
+                NetworkSandboxPolicy::Restricted,
+            )
+        };
+        let permissions = profile(vec![
+            special(
+                FileSystemSpecialPath::project_roots(/*subpath*/ None),
+                access,
+            ),
+            special(FileSystemSpecialPath::Tmpdir, Read),
+        ]);
+        let mut request = test_request(&cwd, &permissions);
+        request.workspace_roots = Some(std::slice::from_ref(&workspace));
+        request.selection = SandboxSelection::Explicit(SandboxType::LinuxSeccomp);
+        request
+            .command
+            .env
+            .insert("TMPDIR".into(), scratch.inferred_native_path_string());
+        let resolved =
+            super::PreparedLaunchPolicy::resolve(permissions.clone(), &request, &operation, &[])?;
+        assert_eq!(
+            resolved.permissions,
+            profile(vec![
+                FileSystemSandboxEntry::new(workspace.into(), access),
+                FileSystemSandboxEntry::new(scratch.into(), Read),
+                special(FileSystemSpecialPath::Minimal, Read),
+            ])
+        );
+    }
+    let super::SandboxOperation::FileSystemHelper(cache) = operation else {
+        unreachable!()
+    };
+    // The two read policies and the write policy survive workspace switches.
+    // Changes to TMPDIR are applied after looking up the workspace rules.
+    assert_eq!(cache.lock().expect("policy cache").len(), 3);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn windows_token_filesystem_helper_is_unavailable_on_unix() {
     let cwd = PathUri::from_abs_path(&AbsolutePathBuf::current_dir().expect("current dir"));
     let request = SandboxTransformRequest {
@@ -570,7 +631,7 @@ async fn native_launch_preserves_borrowed_proxy_credentials() -> anyhow::Result<
         }}
     }]))?;
     proxy
-        .replace_config_state(codex_network_proxy::build_config_state(
+        .replace_config_state(codex_network_proxy::ConfigState::new(
             config,
             Default::default(),
             Platform::native(),
@@ -691,7 +752,6 @@ async fn proxy_allowing_all_unix_sockets() -> anyhow::Result<codex_network_proxy
     use codex_network_proxy::NetworkProxyConfig;
     use codex_network_proxy::NetworkProxyConstraints;
     use codex_network_proxy::NetworkProxyState;
-    use codex_network_proxy::build_config_state;
     use std::sync::Arc;
 
     struct TestConfigReloader;
@@ -709,7 +769,7 @@ async fn proxy_allowing_all_unix_sockets() -> anyhow::Result<codex_network_proxy
         }
     }
 
-    let state = build_config_state(
+    let state = ConfigState::new(
         NetworkProxyConfig {
             enabled: true,
             dangerously_allow_all_unix_sockets: Some(true),
@@ -723,8 +783,7 @@ async fn proxy_allowing_all_unix_sockets() -> anyhow::Result<codex_network_proxy
             state,
             Arc::new(TestConfigReloader),
         )))
-        .managed_by_codex(/*managed_by_codex*/ false)
-        .build()
+        .build_standalone()
         .await
 }
 
@@ -1000,7 +1059,11 @@ async fn borrowed_proxy_child() -> anyhow::Result<()> {
         .strip_prefix("http://")
         .expect("managed HTTP proxy")
         .parse()?;
-    assert_ne!(addr, proxy.http_addr(), "must use the execution's listener");
+    assert_ne!(
+        addr,
+        proxy.local_runtime().unwrap().http_addr(),
+        "must use the execution's listener"
+    );
     assert_eq!(request.env[PROXY_ATTRIBUTION_TOKEN_ENV_KEY], "token");
     let route = request
         .command
@@ -1015,7 +1078,7 @@ async fn borrowed_proxy_child() -> anyhow::Result<()> {
     config.set_credential_broker_enabled(/*enabled*/ false);
     config.mitm = false;
     proxy
-        .replace_config_state(codex_network_proxy::build_config_state(
+        .replace_config_state(codex_network_proxy::ConfigState::new(
             config,
             Default::default(),
             codex_utils_path_uri::Platform::native(),
@@ -1136,12 +1199,13 @@ fn windows_file_system_wrapper_materializes_inner_helper() {
     let policy = super::PreparedLaunchPolicy::resolve(
         permissions.clone(),
         &request,
-        &super::SandboxOperation::FileSystemHelper,
+        &SandboxManager::for_file_system_helpers().operation,
         &[],
     )
     .expect("resolve helper policy");
     let mut exec_request = super::SandboxExecRequest {
         native_program: None,
+        attached_fds: Vec::new(),
         sandbox_override: super::SandboxOverride::NoOverride,
         command: vec![
             configured_helper.display().to_string(),
@@ -1406,7 +1470,14 @@ fn linux_snapshot_environment_cannot_move_a_tmpdir_grant_or_a_home_denial() -> a
             .windows(2)
             .find(|pair| pair[0] == "--permission-profile")
             .expect("Linux permission profile");
-        let profile: PermissionProfile = serde_json::from_str(&json[1])?;
+        let wire: serde_json::Value = serde_json::from_str(&json[1])?;
+        assert_eq!(
+            wire.get("ambient_tmpdir"),
+            (original_access == Write)
+                .then(|| serde_json::Value::String(target.inferred_native_path_string()))
+                .as_ref(),
+        );
+        let profile: PermissionProfile = serde_json::from_value(wire)?;
         let policy = profile.file_system_sandbox_policy();
         let replay = |name: &str| PathUri::from_host_native_path(&request.env[name]);
         let context = FileSystemSandboxPolicyContext {
@@ -1459,5 +1530,96 @@ fn linux_snapshot_environment_cannot_move_a_tmpdir_grant_or_a_home_denial() -> a
             (access.can_read(), false)
         );
     }
+    // A directory-form URI cannot round-trip through the legacy helper wire.
+    let alias = PathUri::parse(&format!("{original}/"))?;
+    let policy = FileSystemSandboxPolicy::restricted(vec![
+        special(FileSystemSpecialPath::Tmpdir, Write),
+        FileSystemSandboxEntry::new(alias.into(), Write),
+    ]);
+    let profile =
+        PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Enabled);
+    let invalid = prepare(
+        &profile,
+        absolute_home,
+        Some(&absolute),
+        /*use_legacy_landlock*/ false,
+    );
+    assert!(matches!(
+        invalid,
+        Err(super::SandboxTransformError::InvalidPolicy(_))
+    ));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn self_helper_tracks_gate_changes_after_unlink_without_switching_external_launchers()
+-> anyhow::Result<()> {
+    use std::cell::Cell;
+    use std::os::fd::AsRawFd;
+
+    let package = tempfile::tempdir()?;
+    let exe = package.path().join("codex");
+    let alias = package.path().join("codex-linux-sandbox");
+    let path = package.path().join("bwrap");
+    std::fs::write(&path, "A")?;
+    let file = std::fs::File::open(&path)?;
+    let fd = file.as_raw_fd();
+    let baseline = |path: &std::path::Path| {
+        transform_linux_seccomp_request(path, SandboxManager::new()).request
+    };
+    let alias_request = baseline(&alias);
+    let exe_request = baseline(&exe);
+    let external = package.path().join("external/codex-linux-sandbox");
+    let external_request = baseline(&external);
+    let (sealed, attempts) = std::sync::mpsc::channel();
+    let mut file = Some(file);
+    let mut attempt = 0;
+    crate::linux::register_self_helper(exe, Some(alias), move || {
+        sealed.send(()).unwrap();
+        attempt += 1;
+        if attempt == 1 {
+            return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        Ok(file.take())
+    });
+    std::fs::remove_file(&path)?;
+    std::fs::write(&path, "B")?;
+    let enabled = Cell::new(false);
+    let prepare = |original: &super::SandboxExecRequest| {
+        let mut request = original.clone();
+        crate::linux::pinned::prepare(original.command[0].as_ref(), &mut request, || enabled.get());
+        request
+    };
+    let original = prepare(&alias_request);
+    assert_eq!(original.attached_fds, Vec::<i32>::new());
+    enabled.set(true);
+    assert_eq!(
+        prepare(&external_request).command[0],
+        external.to_string_lossy()
+    );
+    assert_eq!(
+        attempts.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
+    let retry = prepare(&alias_request);
+    assert_eq!(retry.command[0], "/proc/self/exe");
+    assert_eq!(retry.attached_fds, Vec::<i32>::new());
+    for base in [&alias_request, &exe_request] {
+        let request = prepare(base);
+        assert_eq!(request.command[0], "/proc/self/exe");
+        assert_eq!(request.attached_fds, [fd]);
+    }
+    assert_eq!(attempts.try_iter().count(), 2);
+    let fd_path = format!("/proc/self/fd/{fd}");
+    assert_eq!(std::fs::read_to_string(&fd_path)?, "A");
+    assert!(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "test ! -e \"$1\"", "sh", &fd_path])
+            .status()?
+            .success()
+    );
+    enabled.set(false);
+    assert_eq!(prepare(&alias_request).command, original.command);
     Ok(())
 }

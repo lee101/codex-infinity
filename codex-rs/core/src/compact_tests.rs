@@ -96,6 +96,7 @@ async fn local_compaction_retries_preserve_instructions_and_tool_metadata(
     let recorder = &session.services.executed_tool_calls;
     recorder.start_cell(&cell, "exec");
     recorder.record_tool_call(
+        &session,
         &ToolCall {
             tool_name: ToolName::plain("nested_tool"),
             call_id: "nested".into(),
@@ -273,6 +274,7 @@ fn compacted_user_message<'a>(text: &str, original: &'a ResponseItem) -> Compact
 
 fn compact_items(items: &[ResponseItemEnvelope], summary: &str) -> Vec<ResponseItemEnvelope> {
     build_compacted_history_with_limit(
+        &Default::default(),
         items,
         summary,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
@@ -586,6 +588,7 @@ fn build_token_limited_compacted_history_truncates_overlong_user_messages(
         .set_id(Some(ResponseItemId::with_suffix("msg", "long-user")));
     original.metadata = Some(CodexHarnessMetadata::default());
     let history = super::build_compacted_history_with_limit(
+        &Default::default(),
         std::slice::from_ref(&original),
         "SUMMARY",
         max_tokens,
@@ -673,6 +676,7 @@ fn local_compaction_keeps_an_ordinary_user_beside_a_pinned_user() {
     });
     let items = [ordinary.clone(), pin.clone()];
     let compacted = build_compacted_history_with_limit(
+        &Default::default(),
         &items,
         "summary",
         /*max_tokens*/ 1,
@@ -714,7 +718,7 @@ fn build_compacted_history_preserves_user_message_passthrough_metadata(attribute
             {"type": "input_text", "text": "</image>"},
             {"type": "input_text", "text": "first user message"},
             {"type": "input_text", "text": "<audio>"},
-            {"type": "input_audio", "audio_url": "file://audio.wav"},
+            {"type": "input_audio", "file_id": "file-audio"},
             {"type": "input_text", "text": "</audio>"}
         ],
         "internal_chat_message_metadata_passthrough": {
@@ -728,9 +732,13 @@ fn build_compacted_history_preserves_user_message_passthrough_metadata(attribute
         }
     }))
     .unwrap();
+    let mut harness_metadata = CodexHarnessMetadata::default();
+    harness_metadata
+        .file_audio_transcripts
+        .insert("file-audio".to_string(), "discarded speech".into());
     let original = ResponseItemEnvelope {
         item: original,
-        metadata: Some(CodexHarnessMetadata::default()),
+        metadata: Some(harness_metadata),
     };
     let history = compact_items(std::slice::from_ref(&original), "summary text");
 

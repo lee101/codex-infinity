@@ -46,10 +46,7 @@ use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::RwLock;
 use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::analytics_utils::analytics_events_client_from_config;
@@ -75,6 +72,7 @@ use codex_app_server_protocol::AgentMessageDelivery;
 use codex_app_server_protocol::ClientNotification;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
+use codex_app_server_protocol::ErrorNotification;
 use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::JSONRPCErrorError;
@@ -116,11 +114,41 @@ pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
 
 type PendingClientRequestResponse = std::result::Result<Result, JSONRPCErrorError>;
 
-fn server_notification_requires_delivery(notification: &ServerNotification) -> bool {
+fn server_notification_requires_delivery(
+    client_name: &str,
+    notification: &ServerNotification,
+) -> bool {
+    // Exec drains events in the background. Other embedders may wait for an RPC
+    // reply before draining events, so preserve their backpressure policy.
+    if client_name == "codex_exec"
+        && matches!(
+            notification,
+            // Exec needs every turn boundary and usage total to account for goal turns.
+            ServerNotification::ThreadGoalUpdated(_)
+            | ServerNotification::ThreadGoalCleared(_)
+            | ServerNotification::TurnStarted(_)
+            | ServerNotification::ThreadTokenUsageUpdated(_)
+            // Distinguish setup failures from errors in a running review.
+            | ServerNotification::Error(ErrorNotification {
+                will_retry: false,
+                ..
+            }) | ServerNotification::ItemCompleted(ItemCompletedNotification {
+                item: codex_app_server_protocol::ThreadItem {
+                    payload: ThreadItemPayload::EnteredReviewMode { .. },
+                    ..
+                },
+                ..
+            })
+        )
+    {
+        return true;
+    }
+
     matches!(
         notification,
         ServerNotification::ProcessOutputDelta(_)
             | ServerNotification::ProcessExited(_)
+            | ServerNotification::ThreadSampleTextDelta(_)
             | ServerNotification::TurnCompleted(_)
             | ServerNotification::ThreadQueueChanged(_)
             | ServerNotification::ThreadSettingsUpdated(_)
@@ -529,6 +557,11 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
     .await?;
     let channel_capacity = args.channel_capacity.max(1);
     let installation_id = resolve_installation_id(&args.config.codex_home).await?;
+    let runtime_auth_slot = args
+        .config
+        .features
+        .enabled(codex_features::Feature::RuntimeAgentInstances)
+        .then(codex_runtime_agent_instance::RuntimeAuthSlot::default);
     let statsig = args
         .config
         .start_statsig(
@@ -539,6 +572,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
             },
             codex_core::statsig::HostIdentity::ServingAccount {
                 auth: Arc::clone(&auth_manager),
+                runtime_auth_slot: runtime_auth_slot.clone(),
                 default_analytics_enabled: true,
             },
         )
@@ -550,11 +584,6 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
 
     let runtime_handle = tokio::spawn(async move {
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<OutgoingEnvelope>(channel_capacity);
-        let runtime_auth_slot = args
-            .config
-            .features
-            .enabled(codex_features::Feature::RuntimeAgentInstances)
-            .then(codex_runtime_agent_instance::RuntimeAuthSlot::default);
         let analytics_events_client = analytics_events_client_from_config(
             Arc::clone(&auth_manager),
             args.config.as_ref(),
@@ -581,21 +610,16 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
         }
 
         let (writer_tx, mut writer_rx) = mpsc::channel::<QueuedOutgoingMessage>(channel_capacity);
-        let outbound_initialized = Arc::new(AtomicBool::new(false));
-        let outbound_experimental_api_enabled = Arc::new(AtomicBool::new(false));
-        let outbound_opted_out_notification_methods = Arc::new(RwLock::new(HashSet::new()));
+        let session = Arc::new(ConnectionSessionState::new(
+            crate::transport::ConnectionOrigin::InProcess,
+        ));
 
-        let mut outbound_connections = HashMap::<ConnectionId, OutboundConnectionState>::new();
-        outbound_connections.insert(
-            IN_PROCESS_CONNECTION_ID,
-            OutboundConnectionState::new(
-                writer_tx,
-                Arc::clone(&outbound_initialized),
-                Arc::clone(&outbound_experimental_api_enabled),
-                Arc::clone(&outbound_opted_out_notification_methods),
-                /*disconnect_sender*/ None,
-            ),
+        let outbound = OutboundConnectionState::new(
+            writer_tx,
+            Arc::clone(&session.routing),
+            /*disconnect_sender*/ None,
         );
+        let outbound_connections = HashMap::from([(IN_PROCESS_CONNECTION_ID, outbound)]);
         let (outbound_shutdown_tx, outbound_shutdown_rx) = oneshot::channel();
         let mut outbound_handle = tokio::spawn(run_outbound_router(
             outgoing_rx,
@@ -635,9 +659,6 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
             }));
             thread_manager.get_or_init(|| processor.thread_manager());
             let mut thread_created_rx = processor.thread_created_receiver();
-            let session = Arc::new(ConnectionSessionState::new(
-                crate::transport::ConnectionOrigin::InProcess,
-            ));
             let mut listen_for_threads = true;
 
             loop {
@@ -645,36 +666,14 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                     command = processor_rx.recv() => {
                         match command {
                             Some(ProcessorCommand::Request(request, cancellation)) => {
-                                let was_initialized = session.initialized();
                                 processor
                                     .process_client_request(
                                         IN_PROCESS_CONNECTION_ID,
                                         *request,
                                         Arc::clone(&session),
-                                        &outbound_initialized,
                                         cancellation,
                                     )
                                     .await;
-                                let opted_out_notification_methods_snapshot =
-                                    session.opted_out_notification_methods();
-                                let experimental_api_enabled =
-                                    session.experimental_api_enabled();
-                                let is_initialized = session.initialized();
-                                if let Ok(mut opted_out_notification_methods) =
-                                    outbound_opted_out_notification_methods.write()
-                                {
-                                    *opted_out_notification_methods =
-                                        opted_out_notification_methods_snapshot;
-                                } else {
-                                    warn!("failed to update outbound opted-out notifications");
-                                }
-                                outbound_experimental_api_enabled.store(
-                                    experimental_api_enabled,
-                                    Ordering::Release,
-                                );
-                                if !was_initialized && is_initialized {
-                                    processor.send_initialize_notifications().await;
-                                }
                             }
                             Some(ProcessorCommand::Notification { notification, processed_tx }) => {
                                 processor.process_client_notification(notification).await;
@@ -885,7 +884,10 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                         }
                         OutgoingMessage::AppServerNotification(envelope) => {
                             let notification = envelope.notification;
-                            if server_notification_requires_delivery(&notification) {
+                            if server_notification_requires_delivery(
+                                &args.initialize.client_info.name,
+                                &notification,
+                            ) {
                                 pending_event = Some((
                                     InProcessServerEvent::ServerNotification(Box::new(notification)),
                                     queued_message.write_complete_tx,
@@ -977,14 +979,18 @@ mod tests {
     use codex_app_server_protocol::ThreadSetNameParams;
     use codex_app_server_protocol::ThreadStartParams;
     use codex_app_server_protocol::ThreadStartResponse;
+    use codex_app_server_protocol::ThreadTokenUsageUpdatedNotification;
     use codex_app_server_protocol::Turn;
     use codex_app_server_protocol::TurnCompletedNotification;
+    use codex_app_server_protocol::TurnError;
     use codex_app_server_protocol::TurnItemsView;
     use codex_app_server_protocol::TurnStatus;
     use codex_core::config::ConfigBuilder;
     use futures::FutureExt;
     use pretty_assertions::assert_eq;
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use tempfile::TempDir;
 
     async fn build_test_config(codex_home: &Path) -> Config {
@@ -1225,11 +1231,53 @@ mod tests {
 
     #[test]
     fn guaranteed_delivery_helpers_cover_required_server_notifications() {
+        let error = ServerNotification::Error(ErrorNotification {
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            will_retry: false,
+            error: TurnError {
+                message: "Git failed".to_string(),
+                codex_error_info: None,
+                additional_details: None,
+                misalignment: None,
+            },
+        });
+        let entered = ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::EnteredReviewMode {
+                id: "item-1".to_string(),
+                review: "main".to_string(),
+            },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ));
+        let usage =
+            ServerNotification::ThreadTokenUsageUpdated(ThreadTokenUsageUpdatedNotification {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                token_usage: codex_protocol::protocol::TokenUsageInfo::full_context_window(
+                    /*context_window*/ 10,
+                )
+                .into(),
+            });
+        for notification in [error, entered, usage] {
+            assert!(server_notification_requires_delivery(
+                "codex_exec",
+                &notification
+            ));
+            assert!(!server_notification_requires_delivery(
+                "test",
+                &notification
+            ));
+        }
         assert!(server_notification_requires_delivery(
+            "test",
             &ServerNotification::TurnCompleted(TurnCompletedNotification {
                 thread_id: "thread-1".to_string(),
                 turn: Turn {
                     id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items: Vec::new(),
                     items_view: TurnItemsView::NotLoaded,
@@ -1242,11 +1290,13 @@ mod tests {
             })
         ));
         assert!(server_notification_requires_delivery(
+            "test",
             &ServerNotification::ThreadQueueChanged(ThreadQueueChangedNotification {
                 thread_id: "thread-1".to_string(),
             })
         ));
         assert!(server_notification_requires_delivery(
+            "test",
             &ServerNotification::ExternalAgentConfigImportCompleted(
                 ExternalAgentConfigImportCompletedNotification {
                     import_id: "import".to_string(),
@@ -1255,6 +1305,7 @@ mod tests {
             )
         ));
         assert!(server_notification_requires_delivery(
+            "test",
             &ServerNotification::ThreadAttachmentUpdated(ThreadAttachmentUpdatedNotification {
                 thread_id: "thread-1".to_string(),
                 attachment_type: "pull_request".to_string(),
@@ -1264,6 +1315,7 @@ mod tests {
             })
         ));
         assert!(server_notification_requires_delivery(
+            "test",
             &ServerNotification::ItemCompleted(ItemCompletedNotification::new(
                 "thread-1".to_string(),
                 "turn-1".to_string(),

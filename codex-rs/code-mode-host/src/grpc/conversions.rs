@@ -85,6 +85,7 @@ fn tool_definition(definition: proto::ToolDefinition) -> Result<ToolDefinition, 
             }
         },
         input_schema: json_field(definition.input_schema_json, "input schema")?,
+        signature: definition.signature,
         input_schema_max_bytes: None,
         output_schema: json_field(definition.output_schema_json, "output schema")?,
     })
@@ -96,7 +97,7 @@ pub(super) fn tool_result(result: &proto::ToolCallSucceeded) -> Result<CodeModeT
         Status::invalid_argument(format!("invalid code-mode tool output JSON: {error}"))
     })?;
     Ok(match result.result_format() {
-        proto::ToolResultFormat::Json => CodeModeToolResult::Json(value),
+        proto::ToolResultFormat::JsonOrUnspecified => CodeModeToolResult::Json(value),
         proto::ToolResultFormat::McpCallToolResult => CodeModeToolResult::McpCallToolResult(value),
     })
 }

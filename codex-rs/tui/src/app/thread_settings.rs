@@ -5,6 +5,7 @@ use crate::app_command::AppCommand;
 use crate::app_event::AppEvent;
 use crate::app_event::PermissionProfileSelection;
 use crate::app_server_session::AppServerSession;
+use crate::backend_id::ThreadKey;
 use crate::chatwidget::cyber_model_approval_reviewer;
 use crate::session_state::ThreadSessionState;
 use codex_app_server_protocol::ApprovalsReviewer as AppServerApprovalsReviewer;
@@ -63,9 +64,11 @@ impl App {
         let settings_updated = self.send_thread_settings_update(app_server, params).await;
         if settings_updated
             && let (Some(thread_id), Some(selection)) =
-                (self.active_thread_id, pending_cyber_profile)
+                (self.active_thread_id(), pending_cyber_profile)
         {
-            self.pending_server_profiles.insert(thread_id, selection);
+            self.threads
+                .pending_server_profiles
+                .insert(thread_id, selection);
         }
         if defaulted_to_auto_review && settings_updated {
             self.app_event_tx.send(AppEvent::CyberModelAutoReviewNotice);
@@ -77,7 +80,7 @@ impl App {
         &self,
         model: String,
     ) -> Option<ThreadSettingsUpdateParams> {
-        let thread_id = self.active_thread_id?;
+        let thread_id = self.active_thread_id()?;
         let is_cyber_model = self.model_catalog.try_list_models().is_ok_and(|models| {
             models.iter().any(|preset| {
                 preset.model == model
@@ -130,7 +133,7 @@ impl App {
         &self,
         effort: Option<codex_protocol::openai_models::ReasoningEffort>,
     ) -> Option<ThreadSettingsUpdateParams> {
-        let thread_id = self.active_thread_id?;
+        let thread_id = self.active_thread_id()?;
         Some(ThreadSettingsUpdateParams {
             thread_id: thread_id.to_string(),
             effort,
@@ -143,7 +146,7 @@ impl App {
         &mut self,
         app_server: &mut AppServerSession,
     ) {
-        let Some(thread_id) = self.active_thread_id else {
+        let Some(thread_id) = self.active_thread_id() else {
             return;
         };
         let params = ThreadSettingsUpdateParams {
@@ -197,17 +200,24 @@ impl App {
     // Retained blank sessions stay subscribed after their event channels are cleared.
     pub(super) async fn update_retained_blank_settings(
         &mut self,
-        thread_id: ThreadId,
+        key: ThreadKey,
         notification: &ThreadSettingsUpdatedNotification,
-    ) -> bool {
-        if !self.agents_overview.blank_sessions.contains_key(&thread_id)
-            || self.thread_event_channels.contains_key(&thread_id)
+    ) {
+        let thread_id = key.thread_id;
+        if !self
+            .threads
+            .overview
+            .blank_sessions
+            .contains_key(&thread_id)
+            || self.threads.thread_event_channels.contains_key(&thread_id)
         {
-            return false;
+            return;
         }
         self.apply_thread_settings_to_cached_session(thread_id, &notification.thread_settings)
             .await;
-        true
+        if let Some(input) = self.threads.input_states.get_mut(&key) {
+            input.pending_thread_settings = Some(notification.clone());
+        }
     }
 
     pub(super) async fn apply_thread_settings_to_cached_session(
@@ -221,16 +231,10 @@ impl App {
         ) else {
             return;
         };
-        if let Some(blank) = self.agents_overview.blank_sessions.get_mut(&thread_id) {
+        if let Some(blank) = self.threads.overview.blank_sessions.get_mut(&thread_id) {
             apply_thread_settings_to_session(&mut blank.session, settings, &cwd);
         }
-        if self.primary_thread_id == Some(thread_id)
-            && let Some(session) = self.primary_session_configured.as_mut()
-        {
-            apply_thread_settings_to_session(session, settings, &cwd);
-        }
-
-        if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+        if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
                 apply_thread_settings_to_session(session, settings, &cwd);
@@ -253,7 +257,7 @@ impl App {
             || params.sandbox_policy.is_some()
             || params.permissions.is_some();
         if changes_permissions
-            && thread_id.is_some_and(|id| self.pending_server_profiles.contains_key(&id))
+            && thread_id.is_some_and(|id| self.threads.pending_server_profiles.contains_key(&id))
         {
             return false;
         }
@@ -263,7 +267,8 @@ impl App {
                     && changes_permissions
                     && let Some(thread_id) = thread_id
                 {
-                    self.agents_overview
+                    self.threads
+                        .overview
                         .requested_permission_profiles
                         .remove(&thread_id);
                 }
@@ -308,8 +313,8 @@ pub(super) fn apply_thread_settings_to_session(
     session.permission_profile = permission_profile;
     session.active_permission_profile = settings.active_permission_profile.clone().map(Into::into);
     if let Some(environments) = &settings.environments {
-        session.primary_environment_cwd =
-            crate::session_state::primary_environment_cwd(environments);
+        session.default_environment_cwd =
+            crate::session_state::default_environment_cwd(environments);
     }
     session.set_cwd_retargeting_implicit_runtime_workspace_root(cwd.clone());
     let mut collaboration_mode = settings.collaboration_mode.clone();

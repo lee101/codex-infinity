@@ -1,6 +1,7 @@
 #![allow(clippy::module_inception)]
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
@@ -83,10 +84,18 @@ enum ProcessHandle {
     ExecServer(Arc<dyn ExecProcess>),
 }
 
+/// Before handoff, dropping the caller must abandon a live process, including
+/// during the early-exit grace period.
+enum StartupHandoff {
+    Managed,
+    Abandoned,
+}
+
 /// Unified wrapper over directly spawned PTY sessions and exec-server-backed
 /// processes.
 pub(crate) struct UnifiedExecProcess {
     process_handle: ProcessHandle,
+    startup_handoff: OnceLock<StartupHandoff>,
     output_tx: broadcast::Sender<Vec<u8>>,
     output: OutputHandles,
     output_drained: Arc<Notify>,
@@ -132,6 +141,7 @@ impl UnifiedExecProcess {
 
         Self {
             process_handle,
+            startup_handoff: OnceLock::new(),
             output_tx,
             output,
             output_drained,
@@ -211,6 +221,15 @@ impl UnifiedExecProcess {
         }
     }
 
+    pub(super) fn exit_reported(&self) -> bool {
+        match &self.process_handle {
+            ProcessHandle::Local(handle) => handle.has_exited(),
+            ProcessHandle::ExecServer(handle) => {
+                self.state_rx.borrow().exit_code.is_some() || handle.exit_reported()
+            }
+        }
+    }
+
     pub(super) fn mark_timed_out(&self) {
         self.timed_out.store(true, Ordering::Release);
     }
@@ -227,6 +246,32 @@ impl UnifiedExecProcess {
         }
     }
 
+    pub(super) async fn terminate_gracefully(self: &Arc<Self>) {
+        match &self.process_handle {
+            ProcessHandle::Local(handle) => {
+                handle.terminate_gracefully().await;
+                self.complete_termination(Ok(()));
+            }
+            ProcessHandle::ExecServer(handle) => {
+                // Keep the process alive until the executor replies. Ending collection early
+                // can make a one-shot command time out and kill the group during cleanup.
+                let process = Arc::clone(self);
+                let handle = Arc::clone(handle);
+                tokio::spawn(async move {
+                    let result = handle.terminate_gracefully().await;
+                    process.complete_termination(result.map_err(|err| err.to_string()));
+                });
+            }
+        }
+    }
+
+    pub(super) async fn wait_for_graceful_termination(&self) {
+        // Exec-server waits before publishing the exit.
+        if let ProcessHandle::Local(handle) = &self.process_handle {
+            handle.wait_for_graceful_termination().await;
+        }
+    }
+
     pub(super) fn terminate(&self) {
         match &self.process_handle {
             ProcessHandle::Local(process_handle) => process_handle.terminate(),
@@ -236,6 +281,21 @@ impl UnifiedExecProcess {
                     let _ = process_handle.terminate().await;
                 });
             }
+        }
+        self.finish_termination();
+    }
+
+    pub(super) fn mark_managed(&self) {
+        self.startup_handoff.get_or_init(|| StartupHandoff::Managed);
+    }
+
+    pub(super) fn abandon_start(&self) {
+        if self.startup_handoff.set(StartupHandoff::Abandoned).is_err() {
+            return;
+        }
+        match &self.process_handle {
+            ProcessHandle::Local(handle) => handle.terminate(),
+            ProcessHandle::ExecServer(handle) => Arc::clone(handle).abandon_start(),
         }
         self.finish_termination();
     }
@@ -250,11 +310,20 @@ impl UnifiedExecProcess {
                     .map_err(|err| UnifiedExecError::process_failed(err.to_string()))?;
             }
         }
-        // Termination confirms exit without reporting a new exit code. Keep any
-        // status the output collector published while the request was in flight.
-        self.state_tx.send_modify(|state| state.has_exited = true);
-        self.finish_termination();
+        self.complete_termination(Ok(()));
         Ok(())
+    }
+
+    fn complete_termination(&self, result: Result<(), String>) {
+        // Keep any exit code the collector received while termination was in flight.
+        self.state_tx.send_modify(|state| {
+            state.has_exited = true;
+            state.cleanup_complete = true;
+            if let Err(message) = result {
+                state.failure_message.get_or_insert(message);
+            }
+        });
+        self.finish_termination();
     }
 
     pub(super) async fn interrupt(&self) -> Result<(), UnifiedExecError> {
@@ -319,6 +388,10 @@ impl UnifiedExecProcess {
         }
 
         let exit_code = self.exit_code().unwrap_or(-1);
+        // The heuristic only considers failed commands. Explicit executor denials still win.
+        if exit_code == 0 && !executor_reported_denial {
+            return Ok(());
+        }
         let exec_output = ExecToolCallOutput {
             exit_code,
             stderr: StreamOutput::new(text.to_string()),
@@ -665,6 +738,13 @@ impl UnifiedExecProcess {
 
 impl Drop for UnifiedExecProcess {
     fn drop(&mut self) {
-        self.terminate();
+        if self.state_rx.borrow().cleanup_complete {
+            return;
+        }
+        match self.startup_handoff.get() {
+            Some(StartupHandoff::Abandoned) => {}
+            None if !self.exit_reported() => self.abandon_start(),
+            None | Some(StartupHandoff::Managed) => self.terminate(),
+        }
     }
 }

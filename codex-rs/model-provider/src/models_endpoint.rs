@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
@@ -27,6 +28,7 @@ use codex_login::default_client::create_client_for_route_async;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_models_manager::CatalogLookupPurpose;
 use codex_models_manager::ModelCatalogOriginator;
 use codex_models_manager::manager::ModelsEndpointClient;
 use codex_models_manager::manager::ModelsEndpointFuture;
@@ -49,6 +51,38 @@ use crate::request_setup::resolve_request_auth;
 const MODELS_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 const MODELS_ENDPOINT: &str = "/models";
 const FEDRAMP_CODEX_BASE_URL: &str = "https://gov.chatgpt.com/backend-api/codex";
+
+fn catalog_dispatch_target(request_url: &str) -> &'static str {
+    CatalogLookupPurpose::dispatch_target(|expected| {
+        let (Ok(expected), Ok(request)) = (url::Url::parse(expected), url::Url::parse(request_url))
+        else {
+            return false;
+        };
+        if expected[..url::Position::AfterPath] != request[..url::Position::AfterPath] {
+            return false;
+        }
+        if expected.query().is_none() {
+            return true;
+        }
+        let mut values_by_key = HashMap::<_, (Vec<_>, Vec<_>)>::new();
+        for (key, value) in expected.query_pairs() {
+            let (configured, _) = values_by_key.entry(key).or_default();
+            configured.push(value);
+        }
+        for (key, value) in request.query_pairs() {
+            if let Some((_, sent)) = values_by_key.get_mut(&key) {
+                sent.push(value);
+            }
+        }
+        values_by_key
+            .values()
+            .all(|(configured, sent)| match configured.as_slice() {
+                // The builder can append the same provider parameter or client_version again.
+                [value] => !sent.is_empty() && sent.iter().all(|sent_value| sent_value == value),
+                _ => sent == configured,
+            })
+    })
+}
 
 // Only probe routes owned by the configured gateway. An explicit URL on another
 // origin keeps its existing auth rules; automatic discovery must not widen token delivery.
@@ -97,10 +131,12 @@ impl OpenAiModelsEndpoint {
             *manager = manager.without_interactive_login();
         }
         let redirect_policy = if is_provider_catalog(&provider_info)
+            // Reject redirects for exported gateway tokens and explicitly forwarded OpenAI
+            // credentials so a custom auth header can't travel beyond the configured gateway.
             || provider_info
                 .gateway_oauth
                 .as_ref()
-                .is_some_and(GatewayOAuthConfig::uses_credential_export)
+                .is_some_and(GatewayOAuthConfig::rejects_redirects)
         {
             ClientRedirectPolicy::Reject
         } else {
@@ -234,6 +270,7 @@ impl OpenAiModelsEndpoint {
         };
         let provider_catalog = is_provider_catalog(&self.provider_info);
         let request_telemetry: Arc<dyn RequestTelemetry> = Arc::new(ModelsRequestTelemetry {
+            target: catalog_dispatch_target(&request_url),
             include_response_debug: !provider_catalog,
             auth_mode: auth_mode.map(|mode| TelemetryAuthMode::from(mode).to_string()),
             auth_header_attached: auth_telemetry.attached,
@@ -423,6 +460,7 @@ impl ModelsTransportBuilder for RouteAwareModelsTransportBuilder {
 
 #[derive(Clone)]
 struct ModelsRequestTelemetry {
+    target: &'static str,
     include_response_debug: bool,
     auth_mode: Option<String>,
     auth_header_attached: bool,
@@ -432,6 +470,19 @@ struct ModelsRequestTelemetry {
 }
 
 impl RequestTelemetry for ModelsRequestTelemetry {
+    fn on_dispatch(&self) {
+        if let Some(metrics) = codex_otel::global() {
+            let _ = metrics.counter(
+                "codex.remote_models.http_get_attempt",
+                /*inc*/ 1,
+                &[
+                    ("purpose", CatalogLookupPurpose::current().as_str()),
+                    ("catalog_target", self.target),
+                ],
+            );
+        }
+    }
+
     fn on_request(
         &self,
         attempt: u64,

@@ -5,6 +5,65 @@ use codex_app_server_protocol::ThreadReadParams;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn prepared_turns_load_while_the_item_worker_is_busy() -> color_eyre::Result<()> {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path(
+        "/oaiproto.codex_app_server_backend.ThreadService/ListTurns",
+    ))
+    .respond_with(
+        wiremock::ResponseTemplate::new(200)
+            .insert_header("grpc-status", "0")
+            .set_body_raw(vec![0, 0, 0, 0, 2, 0x0a, 0], "application/grpc"),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+    let native = codex_cloud_client::Client::new(
+        &codex_http_client::HttpClientFactory::new(
+            codex_http_client::OutboundProxyPolicy::ReqwestDefault,
+        ),
+        &server.uri(),
+        codex_cloud_client::Credentials::new("synthetic-bearer", "synthetic-account")?,
+    )?;
+    let (client, mut history, _events) = CloudClient::channel(/*capacity*/ 1);
+    let mut handle = client.request_handle();
+    handle.prepared_turns = Some((Arc::from("t"), Arc::new(native)));
+    let mut items = Box::pin(handle.request(ClientRequest::ThreadItemsList {
+        request_id: RequestId::Integer(1),
+        params: serde_json::from_value(serde_json::json!({"threadId": "t"}))?,
+    }));
+    assert!(futures::poll!(&mut items).is_pending());
+    let held = history.try_recv()?;
+    let turns = || {
+        handle.request(ClientRequest::ThreadTurnsList {
+            request_id: RequestId::Integer(2),
+            params: serde_json::from_value(
+                serde_json::json!({"threadId": "t", "itemsView": "notLoaded"}),
+            )
+            .unwrap(),
+        })
+    };
+    let page = tokio::time::timeout(crate::SHUTDOWN_TIMEOUT, turns())
+        .await??
+        .unwrap();
+    assert_eq!(page["data"], serde_json::json!([]));
+    held.response
+        .send(Ok(Ok(serde_json::json!({"data": []}))))
+        .unwrap();
+    assert!(items.await?.is_ok());
+    drop(history);
+    assert!(
+        turns()
+            .await
+            .unwrap_err()
+            .get_ref()
+            .unwrap()
+            .is::<PreparedResumeEnded>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn retained_request_and_reply_stay_with_their_cloud_backend() {
     let (first, mut first_commands, first_events) = CloudClient::channel(/*capacity*/ 1);
     let (second, mut second_commands, _second_events) = CloudClient::channel(/*capacity*/ 1);
@@ -200,6 +259,7 @@ async fn native_model_list_bypasses_the_cloud_command_queue() -> color_eyre::Res
         /*capacity*/ 1,
         Some(native),
         /*title_client*/ None,
+        /*plugin_catalog*/ None,
     );
     let handle = AppServerClient::Cloud(client).request_handle();
     let result = tokio::time::timeout(
@@ -224,4 +284,26 @@ async fn native_model_list_bypasses_the_cloud_command_queue() -> color_eyre::Res
         Err(mpsc::error::TryRecvError::Empty)
     ));
     Ok(())
+}
+
+#[tokio::test]
+async fn interrupt_withdraws_queued_and_active_skills_only_for_its_thread() {
+    let downloads = SkillDownloads::default();
+    let active = downloads.register("a", vec![]);
+    let queued = downloads.register("a", vec![]);
+    let other = downloads.register("b", vec![]);
+    let (files, ()) = tokio::join!(active.run(std::future::pending::<()>()), async {
+        assert!(downloads.cancel("a"));
+    });
+    assert_eq!(files, None);
+    assert_eq!(
+        queued
+            .run(async { panic!("canceled download started") })
+            .await,
+        None::<()>
+    );
+    assert_eq!(other.run(async { 1 }).await, Some(1));
+    let later = downloads.register("a", vec![]);
+    assert_eq!(later.run(async { 2 }).await, Some(2));
+    assert!(!downloads.cancel("a"));
 }

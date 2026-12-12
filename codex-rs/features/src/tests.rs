@@ -270,6 +270,7 @@ message_board_in_memory = true
 shadow_board_limit_mib = 32
 [guardianv3.housekeeper]
 routing_instructions = "Group related deployment evidence."
+batch_limit = { mode = "tokens", limit = 50000 }
 batch_timeout_ms = 15000
 [guardianv3.reviewer]
 retrieval_instructions = "Search before assessing deployments."
@@ -287,6 +288,9 @@ retrieval_instructions = "Search before assessing deployments."
             message_board_in_memory: Some(true),
             housekeeper: Some(crate::GuardianV3HousekeeperConfigToml {
                 routing_instructions: Some("Group related deployment evidence.".to_owned()),
+                batch_limit: Some(crate::GuardianV3HousekeeperBatchLimit::Tokens(
+                    std::num::NonZeroU32::new(50_000).unwrap(),
+                )),
                 batch_timeout_ms: std::num::NonZeroU32::new(15_000),
             }),
             reviewer: Some(crate::GuardianV3ReviewerConfigToml {
@@ -299,6 +303,12 @@ retrieval_instructions = "Search before assessing deployments."
 
 #[test]
 fn guardian_v3_rejects_zero_limits() {
+    assert!(
+        toml::from_str::<FeaturesToml>(
+            "[guardianv3.housekeeper]\nbatch_limit = { mode = 'tokens', limit = 0 }"
+        )
+        .is_err()
+    );
     assert!(toml::from_str::<FeaturesToml>("[guardianv3]\nshadow_board_limit_mib = 0").is_err());
     assert!(
         toml::from_str::<FeaturesToml>("[guardianv3.housekeeper]\nbatch_timeout_ms = 0").is_err()
@@ -903,6 +913,7 @@ preserve_fork_prefix = true
 multi_agent_mode_hint_text = "Custom mode guidance."
 tool_namespace = "agents"
 hide_spawn_agent_metadata = true
+expose_spawn_agent_environment_ids = true
 expose_spawn_agent_model_overrides = true
 expose_spawn_agent_service_tier = true
 wait_agent_enabled = false
@@ -936,6 +947,7 @@ non_code_mode_only = true
             tool_namespace: Some("agents".to_string()),
             hide_spawn_agent_metadata: Some(true),
             expose_spawn_agent_model_overrides: Some(true),
+            expose_spawn_agent_environment_ids: Some(true),
             expose_spawn_agent_service_tier: Some(true),
             wait_agent_enabled: Some(false),
             interrupt_at_item_boundary: None,

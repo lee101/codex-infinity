@@ -11,9 +11,13 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadForkParams;
+use codex_app_server_protocol::ThreadForkResponse;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadSettingsUpdateResponse;
 use codex_app_server_protocol::ThreadStartParams;
@@ -51,6 +55,122 @@ mod routing;
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(not(any(target_os = "macos", windows)))]
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn search_mcp_falls_back_to_hosted_search_for_a_custom_provider() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![responses::ev_completed("done")]),
+    )
+    .await;
+    let home = TempDir::new()?;
+    // A ChatGPT auth fixture would also override chatgpt_base_url and mask the provider check.
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config(r#"web_search = "live""#)
+        .disable_feature(Feature::StandaloneWebSearch)
+        .write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    assert_web_run_denied(&mut app, &thread.thread.id, "selected native").await?;
+    app.start_turn_and_wait_for_completion(TurnStartParams {
+        thread_id: thread.thread.id,
+        input: vec![V2UserInput::Text {
+            text: "Can you search?".into(),
+            text_elements: Vec::new(),
+        }],
+        ..Default::default()
+    })
+    .await?;
+    assert!(has_hosted_web_search(&mock.single_request().body_json()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_mcp_selection_applies_at_runtime_launch() -> Result<()> {
+    let home = TempDir::new()?;
+    let saved = app_test_support::create_fake_rollout(
+        home.path(),
+        "2025-01-05T12-00-00",
+        "2025-01-05T12:00:00Z",
+        "Saved user message",
+        Some("openai"),
+        /*git_info*/ None,
+    )?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let start = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    assert_web_run_denied(&mut app, &start.thread.id, "executing model step").await?;
+
+    // Cold resume selects MCP. A subsequent warm resume cannot switch it to native.
+    for use_search_mcp in [true, false] {
+        let id = app
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: saved.clone(),
+                use_search_mcp: Some(use_search_mcp),
+                ..Default::default()
+            })
+            .await?;
+        let _: ThreadResumeResponse = app.read_response(id).await?;
+        assert_web_run_denied(&mut app, &saved, "executing model step").await?;
+    }
+
+    let fork = app
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: saved,
+            use_search_mcp: Some(true),
+            config: Some(HashMap::from([(
+                "tools.web_search.context_size".into(),
+                json!("high"),
+            )])),
+            ..Default::default()
+        })
+        .await?;
+    let fork: ThreadForkResponse = app.read_response(fork).await?;
+    assert_web_run_denied(&mut app, &fork.thread.id, "selected native").await?;
+    Ok(())
+}
+
+// The direct-call guard reveals the runtime choice without a model request or
+// a mock endpoint, which would itself force the native path.
+async fn assert_web_run_denied(
+    app: &mut TestAppServer,
+    thread_id: &str,
+    expected: &str,
+) -> Result<()> {
+    let id = app
+        .send_mcp_server_tool_call_request(codex_app_server_protocol::McpServerToolCallParams {
+            thread_id: thread_id.into(),
+            server: "codex_apps".into(),
+            tool: "search_service.web_run".into(),
+            environment_id: None,
+            arguments: Some(json!({})),
+            meta: None,
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_error_message(codex_app_server_protocol::RequestId::Integer(id)),
+    )
+    .await??;
+    assert!(error.error.message.contains(expected), "{error:?}");
+    Ok(())
+}
 
 #[tokio::test]
 async fn standalone_web_search_round_trips_output() -> Result<()> {
@@ -422,8 +542,8 @@ async fn assert_standalone_web_search_round_trips_output(
         .tool_by_name("web", "run")
         .context("web.run should be sent to the model")?;
     assert_eq!(
-        web_run.pointer("/parameters/properties/time/description"),
-        Some(&json!("Get time for the given UTC offsets."))
+        web_run.pointer("/parameters/properties/click/description"),
+        Some(&json!("Open links from previously opened pages."))
     );
     assert_eq!(
         web_run
@@ -651,4 +771,101 @@ async fn search_request(server: &MockServer, search_path: &str) -> Result<wiremo
         .into_iter()
         .find(|request| request.url.path() == search_path)
         .context("expected standalone search request")
+}
+
+#[test_case(Some(false), "", "selected native"; "native")]
+#[test_case(None, r#"allowed_web_search_modes = ["disabled"]"#, "disabled by admin"; "omitted_managed_off")]
+#[tokio::test]
+async fn search_mcp_direct_calls_obey_ordinary_search_policy(
+    choice: Option<bool>,
+    requirements: &str,
+    expected_error: &str,
+) -> Result<()> {
+    use codex_app_server_protocol::McpServerToolCallParams;
+    use codex_app_server_protocol::McpServerToolCallResponse;
+    use codex_app_server_protocol::RequestId;
+    use core_test_support::apps_test_server::AppsTestServer;
+    use core_test_support::apps_test_server::recorded_apps_tool_calls;
+
+    let server = responses::start_mock_server().await;
+    AppsTestServer::mount(&server).await?;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config(&format!(
+            "chatgpt_base_url = \"{}\"\nweb_search = \"cached\"",
+            server.uri()
+        ))
+        .enable_feature(Feature::Apps)
+        .write(home.path())?;
+    if !requirements.is_empty() {
+        std::fs::write(home.path().join("requirements.toml"), requirements)?;
+    }
+    write_chatgpt_auth(
+        home.path(),
+        ChatGptAuthFixture::new("access-chatgpt"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: choice,
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    let connector = "connector_openai_search_service";
+    // Request metadata can route to an action even when the supplied tool name differs.
+    for (name, meta) in [
+        ("search_service__service2.web_run", None),
+        (
+            "search_service.legal_search",
+            Some(json!({
+                "_codex_apps": {"resource_uri": format!("/{connector}/link_search/web_run")},
+            })),
+        ),
+    ] {
+        let id = app
+            .send_mcp_server_tool_call_request(McpServerToolCallParams {
+                thread_id: thread.id.clone(),
+                server: "codex_apps".into(),
+                tool: name.into(),
+                meta,
+                environment_id: None,
+                arguments: Some(json!({})),
+            })
+            .await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert!(error.error.message.contains(expected_error), "{error:?}");
+    }
+    assert!(recorded_apps_tool_calls(&server).await.is_empty());
+
+    let legal = app
+        .send_mcp_server_tool_call_request(McpServerToolCallParams {
+            thread_id: thread.id,
+            server: "codex_apps".into(),
+            tool: "search_service.legal_search".into(),
+            meta: Some(json!({
+                "_codex_apps": {"resource_uri": format!("/{connector}/link_search/legal_search")},
+                "legal_request_marker": "preserved",
+            })),
+            environment_id: None,
+            arguments: Some(json!({})),
+        })
+        .await?;
+    let _: McpServerToolCallResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(legal)).await??;
+    let calls = recorded_apps_tool_calls(&server).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["params"]["_meta"]["legal_request_marker"],
+        "preserved"
+    );
+    Ok(())
 }

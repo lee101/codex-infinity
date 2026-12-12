@@ -322,8 +322,8 @@ async fn request_permissions_routes_to_guardian_when_reviewer_is_enabled() {
     };
     let environment = turn_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .selection();
     let response = tokio::time::timeout(
         Duration::from_secs(45),
@@ -430,8 +430,8 @@ async fn request_permissions_uses_issuing_step_policy_and_reviewer() {
             PreparedPermissionRequest {
                 environment_id: step
                     .environments
-                    .primary()
-                    .expect("primary environment")
+                    .resolve_env(/*target*/ None)
+                    .expect("default environment")
                     .selection
                     .environment_id
                     .clone(),
@@ -527,8 +527,8 @@ async fn request_permissions_guardian_review_stops_when_cancelled(
         async move {
             let environment = turn_context
                 .initial_environments
-                .primary()
-                .expect("primary environment")
+                .resolve_env(/*target*/ None)
+                .expect("default environment")
                 .selection();
             session
                 .request_permissions_for_environment(
@@ -634,7 +634,7 @@ async fn guardian_allows_exec_command_additional_permissions_requests_past_polic
     let TurnEnvironmentState::Ready(environment) =
         &mut turn_context_raw.initial_environments.environments[0]
     else {
-        panic!("primary environment should be ready");
+        panic!("default environment should be ready");
     };
     environment.config_mut().permission_profile =
         config.permissions.permission_profile_state().snapshot();
@@ -755,7 +755,7 @@ async fn strict_auto_review_turn_grant_forces_guardian_for_exec_command_policy_s
     let TurnEnvironmentState::Ready(environment) =
         &mut turn_context_raw.initial_environments.environments[0]
     else {
-        panic!("primary environment should be ready");
+        panic!("default environment should be ready");
     };
     environment.config_mut().permission_profile =
         config.permissions.permission_profile_state().snapshot();
@@ -1079,8 +1079,8 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
     let mut environment = context
         .step_context
         .environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     environment.config_mut().network_policy = Some(environment_policy_from_config(
         &NetworkProxyConfig {
@@ -1107,6 +1107,7 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
                 approval.call_id.clone(),
                 Some(current_turn.sub_id.clone()),
                 ReviewDecision::Abort,
+                /*submissions*/ None,
             )
             .await;
         session
@@ -1114,6 +1115,7 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
                 approval.call_id,
                 Some(approval.turn_id),
                 ReviewDecision::Approved,
+                /*submissions*/ None,
             )
             .await;
     };
@@ -1403,9 +1405,11 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
         skills_service,
         plugins_manager,
         mcp_manager,
+        network_proxy_hosting: crate::NetworkProxyHosting::default(),
         code_mode_session_provider: Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
         extensions: codex_extension_api::empty_extension_registry(),
         conversation_history: InitialHistory::New,
+        create_preparation: None,
         resume_preparation: None,
         history_initialization: HistoryInitialization::New,
         disabled_plugin_ids: None,
@@ -1422,6 +1426,7 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
         dynamic_tools: Vec::new(),
         metrics_service_name: None,
         inherited_environments: None,
+        inherited_model_id_mapping: None,
         inherited_exec_policy: Some(Arc::new(parent_exec_policy)),
         parent_rollout_thread_trace: codex_rollout_trace::ThreadTraceContext::disabled(),
         user_shell_override: None,

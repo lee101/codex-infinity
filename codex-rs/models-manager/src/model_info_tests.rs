@@ -170,6 +170,7 @@ fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
         plan: Some("plan instructions".into()),
     };
     let auto_review = AutoReviewMessages {
+        deny_threshold_basis_points: None,
         policy: Some("review policy".into()),
         policy_template: Some("review policy template".into()),
         node_repl_policy: None,
@@ -218,6 +219,7 @@ fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
         plugins: None,
         content_filter_guidance: None,
         persistent_instructions: Some(persistent_instructions.into()),
+        persistent_turn_budget: None,
         tools: Some(ToolMessages {
             send_user_message_async: Some(ToolMessage {
                 description: Some(async_message_description.into()),

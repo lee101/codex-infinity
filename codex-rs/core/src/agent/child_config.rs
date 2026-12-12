@@ -14,10 +14,12 @@ use codex_features::Feature;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::models::BaseInstructions;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelOrigin;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::openai_models::ReasoningEffortPreset;
+use codex_protocol::openai_models::ensure_reasoning_effort_supported;
+use codex_protocol::openai_models::find_model;
 use codex_protocol::protocol::MultiAgentVersion;
 
 pub(crate) const MAX_SPAWN_AGENT_MODEL_OVERRIDES: usize = 16;
@@ -26,7 +28,7 @@ pub(crate) fn model_supports_multi_agent_backend(
     model: &ModelPreset,
     multi_agent_version: MultiAgentVersion,
 ) -> bool {
-    multi_agent_version != MultiAgentVersion::V2
+    !multi_agent_version.uses_v2_runtime()
         || model.multi_agent_version != Some(MultiAgentVersion::Disabled)
 }
 
@@ -193,7 +195,7 @@ fn build_agent_shared_config(turn: &TurnContext) -> Result<Config, String> {
 }
 
 pub(crate) fn inherited_developer_instructions(turn: &TurnContext) -> Option<String> {
-    if turn.multi_agent_version == MultiAgentVersion::V2
+    if turn.multi_agent_version.uses_v2_runtime()
         && let Some(instructions) = &turn.config.multi_agent_v2.subagent_developer_instructions
     {
         return Some(instructions.clone());
@@ -223,6 +225,9 @@ fn apply_spawn_agent_runtime_overrides(
         .set(turn.approval_policy())
         .map_err(|err| format!("approval_policy is invalid: {err}"))?;
     config.approvals_reviewer = turn.config.approvals_reviewer;
+    config
+        .spawn_environment_ids
+        .clone_from(&turn.config.spawn_environment_ids);
     #[allow(deprecated)]
     let turn_cwd = turn.cwd.clone();
     config.cwd = turn_cwd;
@@ -272,9 +277,9 @@ async fn apply_requested_spawn_agent_model_overrides(
 
         config.model = Some(selected_model_name.clone());
         if let Some(reasoning_effort) = requested_reasoning_effort {
-            validate_spawn_agent_reasoning_effort(
+            ensure_spawn_agent_effort_supported(
                 &selected_model_name,
-                &selected_model_info.supported_reasoning_levels,
+                &selected_model_info,
                 &reasoning_effort,
             )?;
             config.model_reasoning_effort = Some(reasoning_effort);
@@ -286,9 +291,9 @@ async fn apply_requested_spawn_agent_model_overrides(
     }
 
     if let Some(reasoning_effort) = requested_reasoning_effort {
-        validate_spawn_agent_reasoning_effort(
+        ensure_spawn_agent_effort_supported(
             &step_context.settings.model_info.slug,
-            &step_context.settings.model_info.supported_reasoning_levels,
+            &step_context.settings.model_info,
             &reasoning_effort,
         )?;
         config.model_reasoning_effort = Some(reasoning_effort);
@@ -370,10 +375,21 @@ async fn apply_spawn_agent_role(
         return Ok(());
     }
 
-    validate_spawn_agent_reasoning_effort(
-        &model,
-        &model_info.supported_reasoning_levels,
-        &reasoning_effort,
+    ensure_spawn_agent_effort_supported(&model, &model_info, &reasoning_effort)
+}
+
+fn ensure_spawn_agent_effort_supported(
+    model: &str,
+    model_info: &ModelInfo,
+    requested: &ReasoningEffort,
+) -> Result<(), String> {
+    ensure_reasoning_effort_supported(
+        model,
+        model_info
+            .supported_reasoning_levels
+            .iter()
+            .map(|preset| &preset.effort),
+        requested,
     )
 }
 
@@ -382,46 +398,15 @@ fn find_spawn_agent_model_name(
     requested_model: &str,
     multi_agent_version: MultiAgentVersion,
 ) -> Result<String, String> {
-    available_models
+    let eligible = available_models
         .iter()
-        .find(|model| {
-            model.model == requested_model
-                && model_supports_multi_agent_backend(model, multi_agent_version)
-        })
+        .filter(|model| model_supports_multi_agent_backend(model, multi_agent_version));
+    find_model(eligible, requested_model, MAX_SPAWN_AGENT_MODEL_OVERRIDES)
         .map(|model| model.model.clone())
-        .ok_or_else(|| {
-            let available = available_models
-                .iter()
-                .filter(|model| model.show_in_picker)
-                .filter(|model| model_supports_multi_agent_backend(model, multi_agent_version))
-                .take(MAX_SPAWN_AGENT_MODEL_OVERRIDES)
-                .map(|model| model.model.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+        .map_err(|available| {
+            let available = available.join(", ");
             format!(
                 "Unknown model `{requested_model}` for spawn_agent. Available models: {available}"
             )
         })
-}
-
-fn validate_spawn_agent_reasoning_effort(
-    model: &str,
-    supported_reasoning_levels: &[ReasoningEffortPreset],
-    requested_reasoning_effort: &ReasoningEffort,
-) -> Result<(), String> {
-    if supported_reasoning_levels
-        .iter()
-        .any(|preset| &preset.effort == requested_reasoning_effort)
-    {
-        return Ok(());
-    }
-
-    let supported = supported_reasoning_levels
-        .iter()
-        .map(|preset| preset.effort.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(format!(
-        "Reasoning effort `{requested_reasoning_effort}` is not supported for model `{model}`. Supported reasoning efforts: {supported}"
-    ))
 }

@@ -27,6 +27,7 @@ use crate::local_stdio_io::LocalStdio;
 use crate::local_stdio_io::Stderr;
 use crate::local_stdio_io::Stdin;
 use crate::protocol_mode::McpProtocolMode;
+use crate::protocol_mode::matches_response_id;
 use codex_utils_pty::Child;
 
 pub(super) struct LocalStdioTransport {
@@ -86,13 +87,7 @@ impl Discovery {
             ),
             _ => return false,
         };
-        let matches_id = |sent: &RequestId| match (sent, id) {
-            (RequestId::Number(sent), Some(RequestId::String(received))) => {
-                received.parse::<i64>().ok() == Some(*sent)
-            }
-            (_, Some(received)) => sent == received,
-            (_, None) => false,
-        };
+        let matches_id = |sent: &RequestId| id.is_some_and(|id| matches_response_id(sent, id));
         let legacy = self.initialize_id.is_some();
         let matches_probe = self.probe_id.as_ref().is_some_and(matches_id);
         let idless = self.probe_id.is_some() && id.is_none();
@@ -107,11 +102,15 @@ impl Discovery {
         // protocol error can be classified as a discovery reply without an ID.
         if matches_probe || (idless && (!legacy || modern)) {
             self.probe_id = None;
-            // Some legacy helpers answer unknown methods with {}. Let rmcp initialize
-            // on this pipe, or skip the empty reply if initialize is already in flight.
+            // Some helpers reject pre-initialize requests with {} or a tool error.
+            // Let rmcp initialize on this pipe, or skip the reply if initialize is in flight.
             if !matches!(self.outcome, Some(DiscoveryOutcome::Reply))
                 && let JsonRpcMessage::Response(response) = reply
-                && matches!(response.result, ServerResult::EmptyResult(_))
+                && match &response.result {
+                    ServerResult::EmptyResult(_) => true,
+                    ServerResult::CallToolResult(result) => result.is_error == Some(true),
+                    _ => false,
+                }
             {
                 *message = Some(JsonRpcMessage::error(
                     ErrorData::method_not_found::<DiscoverRequestMethod>(),

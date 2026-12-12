@@ -8,6 +8,9 @@ mod resize_reflow_cap;
 #[cfg(unix)]
 mod terminal_identity;
 pub(crate) mod terminal_probe;
+#[cfg(all(test, unix))]
+#[path = "terminal_capabilities_tests.rs"]
+mod tests;
 mod tmux;
 mod tmux_clipboard;
 
@@ -37,6 +40,11 @@ pub(crate) fn is_wsl_session() -> bool {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn is_wsl_session() -> bool {
     false
+}
+
+/// Image paste can invoke the Windows clipboard helper for this session.
+pub(crate) fn needs_image_paste_worker() -> bool {
+    is_wsl_session()
 }
 
 pub(crate) fn is_ssh_session() -> bool {
@@ -100,6 +108,40 @@ fn direct_terminal_name() -> Option<TerminalName> {
     let terminal = terminal_info();
     (direct_stdout() && is_direct_terminal(&terminal, std::env::var("TERM").ok().as_deref()))
         .then_some(terminal.name)
+}
+
+/// Only a local foreground terminal can associate a resume report with this PID.
+pub(crate) fn can_report_program_resume() -> bool {
+    std::io::stdin().is_terminal()
+        && direct_stdout()
+        && is_direct_local_terminal(
+            &terminal_info(),
+            std::env::var("TERM").ok().as_deref(),
+            is_ssh_session(),
+        )
+}
+
+fn is_direct_local_terminal(terminal: &TerminalInfo, term: Option<&str>, ssh: bool) -> bool {
+    !ssh && is_direct_terminal(terminal, term)
+}
+
+#[cfg(unix)]
+pub(crate) fn supports_live_palette() -> bool {
+    direct_stdout()
+        && live_palette_supported(
+            &terminal_info(),
+            std::env::var("TERM").ok().as_deref(),
+            is_ssh_session(),
+        )
+}
+
+#[cfg(unix)]
+fn live_palette_supported(terminal: &TerminalInfo, term: Option<&str>, ssh: bool) -> bool {
+    is_direct_local_terminal(terminal, term, ssh)
+        && matches!(
+            terminal.name,
+            TerminalName::Kitty | TerminalName::Ghostty | TerminalName::Rex
+        )
 }
 
 /// A terminal's explicit bidi mode overrides assumptions about its renderer.
@@ -199,13 +241,37 @@ impl ClipboardCapabilities {
                 }
             } else if tmux {
                 ClipboardCopyMode::ClientBuffer
-            } else if ssh || std::env::var("HERDR_ENV").is_ok_and(|value| value == "1") {
+            } else if ssh
+                || std::env::var("HERDR_ENV").is_ok_and(|value| value == "1")
+                || std::env::var_os("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
+            {
+                // An hc viewer can attach after local startup, so forward copies from the start.
                 ClipboardCopyMode::Osc52
             } else {
                 ClipboardCopyMode::for_terminal(terminal.name)
             },
             forwarded_x11: ssh && std::env::var("DISPLAY").is_ok_and(|display| !display.is_empty()),
         }
+    }
+}
+
+/// Prefer Alt+V if Windows-hosted VS Code might consume Ctrl+Alt+V as AltGr.
+pub(crate) fn image_paste_shortcut() -> crate::key_hint::KeyBinding {
+    image_paste_shortcut_for(is_wsl_session().then(keyboard_modes::detect_vscode_terminal))
+}
+
+fn image_paste_shortcut_for(
+    wsl_host: Option<keyboard_modes::VscodeDetection>,
+) -> crate::key_hint::KeyBinding {
+    use crate::key_hint;
+    use crossterm::event::KeyCode;
+    use keyboard_modes::VscodeDetection;
+
+    let key = KeyCode::Char('v');
+    match wsl_host {
+        None => key_hint::ctrl(key),
+        Some(VscodeDetection::Other) => key_hint::ctrl_alt(key),
+        Some(VscodeDetection::VsCode | VscodeDetection::Unknown) => key_hint::alt(key),
     }
 }
 

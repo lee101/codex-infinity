@@ -1,12 +1,16 @@
 use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::models::SandboxEnforcement;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::PROTECTED_METADATA_PATH_NAMES;
 use codex_utils_path_uri::PathUri;
+use serde::Serialize;
+use serde::Serializer;
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileSystemFormat {
@@ -32,9 +36,108 @@ enum FileSystemPermissionProfileContext {
 enum ManagedFileSystemContext {
     Restricted {
         entries: Vec<FileSystemSandboxEntry>,
-        glob_scan_max_depth: Option<usize>,
+        glob_scan_max_depth: Option<NonZeroUsize>,
     },
     Unrestricted,
+}
+
+// The tool exposes individual rules even when inline context uses compact prose.
+#[derive(Serialize)]
+#[serde(tag = "access", rename_all = "snake_case")]
+pub(super) enum FileSystemInfo {
+    Restricted {
+        #[serde(flatten)]
+        workspace: FileSystemWorkspace,
+        entries: Vec<FileSystemRule>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        glob_scan_max_depth: Option<NonZeroUsize>,
+    },
+    Unrestricted(FileSystemWorkspace),
+    External(FileSystemWorkspace),
+}
+
+impl From<FileSystemContext> for FileSystemInfo {
+    fn from(context: FileSystemContext) -> Self {
+        let workspace = |enforcement| FileSystemWorkspace {
+            enforcement,
+            workspace_roots: context.workspace_roots,
+        };
+        match context.permission_profile {
+            FileSystemPermissionProfileContext::Managed(ManagedFileSystemContext::Restricted {
+                entries,
+                glob_scan_max_depth,
+            }) => Self::Restricted {
+                workspace: workspace(SandboxEnforcement::Managed),
+                entries: entries.into_iter().map(FileSystemRule::from).collect(),
+                glob_scan_max_depth,
+            },
+            FileSystemPermissionProfileContext::Managed(ManagedFileSystemContext::Unrestricted) => {
+                Self::Unrestricted(workspace(SandboxEnforcement::Managed))
+            }
+            FileSystemPermissionProfileContext::Disabled => {
+                Self::Unrestricted(workspace(SandboxEnforcement::Disabled))
+            }
+            FileSystemPermissionProfileContext::External => {
+                Self::External(workspace(SandboxEnforcement::External))
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct FileSystemWorkspace {
+    #[serde(rename = "type")]
+    enforcement: SandboxEnforcement,
+    workspace_roots: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum FileSystemRule {
+    Path {
+        #[serde(serialize_with = "serialize_native_path")]
+        path: PathUri,
+        #[serde(flatten)]
+        permission: FileSystemRulePermission,
+    },
+    Glob {
+        glob: String,
+        #[serde(flatten)]
+        permission: FileSystemRulePermission,
+    },
+    Special {
+        #[serde(serialize_with = "serialize_special_path")]
+        special: FileSystemSpecialPath,
+        #[serde(flatten)]
+        permission: FileSystemRulePermission,
+    },
+}
+
+impl From<FileSystemSandboxEntry> for FileSystemRule {
+    fn from(entry: FileSystemSandboxEntry) -> Self {
+        let permission = FileSystemRulePermission {
+            access: entry.access,
+            escalatable: (entry.access == FileSystemAccessMode::Deny).then_some(false),
+        };
+        match entry.path {
+            FileSystemPath::Path { path } => Self::Path { path, permission },
+            FileSystemPath::GlobPattern { pattern } => Self::Glob {
+                glob: pattern,
+                permission,
+            },
+            FileSystemPath::Special { value } => Self::Special {
+                special: value,
+                permission,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct FileSystemRulePermission {
+    access: FileSystemAccessMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escalatable: Option<bool>,
 }
 
 impl FileSystemContext {
@@ -100,10 +203,12 @@ impl From<ManagedFileSystemPermissions> for ManagedFileSystemContext {
                 mut entries,
                 glob_scan_max_depth,
             } => {
+                // Only the executor needs the parent's metadata paths to protect their targets.
+                entries.retain(|entry| entry.inherited_metadata_source().is_none());
                 dedupe_file_system_entries(&mut entries);
                 Self::Restricted {
                     entries,
-                    glob_scan_max_depth: glob_scan_max_depth.map(usize::from),
+                    glob_scan_max_depth,
                 }
             }
             ManagedFileSystemPermissions::Unrestricted => Self::Unrestricted,
@@ -284,6 +389,21 @@ fn render_file_system_entry(rendered: &mut String, entry: &FileSystemSandboxEntr
     rendered.push_str("</entry>");
 }
 
+// PathUri's default serializer emits a file URI instead of the executor's native path.
+pub(super) fn serialize_native_path<S: Serializer>(
+    path: &PathUri,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.inferred_native_path_string())
+}
+
+fn serialize_special_path<S: Serializer>(
+    path: &FileSystemSpecialPath,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&render_special_path(path))
+}
+
 fn render_special_path(value: &FileSystemSpecialPath) -> String {
     match value {
         FileSystemSpecialPath::Root => ":root".to_string(),
@@ -293,6 +413,9 @@ fn render_special_path(value: &FileSystemSpecialPath) -> String {
         }
         FileSystemSpecialPath::Tmpdir => ":tmpdir".to_string(),
         FileSystemSpecialPath::SlashTmp => ":slash_tmp".to_string(),
+        FileSystemSpecialPath::InheritedMetadata { .. } => {
+            unreachable!("inherited metadata is filtered from the filesystem context")
+        }
         FileSystemSpecialPath::Unknown { path, subpath } => {
             render_special_path_with_subpath(path, subpath)
         }
@@ -330,9 +453,11 @@ pub(crate) fn push_xml_escaped_text(rendered: &mut String, value: &str) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub(crate) struct NetworkContext {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     allowed_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     denied_domains: Vec<String>,
 }
 

@@ -22,27 +22,26 @@ impl std::str::FromStr for UiTree {
         let mut nodes = 0;
         let mut text_bytes = 0;
         while let Some((node, depth)) = pending.pop() {
-            // A badge stores its string child directly in the node.
-            let label = usize::from(matches!(node, UiNode::Badge { .. }));
-            if depth + label > 16 {
+            let badge_children = match node {
+                UiNode::Badge { children, .. } => children.count(),
+                _ => 0,
+            };
+            if depth + usize::from(badge_children > 0) > 16 {
                 return Err(Self::Err::custom("UI tree exceeds maximum depth 16"));
             }
-            nodes += 1 + label;
+            nodes += 1 + badge_children;
             if nodes > 256 {
                 return Err(Self::Err::custom("UI tree exceeds 256 non-null nodes"));
             }
             match node {
-                UiNode::Spacer { .. } => {}
-                UiNode::String(text)
-                | UiNode::Badge {
-                    children: [text], ..
-                } => {
-                    text_bytes += text.len();
-                    if text_bytes > MAX_TEXT_BYTES {
-                        return Err(Self::Err::custom("UI tree exceeds 16 KiB of text"));
-                    }
+                UiNode::Spacer { .. } | UiNode::Icon(_) => {}
+                UiNode::String(text) => text_bytes += text.len(),
+                UiNode::Badge { children, .. } => text_bytes += children.label().len(),
+                UiNode::List { children, .. } => {
+                    pending.extend(children.iter().map(|child| (child, depth + 1)));
                 }
-                UiNode::Text { children, .. }
+                UiNode::ListItem { children }
+                | UiNode::Text { children, .. }
                 | UiNode::Code { children }
                 | UiNode::Bold { children }
                 | UiNode::Italic { children }
@@ -55,9 +54,69 @@ impl std::str::FromStr for UiTree {
                 }
             }
         }
+        if text_bytes > MAX_TEXT_BYTES {
+            return Err(Self::Err::custom("UI tree exceeds 16 KiB of text"));
+        }
         Ok(Self(root))
     }
 }
+
+// With remote = "Self", Serde derives inherent methods instead of trait impls.
+// Forward serialization unchanged. Only pass maps to the derived decoder, so it
+// still sees duplicate keys and applies all field validation. UiNode also accepts
+// literal strings. Children keep their normal sequence deserializers.
+macro_rules! impl_object_serde {
+    ($name:ident $(, $string:ident)?) => {
+        impl serde::Serialize for super::$name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                Self::serialize(self, serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::$name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Object;
+
+                impl<'de> serde::de::Visitor<'de> for Object {
+                    type Value = super::$name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str(concat!("a ", stringify!($name), " object"))
+                    }
+
+                    fn visit_map<M: serde::de::MapAccess<'de>>(
+                        self,
+                        map: M,
+                    ) -> Result<Self::Value, M::Error> {
+                        Self::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    }
+
+                    $(
+                        fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                            self.visit_string(value.to_owned())
+                        }
+
+                        fn visit_string<E: Error>(self, value: String) -> Result<Self::Value, E> {
+                            Ok(Self::Value::$string(value))
+                        }
+                    )?
+                }
+
+                d.deserialize_any(Object)
+            }
+        }
+    };
+}
+
+impl_object_serde!(UiNode, String);
+impl_object_serde!(IconNode);
+impl_object_serde!(BadgeProps);
+impl_object_serde!(ColProps);
+impl_object_serde!(IconProps);
+impl_object_serde!(LinkProps);
+impl_object_serde!(ListProps);
+impl_object_serde!(RowProps);
+impl_object_serde!(TextProps);
 
 pub(super) fn optional_token<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     d: D,
@@ -84,6 +143,10 @@ pub(super) fn max_lines<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>,
         return Err(D::Error::custom("maxLines must be a positive safe integer"));
     }
     Ok(Some(lines))
+}
+
+pub(super) fn row_gap<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
+    gap(de).map(Some)
 }
 
 pub(super) fn gap<'de, D: Deserializer<'de>>(de: D) -> Result<u64, D::Error> {

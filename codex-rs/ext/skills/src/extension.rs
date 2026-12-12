@@ -29,9 +29,9 @@ use codex_protocol::openai_models::ModelInfo;
 
 use crate::SkillsExtensionConfig;
 use crate::catalog::SkillCatalog;
-use crate::catalog::SkillCatalogEntry;
 use crate::catalog::SkillReadResult;
 use crate::catalog::SkillSourceKind;
+use crate::catalog::SkillSourceLocation;
 use crate::fragments::AvailableSkillsInstructions;
 use crate::fragments::SkillInstructions;
 use crate::fragments::SkillResourceAccess;
@@ -193,8 +193,16 @@ where
         &'a self,
         session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<PromptFragment>> + Send + 'a>> {
+        step_store: &'a ExtensionData,
+    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(async move {
+            // World State owns the grouped catalog, including the initial listing.
+            if step_store
+                .get::<SkillsStepState>()
+                .is_some_and(|step| step.catalog_layout.is_grouped())
+            {
+                return Vec::new();
+            }
             let Some(thread_state) = thread_store.get::<SkillsThreadState>() else {
                 return Vec::new();
             };
@@ -208,6 +216,7 @@ where
                     turn_id: Some(thread_store.level_id().to_string()),
                     executor_roots: Vec::new(),
                     host_snapshot: None,
+                    include_plugin_descriptions: false,
                     include_host_skills: false,
                     include_bundled_skills: config.bundled_skills_enabled,
                     include_cloud_skills: false,
@@ -253,7 +262,37 @@ where
         &'a self,
         input: WorldStateContributionInput<'a>,
     ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
-        Box::pin(async move { render_world_state_sections(Arc::clone(&self.event_sink), input) })
+        Box::pin(async move {
+            if let Some(step) = input.step_store.get::<SkillsStepState>()
+                && step.catalog_layout.is_grouped()
+            {
+                let plugins = input
+                    .step_store
+                    .get::<codex_utils_plugins::PluginIndex>()
+                    .unwrap_or_default();
+                if !step.config.include_instructions {
+                    return Vec::new();
+                }
+                if step.host_catalog.is_some() {
+                    // Core handles explicit host mentions, including ambiguous names.
+                    input.turn_store.insert(HostSkillsCatalogInWorldState);
+                }
+                let budget = skill_metadata_budget(
+                    input.model_info.resolved_context_window(),
+                    step.config.max_context_tokens,
+                );
+                return vec![crate::prompt_catalog::grouped_world_state_section(
+                    step.catalog_layout,
+                    plugins,
+                    crate::prompt_catalog::CatalogAccess::for_step(&input, &step),
+                    step,
+                    budget,
+                    input.model_info.include_skills_usage_instructions,
+                    input.extension_metrics,
+                )];
+            }
+            render_world_state_sections(Arc::clone(&self.event_sink), input)
+        })
     }
 }
 
@@ -332,6 +371,7 @@ where
                 turn_id: Some(input.turn_id.clone()),
                 executor_roots: Vec::new(),
                 host_snapshot: host_snapshot.clone(),
+                include_plugin_descriptions: false,
                 include_host_skills: host_skills.is_none() && !host_catalog_in_world_state,
                 include_bundled_skills: config.bundled_skills_enabled,
                 // Cloud and executor catalogs come from the prepared step snapshot.
@@ -344,19 +384,28 @@ where
             if !host_catalog_in_world_state && let Some(host_skills) = host_skills {
                 catalog.extend(host_skills.clone());
             }
-            catalog.extend(self.providers.list_for_turn(query).await);
+            if step_state.catalog_layout == codex_config::SkillCatalogLayout::Legacy {
+                catalog.extend(self.providers.list_for_turn(query).await);
+            }
             for warning in bounded_warnings(&catalog.warnings) {
                 self.emit_warning(thread_store.level_id(), Some(&input.turn_id), warning);
             }
 
             let selected_entries = collect_explicit_skill_mentions(input.user_input, &catalog);
             let mut fragments: Vec<Box<dyn ContextualUserFragment + Send>> = Vec::new();
-            if config.include_instructions && !host_catalog_in_world_state {
+            if config.include_instructions
+                && !host_catalog_in_world_state
+                && step_state.catalog_layout == codex_config::SkillCatalogLayout::Legacy
+            {
                 let mut turn_catalog = catalog.clone();
                 turn_catalog.entries.retain(|entry| {
                     entry.authority.kind != SkillSourceKind::Executor
                         && entry.authority.kind != SkillSourceKind::Cloud
                 });
+                let pathless = step_state.pathless_host_skills(input.step_store);
+                if pathless {
+                    step_state.apply_host_read_names(&mut turn_catalog);
+                }
                 let model_info = thread_store.get::<ModelInfo>();
                 let include_usage = model_info
                     .as_deref()
@@ -372,7 +421,14 @@ where
                     &turn_catalog,
                     include_usage,
                     SkillCatalogRenderPolicy::EXTENSION_COMPATIBLE
-                        .with_omitted_descriptions(config.omit_descriptions),
+                        .with_omitted_descriptions(config.omit_descriptions)
+                        .with_pathless_host_skills(pathless)
+                        .with_host_path_compression(
+                            input
+                                .step_store
+                                .get::<crate::CompressSkillPaths>()
+                                .is_some(),
+                        ),
                     metadata_budget,
                 );
                 if let Some(message) = rendered.warning_message {
@@ -385,10 +441,10 @@ where
 
             let mut injected_host_skill_prompts = InjectedHostSkillPrompts::default();
             let analytics = SkillAnalytics::from_stores(session_store, thread_store);
-            for entry in &selected_entries {
+            for (entry, source) in &selected_entries {
                 match self
                     .read_main_prompt(
-                        entry,
+                        source,
                         host_snapshot.clone(),
                         mcp_resources.clone(),
                         &thread_state,
@@ -413,29 +469,32 @@ where
                         let fragment = SkillInstructions {
                             name: truncate_utf8_to_bytes(&entry.name, MAX_SKILL_NAME_BYTES).0,
                             path: truncate_utf8_to_bytes(
-                                entry.rendered_path(),
+                                source
+                                    .display_path
+                                    .as_deref()
+                                    .unwrap_or(source.main_prompt.as_str()),
                                 MAX_SKILL_PATH_BYTES,
                             )
                             .0,
                             contents,
-                            resource_access: (!entry.prompt_visible)
-                                .then_some(&entry.authority)
+                            resource_access: (!source.prompt_visible)
+                                .then_some(&source.authority)
                                 .and_then(SkillToolAuthority::from_authority)
                                 .map(|authority| SkillResourceAccess {
                                     authority,
-                                    package: entry.id.0.clone(),
-                                    main_resource: entry.main_prompt.as_str().to_string(),
+                                    package: source.package.0.clone(),
+                                    main_resource: source.main_prompt.as_str().to_string(),
                                 }),
                         };
                         fragments.push(Box::new(fragment));
-                        if entry.authority.kind == SkillSourceKind::Host {
-                            injected_host_skill_prompts.insert_path(entry.main_prompt.as_str());
+                        if source.authority.kind == SkillSourceKind::Host {
+                            injected_host_skill_prompts.insert_path(source.main_prompt.as_str());
                         } else if let Some(analytics) = analytics.as_ref()
                             && let Some(model_info) = thread_store.get::<ModelInfo>()
                         {
                             analytics.track_skill_invocation(
                                 entry,
-                                &entry.primary_source(),
+                                source,
                                 model_info.slug.clone(),
                                 input.turn_id.clone(),
                                 InvocationType::Explicit,
@@ -454,9 +513,9 @@ where
             }
 
             if let Some(host_snapshot) = &host_snapshot {
-                for entry in selected_entries
+                for (entry, _) in selected_entries
                     .iter()
-                    .filter(|entry| entry.authority.kind != SkillSourceKind::Host)
+                    .filter(|(_, source)| source.authority.kind != SkillSourceKind::Host)
                 {
                     for host_skill in host_snapshot
                         .outcome()
@@ -481,20 +540,21 @@ where
 }
 
 impl<C> SkillsExtension<C> {
-    #[tracing::instrument(level = "trace", skip_all, fields(skill = %entry.name))]
+    #[tracing::instrument(level = "trace", skip_all, fields(package = %source.package.0))]
     async fn read_main_prompt(
         &self,
-        entry: &SkillCatalogEntry,
+        source: &SkillSourceLocation,
         host_snapshot: Option<Arc<HostSkillsSnapshot>>,
         mcp_resources: Option<Arc<McpResourceClient>>,
         thread_state: &SkillsThreadState,
         input: &TurnInputContext<'_>,
     ) -> Result<SkillReadResult, String> {
-        let context = match entry.authority.kind {
+        let context = match source.authority.kind {
             SkillSourceKind::Cloud => SkillReadContext::Cloud { mcp_resources },
             SkillSourceKind::Custom(_) => SkillReadContext::Custom { mcp_resources },
             SkillSourceKind::Host => SkillReadContext::Host {
                 host_snapshot,
+                package_access: None,
                 accessors: input
                     .environments
                     .iter()
@@ -502,7 +562,7 @@ impl<C> SkillsExtension<C> {
                     .collect(),
             },
             SkillSourceKind::Executor => {
-                let fs = entry
+                let fs = source
                     .main_prompt
                     .environment_path()
                     .and_then(|(id, _)| {
@@ -522,9 +582,9 @@ impl<C> SkillsExtension<C> {
             .read_skill(
                 &self.providers,
                 SkillReadRequest {
-                    authority: entry.authority.clone(),
-                    package: entry.id.clone(),
-                    resource: entry.main_prompt.clone(),
+                    authority: source.authority.clone(),
+                    package: source.package.clone(),
+                    resource: source.main_prompt.clone(),
                     context,
                 },
             )

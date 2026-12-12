@@ -59,6 +59,7 @@ use delegate::CodeModeDispatchWorker;
 pub(crate) use execute_handler::CodeModeExecuteHandler;
 use output::CodeModeToolOutput;
 use response_adapter::into_function_call_output_content_items;
+pub(crate) use tool_definitions::code_mode_schema_options;
 pub(crate) use tool_definitions::prepare_code_mode_tool_definitions;
 pub(crate) use wait_handler::CodeModeWaitHandler;
 
@@ -86,6 +87,7 @@ pub(crate) struct CodeModeService {
     heartbeat_interval_s: u32,
     shutdown_token: CancellationToken,
     unavailable_warning_emitted: AtomicBool,
+    executed: AtomicBool,
 }
 
 impl CodeModeService {
@@ -106,7 +108,13 @@ impl CodeModeService {
             heartbeat_interval_s: config.heartbeat_interval_s,
             shutdown_token: CancellationToken::new(),
             unavailable_warning_emitted: AtomicBool::new(false),
+            executed: AtomicBool::new(false),
         }
+    }
+
+    /// Prewarming alone creates no state. An executed cell can leave store() values behind.
+    pub(crate) fn has_executed(&self) -> bool {
+        self.executed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn is_available(&self) -> bool {
@@ -153,10 +161,9 @@ impl CodeModeService {
             broker: Arc::clone(&self.dispatch_broker),
             step_context,
         });
-        self.session()
-            .await?
-            .execute(request, delegate, preempt)
-            .await
+        let session = self.session().await?;
+        self.executed.store(true, Ordering::Relaxed);
+        session.execute(request, delegate, preempt).await
     }
 
     pub(crate) async fn wait(
@@ -185,6 +192,8 @@ impl CodeModeService {
                 .map(|cell_id| async move {
                     if let Err(error) = session.terminate(cell_id.clone().into()).await {
                         tracing::warn!(%cell_id, %error, "failed to terminate interrupted code-mode cell");
+                    } else {
+                        self.finish_cell_dispatch(&cell_id);
                     }
                 }),
         )
@@ -206,15 +215,6 @@ impl CodeModeService {
             Ok(session) => session.shutdown().await,
             Err(_) => Ok(()),
         }
-    }
-
-    pub(crate) fn mark_cell_ready_for_dispatch(
-        &self,
-        cell_id: &codex_code_mode::CellId,
-        originating_call: Option<crate::tools::context::ToolCallOrigin>,
-    ) {
-        self.dispatch_broker
-            .mark_cell_ready_for_dispatch(cell_id, originating_call);
     }
 
     pub(crate) fn cell_originating_call(
@@ -430,6 +430,8 @@ fn submit_nested_tool(
         .config
         .features
         .enabled(Feature::CodeModeMcpResultDedup);
+    let is_write_stdin =
+        call.tool_name.is_default_namespace() && call.tool_name.name == "write_stdin";
     let result = tool_runtime.handle_tool_call_with_source(
         step_context,
         call,
@@ -441,12 +443,18 @@ fn submit_nested_tool(
         Arc::default(),
     );
     Ok(async move {
-        Ok(match result.await?.code_mode_result() {
-            CodeModeToolResult::McpCallToolResult(value) if !dedup_mcp_result => {
-                CodeModeToolResult::Json(value)
+        let output = result.await?;
+        let stdin_aborted = is_write_stdin && output.result.was_aborted();
+        match output.code_mode_result() {
+            // A surviving cell must not treat the abort message as a successful write.
+            CodeModeToolResult::Json(JsonValue::String(message)) if stdin_aborted => {
+                Err(FunctionCallError::RespondToModel(message))
             }
-            result => result,
-        })
+            CodeModeToolResult::McpCallToolResult(value) if !dedup_mcp_result => {
+                Ok(CodeModeToolResult::Json(value))
+            }
+            result => Ok(result),
+        }
     })
 }
 

@@ -2,13 +2,16 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_config::McpStartupReadiness;
+use codex_connectors::ConnectorRuntimeContext;
 use codex_connectors::ConnectorRuntimeFetchSource;
+use futures::FutureExt;
 use futures::future::join_all;
 use tracing::Instrument;
 use tracing::instrument;
@@ -17,9 +20,7 @@ use tracing::trace_span;
 use tracing::warn;
 
 use super::McpConnectionSet;
-use super::catalog_telemetry::emit_binding_catalog;
-use super::catalog_telemetry::record_binding_catalog_size;
-use super::catalog_telemetry::tool_definition_json_bytes;
+use super::McpServerView;
 use crate::McpServerKey;
 use crate::binding::McpBinding;
 use crate::binding::PreparedMcpCall;
@@ -27,16 +28,20 @@ use crate::binding::PreparedToolInfo;
 use crate::binding_clients::McpBindingClients;
 use crate::client_tool_catalog::ClientToolCatalogRevision;
 use crate::client_tool_catalog::CodexAppsToolSnapshot;
+use crate::client_tool_catalog::SearchListing;
 use crate::client_tool_catalog::ToolCatalogSnapshot;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 use crate::rmcp_client::CODEX_APPS_REFRESH_DURATION_METRIC;
 use crate::rmcp_client::MCP_TOOLS_LIST_DURATION_METRIC;
 use crate::rmcp_client::ManagedClient;
+use crate::rmcp_client::StartupOutcomeError;
 use crate::rmcp_client::list_tools_for_client_uncached;
 use crate::runtime::emit_duration;
 use crate::tools::ToolInfo;
 use crate::tools::normalize_tools_for_model_with_prefix;
 
+// Model-switch discovery delays inference even when the turn never uses Search.
+const SEARCH_MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(2);
 const MCP_UI_META_KEY: &str = "ui";
 const MCP_UI_VISIBILITY_META_KEY: &str = "visibility";
 const MCP_UI_MODEL_VISIBILITY: &str = "model";
@@ -73,6 +78,75 @@ pub(crate) enum BindingCatalogRevision {
 enum PendingCallToolInfo {
     BindingCatalog(usize),
     Owned(PreparedToolInfo),
+}
+
+// Record exactly once, including when the caller drops the binding capture mid-wait.
+struct StartupWaitOutcome {
+    span: tracing::Span,
+    value: &'static str,
+}
+
+impl Drop for StartupWaitOutcome {
+    fn drop(&mut self) {
+        self.span.record("outcome", self.value);
+    }
+}
+
+fn is_search_tool(tool: &ToolInfo) -> bool {
+    tool.connector_id.as_deref() == Some(codex_api::SEARCH_MCP_CONNECTOR_ID)
+}
+
+impl McpServerView {
+    /// Only a step that actually advertises Search can require another listing.
+    /// Never publish the switched definitions into the shared Apps inventory.
+    async fn select_search_tools(&self, model: &str, tools: &mut Vec<ToolInfo>) -> Result<()> {
+        let apps = &self.connection.client;
+        let initial = apps
+            .codex_apps_tools_cache_context
+            .as_ref()
+            .and_then(ConnectorRuntimeContext::discovery_model);
+        if initial.is_none_or(|initial| initial == model) || !tools.iter().any(is_search_tool) {
+            return Ok(());
+        }
+        let client = apps.ready_client().context("Apps client is not ready")?;
+        let catalog = &client.tool_catalog;
+        let revision = catalog.read(|s| s.revision).await;
+        let listing = match catalog.search_listing.load_full() {
+            Some(cached) if cached.model == model && cached.revision == revision => cached,
+            _ => {
+                let (listed, _) = list_tools_for_client_uncached(
+                    CODEX_APPS_MCP_SERVER_NAME,
+                    Some(model),
+                    "model",
+                    &client.client,
+                    Some(self.refresh_timeout.min(SEARCH_MODEL_SWITCH_TIMEOUT)),
+                    self.catalog_item_limit,
+                    client.server_instructions.as_deref(),
+                )
+                .boxed()
+                .await?;
+                let listing = Arc::new(SearchListing {
+                    model: model.to_owned(),
+                    revision,
+                    tools: listed.into_iter().filter(is_search_tool).collect(),
+                });
+                catalog.search_listing.store(Some(Arc::clone(&listing)));
+                listing
+            }
+        };
+        // Only replace existing routes. Keep other apps and the normal policy checks.
+        tools.retain_mut(|tool| {
+            if !is_search_tool(tool) {
+                return true;
+            }
+            let Some(updated) = listing.tools.iter().find(|t| t.tool.name == tool.tool.name) else {
+                return false;
+            };
+            tool.clone_from(updated);
+            true
+        });
+        Ok(())
+    }
 }
 
 impl McpConnectionSet {
@@ -291,22 +365,116 @@ impl McpConnectionSet {
         (tools, errors, metadata)
     }
 
-    #[instrument(level = "trace", skip_all)]
-    pub(crate) async fn capture_binding_with_metadata(
+    #[instrument(
+        name = "mcp.binding.server_startup_wait",
+        skip_all,
+        fields(mcp.server.name = server_name.name(), outcome),
+    )]
+    async fn wait_for_binding_startup(
+        &self,
+        server_name: &McpServerKey,
+        view: &McpServerView,
+        required_servers: &[McpServerKey],
+        required_plugins: &HashSet<String>,
+        optional_mcp_startup_grace: Duration,
+    ) -> Option<Vec<ToolInfo>> {
+        let mut outcome = StartupWaitOutcome {
+            span: tracing::Span::current(),
+            value: "interrupted",
+        };
+        if view
+            .connection
+            .client
+            .startup_complete
+            .load(Ordering::Acquire)
+        {
+            outcome.value = "already_complete";
+            return None;
+        }
+
+        let required = self.required_servers.binary_search(server_name).is_ok();
+        // Keep the catalog that lets us skip startup even if it expires during the wait.
+        let cached_tools = view.cached_startup_tools(/*fallback*/ None).await;
+        let has_cached_tools = cached_tools.is_some();
+        let must_wait_for_startup = (required
+            && (!view.allows_cached_startup() || !has_cached_tools))
+            || required_servers
+                .iter()
+                .any(|required| required == server_name)
+            || (self.is_selected_plugin_server(server_name)
+                && self
+                    .plugin_id_for_server(server_name)
+                    .is_some_and(|plugin_id| required_plugins.contains(plugin_id)))
+            || (server_name.name() == CODEX_APPS_MCP_SERVER_NAME && !has_cached_tools);
+        if !must_wait_for_startup && has_cached_tools {
+            trace!(server_name = %server_name, "using cached MCP catalog without waiting for startup");
+            outcome.value = "cached";
+            return cached_tools;
+        }
+
+        let result = if !must_wait_for_startup && !optional_mcp_startup_grace.is_zero() {
+            let optional_startup_deadline = if view.connection.startup_is_dormant() {
+                tokio::time::Instant::now() + optional_mcp_startup_grace
+            } else {
+                *self
+                    .optional_startup_deadline
+                    .get_or_init(|| tokio::time::Instant::now() + optional_mcp_startup_grace)
+            };
+            let startup_deadline = view
+                .connection
+                .client
+                .tool_catalog_cache_context
+                .as_ref()
+                .map(|cache| {
+                    cache.optional_startup_deadline(
+                        optional_startup_deadline,
+                        optional_mcp_startup_grace,
+                    )
+                })
+                .unwrap_or(optional_startup_deadline);
+            match tokio::time::timeout_at(startup_deadline, view.connection.client()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    trace!(server_name = %server_name, "omitting pending optional MCP server");
+                    outcome.value = "timeout";
+                    return cached_tools;
+                }
+            }
+        } else {
+            if !must_wait_for_startup {
+                if let Some(cache) = view.connection.client.tool_catalog_cache_context.as_ref() {
+                    cache.optional_startup_deadline(
+                        tokio::time::Instant::now(),
+                        optional_mcp_startup_grace,
+                    );
+                }
+                let _ = view.connection.client().await;
+            }
+            view.connection.client().await
+        };
+        outcome.value = match result {
+            Ok(_) => "ready",
+            Err(StartupOutcomeError::Failed { .. }) => "error",
+            Err(StartupOutcomeError::Cancelled) => "cancelled",
+        };
+        cached_tools
+    }
+
+    #[instrument(name = "capture_binding_with_metadata", level = "trace", skip_all)]
+    pub(crate) async fn capture_binding_for_model(
         self: &Arc<Self>,
+        model: Option<&str>,
         config: Arc<crate::McpConfig>,
         plugins_available: bool,
         required_servers: &[McpServerKey],
         required_plugins: &HashSet<String>,
-    ) -> McpBinding {
+    ) -> (McpBinding, bool) {
         let mut listed_tools = Vec::new();
         let mut clients = HashMap::new();
         let catalog_log_enabled = tracing::enabled!(
             target: "codex_otel.trace_safe",
             tracing::Level::INFO
         );
-        let catalog_metrics = codex_otel::global();
-        let catalog_measurement_enabled = catalog_log_enabled || catalog_metrics.is_some();
         let product_sku = codex_otel::bounded_product_sku(Some(
             config
                 .apps_mcp_product_sku
@@ -315,75 +483,21 @@ impl McpConnectionSet {
         ))
         .unwrap_or("unknown");
         let optional_mcp_startup_grace = config.optional_mcp_startup_grace;
-        let server_snapshots = join_all(self.servers.iter().map(|(server_name, view)| async move {
-            if !view
-                .connection
-                .client
-                .startup_complete
-                .load(Ordering::Acquire)
-            {
-                let required = self.required_servers.binary_search(server_name).is_ok();
-                // Keep the catalog that lets us skip startup even if it expires during the wait.
-                let cached_tools = view.cached_startup_tools(/*fallback*/ None);
-                let has_cached_tools = cached_tools.is_some();
-                let must_wait_for_startup = (required
-                    && (!view.allows_cached_startup() || !has_cached_tools))
-                    || required_servers
-                        .iter()
-                        .any(|required| required == server_name)
-                    || (self.is_selected_plugin_server(server_name)
-                        && self
-                            .plugin_id_for_server(server_name)
-                            .is_some_and(|plugin_id| required_plugins.contains(plugin_id)))
-                    || (server_name.name() == CODEX_APPS_MCP_SERVER_NAME && !has_cached_tools);
-                if !must_wait_for_startup && has_cached_tools {
-                    trace!(server_name = %server_name, "using cached MCP catalog without waiting for startup");
-                    return (server_name, view, cached_tools);
-                }
-                if !must_wait_for_startup && optional_mcp_startup_grace.is_zero() {
-                    if let Some(cache) = view.connection.client.tool_catalog_cache_context.as_ref()
-                    {
-                        cache.optional_startup_deadline(
-                            tokio::time::Instant::now(),
-                            optional_mcp_startup_grace,
-                        );
-                    }
-                    let _ = view.connection.client().await;
-                } else if !must_wait_for_startup {
-                    let optional_startup_deadline = if view.connection.startup_is_dormant() {
-                        tokio::time::Instant::now() + optional_mcp_startup_grace
-                    } else {
-                        *self.optional_startup_deadline.get_or_init(|| {
-                            tokio::time::Instant::now() + optional_mcp_startup_grace
-                        })
-                    };
-                    let startup_deadline = view
-                        .connection
-                        .client
-                        .tool_catalog_cache_context
-                        .as_ref()
-                        .map(|cache| {
-                            cache.optional_startup_deadline(
-                                optional_startup_deadline,
-                                optional_mcp_startup_grace,
-                            )
-                        })
-                        .unwrap_or(optional_startup_deadline);
-                    if tokio::time::timeout_at(startup_deadline, view.connection.client())
-                        .await
-                        .is_err()
-                    {
-                        trace!(server_name = %server_name, "omitting pending optional MCP server");
-                    }
-                    return (server_name, view, cached_tools);
-                }
-                let _ = view.connection.client().await;
-                return (server_name, view, cached_tools);
-            }
-            (server_name, view, None)
-        }))
-        .instrument(tracing::info_span!("mcp.binding.startup_wait"))
-        .await;
+        let server_snapshots =
+            join_all(self.servers.iter().map(|(server_name, view)| async move {
+                let cached_tools = self
+                    .wait_for_binding_startup(
+                        server_name,
+                        view,
+                        required_servers,
+                        required_plugins,
+                        optional_mcp_startup_grace,
+                    )
+                    .await;
+                (server_name, view, cached_tools)
+            }))
+            .instrument(tracing::info_span!("mcp.binding.startup_wait"))
+            .await;
         let catalog = &config.mcp_server_catalog;
         let server_results = join_all(server_snapshots.into_iter().map(|(server_name, view, cached_tools)| async move {
             let startup_pending = !view
@@ -400,16 +514,18 @@ impl McpConnectionSet {
             let cached_tools = if startup_pending
                 || (accepts_cached_catalog && view.connection.client.ready_client().is_none())
             {
-                view.cached_startup_tools(cached_tools)
+                view.cached_startup_tools(cached_tools).await
             } else {
                 None
             };
-            let (client, server_tools, catalog_source) = if let Some(cached_tools) = cached_tools {
+            let (client, mut server_tools, catalog_source) = if let Some(cached_tools) = cached_tools {
                 (None, cached_tools, "cached")
             } else {
                 // A server may opt out of caching after the first pass. Required catalog
                 // readiness must then wait for discovery rather than silently omit its tools.
+                // Apps always needs a catalog, including when its snapshot became stale between passes.
                 if startup_pending
+                    && server_name.name() != CODEX_APPS_MCP_SERVER_NAME
                     && !(accepts_cached_catalog
                         && self.required_servers.binary_search(server_name).is_ok())
                 {
@@ -436,62 +552,58 @@ impl McpConnectionSet {
                     "live",
                 )
             };
-            let raw_definition_json_bytes = if catalog_measurement_enabled {
-                tool_definition_json_bytes(server_tools.iter().map(|tool| &tool.tool))
-            } else {
-                0
-            };
-            if catalog_log_enabled {
-                let plugin_id = self.plugin_id_for_server(server_name);
-                emit_binding_catalog(
-                    product_sku,
-                    if server_name.name() == CODEX_APPS_MCP_SERVER_NAME {
-                        "codex_apps"
-                    } else if plugin_id.is_some() {
-                        "plugin"
-                    } else {
-                        "configured"
-                    },
-                    plugin_id,
-                    catalog_source,
-                    server_tools.len(),
-                    raw_definition_json_bytes,
-                );
+            // Keep the original definition and its invocation settings on a transient
+            // failure. Don't memoize that fallback as a successful model switch.
+            let mut cacheable = true;
+            if let Some(model) = model
+                && server_name.name() == CODEX_APPS_MCP_SERVER_NAME
+                && let Err(error) = view.select_search_tools(model, &mut server_tools).await
+            {
+                warn!("keeping current Search tools after discovery failure: {error:#}");
+                cacheable = false;
             }
-            let server_tools = server_tools
-                .into_iter()
-                .map(|mut tool| {
-                    if client.is_none()
-                        && let Some(annotations) = tool.tool.annotations.as_mut()
-                    {
+            if client.is_none() {
+                for tool in &mut server_tools {
+                    if let Some(annotations) = tool.tool.annotations.as_mut() {
                         annotations.read_only_hint = None;
                     }
-                    tool
-                })
-                .collect();
+                }
+            }
+            if catalog_log_enabled {
+                let plugin_id = self.plugin_id_for_server(server_name);
+                let server_kind = if server_name.name() == CODEX_APPS_MCP_SERVER_NAME {
+                    "codex_apps"
+                } else if plugin_id.is_some() {
+                    "plugin"
+                } else {
+                    "configured"
+                };
+                tracing::event!(
+                    target: "codex_otel.trace_safe",
+                    tracing::Level::INFO,
+                    event.name = "mcp.binding_catalog",
+                    product_sku,
+                    server_kind,
+                    plugin_id = plugin_id.unwrap_or(""),
+                    catalog_source,
+                    tool_count = server_tools.len(),
+                    "MCP binding catalog materialized"
+                );
+            }
             let server_tools = view.prepare_tools_for_model(server_tools, &self.tool_plugin_context, catalog.exposure());
-            Some((
-                server_name.clone(),
-                client,
-                server_tools,
-                raw_definition_json_bytes,
-            ))
+            Some((server_name.clone(), client, server_tools, cacheable))
         }))
         .instrument(tracing::info_span!("mcp.binding.catalog_capture"))
         .await;
-        let mut raw_definition_json_bytes = 0usize;
-        for (server_name, client, server_tools, server_definition_json_bytes) in
+        let mut cacheable = true;
+        for (server_name, client, server_tools, server_cacheable) in
             server_results.into_iter().flatten()
         {
-            raw_definition_json_bytes =
-                raw_definition_json_bytes.saturating_add(server_definition_json_bytes);
+            cacheable &= server_cacheable;
             if let Some((client, snapshot)) = client {
                 clients.insert(server_name, (client, snapshot));
             }
             listed_tools.extend(server_tools);
-        }
-        if let Some(metrics) = catalog_metrics.as_ref() {
-            record_binding_catalog_size(metrics, product_sku, raw_definition_json_bytes);
         }
         let listed_tools = normalize_tools_for_model_with_prefix(
             listed_tools,
@@ -566,14 +678,15 @@ impl McpConnectionSet {
                 .collect(),
             deferred_servers,
         ));
-        McpBinding::new(
+        let binding = McpBinding::new(
             Arc::clone(self),
             clients,
             config,
             plugins_available,
             tools,
             calls,
-        )
+        );
+        (binding, cacheable)
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -779,7 +892,8 @@ impl McpConnectionSet {
                 view.connection
                     .client
                     .codex_apps_tools_cache_context
-                    .is_none()
+                    .as_ref()
+                    .is_none_or(|context| !context.shares_account_snapshot())
             })
             .and_then(|view| view.connection.client.ready_client())
         else {
@@ -818,7 +932,10 @@ impl McpConnectionSet {
                     );
                     let (client_tools, meta) = list_tools_for_client_uncached(
                         CODEX_APPS_MCP_SERVER_NAME,
-                        /*is_codex_apps_mcp_server*/ true,
+                        managed_client
+                            .codex_apps_tools_cache_context
+                            .as_ref()
+                            .and_then(ConnectorRuntimeContext::discovery_model),
                         /*codex_apps_refresh_trigger*/ "explicit",
                         &managed_client.client,
                         view.tool_timeout,

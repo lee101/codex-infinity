@@ -12,6 +12,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -189,6 +190,7 @@ use codex_sandboxing::SandboxType;
 use codex_sandboxing::managed_proxy_routing_for_windows_sandbox;
 use codex_sandboxing::policy_transforms::intersect_permission_profiles_with_context;
 use codex_shell_command::parse_command::parse_command;
+use codex_state::SessionModelIdMapping;
 use codex_terminal_detection::user_agent;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::InheritedHistoryVisibility;
@@ -199,6 +201,7 @@ use codex_thread_store::PersistContext;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::ResumeThreadParams;
 use codex_thread_store::ThreadStore;
+use codex_thread_store::ThreadStoreCreatePreparation;
 use codex_thread_store::ThreadStoreResumePreparation;
 use codex_utils_audio::prepare_response_items as prepare_audio_response_items;
 use codex_utils_git_discovery::GitRootDiscovery;
@@ -251,6 +254,7 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::exec_output::StreamOutput;
 
 pub(crate) mod async_compaction;
+mod audio_transcript_capture;
 pub(crate) mod file_audio;
 pub(crate) use file_audio::FileAudioDurations;
 
@@ -261,8 +265,10 @@ mod config_refresh;
 pub(crate) mod context_window;
 mod daemon_recovery;
 mod environment;
+mod environment_attach;
 mod executor_discovery;
 pub(crate) use executor_discovery::ExecutorDiscovery;
+pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
 mod guardian_checkpoint;
@@ -274,14 +280,17 @@ pub(crate) use reasoning_effort::RequestEffortUsage;
 pub(crate) use submission::Submission;
 use submission::SubmissionOp;
 mod cloud_plugins;
+mod input_origin;
 mod input_queue;
 mod mcp;
 mod mcp_prewarm;
 mod mcp_refresh;
 mod mcp_runtime;
 mod model_catalog_settings;
+mod model_id_mapping;
 pub(crate) mod multi_agents;
 mod plugin_selection;
+pub(crate) mod prompts;
 mod realtime_handoff;
 mod realtime_history;
 mod retained_context;
@@ -289,6 +298,7 @@ mod review;
 mod rollout_budget;
 mod rollout_reconstruction;
 mod sampling_interrupt;
+mod worker_stop;
 pub(crate) use sampling_interrupt::SamplingInterrupt;
 pub(crate) mod command_approval;
 #[allow(clippy::module_inception)]
@@ -309,9 +319,11 @@ use self::code_mode_warning::unsupported_code_mode_warning;
 use self::compaction_replacement::CompactedHistoryReplacement;
 pub(crate) use self::compaction_replacement::PrefixCompactionInstallation;
 pub(crate) use self::environment::ThreadEnvironmentDefaults;
+use self::handlers::StandaloneCompaction;
 #[cfg(test)]
 use self::handlers::submission_dispatch_span;
 use self::handlers::submission_loop;
+pub(crate) use self::input_origin::InputOrigin;
 pub(crate) use self::input_queue::InputQueueActivity;
 pub(crate) use self::input_queue::InputQueueEntry;
 pub(crate) use self::input_queue::SubmittedAdditionalContext;
@@ -319,13 +331,16 @@ pub(crate) use self::input_queue::TurnInput;
 pub(crate) use self::input_queue::TurnInputQueue;
 pub(crate) use self::input_queue::UserInputMetadata;
 use self::retained_context::AcceptedUserInputResponse;
-pub(crate) use self::retained_context::PendingUserInput;
+use self::retained_context::PendingUserInput;
 use self::review::spawn_review_thread;
 use self::session::AppServerClientMetadata;
 use self::session::Session;
 use self::session::SessionConfiguration;
 use self::session::SessionSettingsCommit;
 pub(crate) use self::session::SessionSettingsUpdate;
+pub(crate) use self::step_activation::LiveTurn;
+pub(crate) use self::step_activation::ProposedSettings;
+pub(crate) use self::step_activation::SettingsOutcome;
 #[cfg(test)]
 use self::turn::AssistantMessageStreamParsers;
 use self::turn::PreparedToolRecommendations;
@@ -338,6 +353,7 @@ use self::turn_context::TurnContext;
 #[cfg(test)]
 mod rollout_reconstruction_tests;
 
+use self::prompts::PendingRequestPermissions;
 use crate::exec_policy::ExecPolicyUpdateError;
 use crate::guardian::GuardianReviewSessionManager;
 use crate::mcp::McpEnvironmentScope;
@@ -349,7 +365,6 @@ use crate::shell;
 use crate::state::AutoCompactWindowIds;
 use crate::state::AutoCompactWindowSnapshot;
 use crate::state::PendingApproval;
-use crate::state::PendingRequestPermissions;
 use crate::state::ReasoningEffortPin;
 use crate::state::SessionServices;
 use crate::state::SessionState;
@@ -409,7 +424,6 @@ use codex_protocol::protocol::DeprecationNoticeEvent;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
-use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::ModelRerouteEvent;
 use codex_protocol::protocol::ModelRerouteReason;
 use codex_protocol::protocol::ModelVerification;
@@ -462,6 +476,13 @@ pub(crate) enum NetworkApprovalTurn {
     AnyActive,
 }
 
+enum HistorySource<'a> {
+    Internal,
+    /// Client messages have already passed the fallible user-audio check.
+    Client,
+    Tool(&'a CancellationToken),
+}
+
 enum RealtimeRecord<'a> {
     Handoff(&'a crate::realtime_history::handoff::PreparedRealtimeInput),
     Chunk,
@@ -501,6 +522,7 @@ pub(crate) enum ForkPersistence {
     CopiedDeferred,
     Referenced {
         history_base: Option<HistoryPosition>,
+        last_inherited_turn_id: Option<String>,
         inherited_item_count: usize,
         inherited_history_visibility: InheritedHistoryVisibility,
     },
@@ -515,6 +537,12 @@ pub(crate) struct CompactionPrefix {
 }
 
 pub(crate) enum CompactedHistoryInstallation<'a> {
+    /// Install a local audio-only checkpoint if this exact history is still current.
+    AudioBudget {
+        snapshot: &'a ContextManager,
+        turn_context: &'a TurnContext,
+        started_item: &'a TurnItem,
+    },
     Complete(
         CompactedHistoryMetadata,
         Option<(&'a CompactionTraceContext, &'a ContextManager)>,
@@ -552,9 +580,11 @@ pub(crate) struct SessionSpawnArgs {
     pub(crate) skills_service: Arc<HostSkillsService>,
     pub(crate) plugins_manager: Arc<PluginsManager>,
     pub(crate) mcp_manager: Arc<McpManager>,
+    pub(crate) network_proxy_hosting: crate::NetworkProxyHosting,
     pub(crate) code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
     pub(crate) extensions: Arc<codex_extension_api::ExtensionRegistry<crate::config::Config>>,
     pub(crate) conversation_history: InitialHistory,
+    pub(crate) create_preparation: Option<ThreadStoreCreatePreparation>,
     pub(crate) resume_preparation: Option<ThreadStoreResumePreparation>,
     pub(crate) history_initialization: HistoryInitialization,
     pub(crate) disabled_plugin_ids: Option<Vec<String>>,
@@ -570,6 +600,7 @@ pub(crate) struct SessionSpawnArgs {
     pub(crate) metrics_service_name: Option<String>,
     pub(crate) inherited_exec_policy: Option<Arc<ExecPolicyManager>>,
     pub(crate) inherited_environments: Option<TurnEnvironmentSnapshot>,
+    pub(crate) inherited_model_id_mapping: Option<Arc<SessionModelIdMapping>>,
     /// Parent rollout trace used only to derive fresh spawned child traces.
     ///
     /// Root sessions and non-thread-spawn subagents pass a disabled context;
@@ -611,6 +642,52 @@ pub(crate) fn resolve_multi_agent_version(
         })
 }
 
+// A resumed thread can reuse an internal turn ID. Identify each capture independently.
+struct PreparationId(Uuid);
+
+impl PreparationId {
+    fn reserve(turn: &TurnContext) -> Option<Uuid> {
+        // Startup and restore prewarm have a separate startup phase and no response turn.
+        (turn.sub_id != INITIAL_SUBMIT_ID).then(Uuid::now_v7)
+    }
+}
+
+// Attach the slot before timing selection so an extension-store lock wait counts as preparation.
+type PendingPreparation = std::sync::OnceLock<DeferredPreparation>;
+
+struct DeferredPreparation {
+    id: Uuid,
+    timing: StepPreparationTiming,
+    available: Instant,
+}
+
+impl DeferredPreparation {
+    fn summary(&self, selected: Instant, finished: Instant) -> (u64, [u64; 4]) {
+        // Include the same retention work as a regular capture, excluding only
+        // the interval during which the prepared candidate was awaiting selection.
+        let deferred = selected.duration_since(self.available);
+        (
+            deferred.as_micros() as u64,
+            self.timing.offsets(finished - deferred),
+        )
+    }
+}
+
+// The two branches overlap. All offsets share one monotonic origin.
+struct StepPreparationTiming {
+    started: Instant,
+    instructions: Instant,
+    tools: Instant,
+    joined: Instant,
+}
+
+impl StepPreparationTiming {
+    fn offsets(&self, end: Instant) -> [u64; 4] {
+        [self.instructions, self.tools, self.joined, end]
+            .map(|at| at.duration_since(self.started).as_micros() as u64)
+    }
+}
+
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
 const CYBER_VERIFY_URL: &str = "https://chatgpt.com/cyber";
@@ -632,6 +709,15 @@ impl Session {
         CompactionResumeMetadata {
             next_item_ordinal: None,
             rejected_audio_file_ids: state.history.rejected_audio_file_ids(),
+            spawn_environment_grant: state
+                .session_configuration
+                .original_config_do_not_use
+                .spawn_environment_ids
+                .clone()
+                .map(|environment_ids| codex_history::SpawnEnvironmentGrant {
+                    thread_id: self.thread_id(),
+                    environment_ids,
+                }),
             dynamic_tools: Some(Box::new(DynamicToolsSnapshot {
                 thread_id: self.thread_id(),
                 tools: state.persisted_dynamic_tools.to_vec(),
@@ -726,9 +812,14 @@ impl Session {
     }
 
     async fn initialize(args: SessionSpawnArgs) -> CodexResult<(Arc<Self>, SessionIo)> {
-        args.config
-            .config_layer_stack
-            .ensure_config_server_applied()?;
+        let layers = &args.config.config_layer_stack;
+        layers.ensure_config_server_applied()?;
+        // The policy applies to the device hosting Core, regardless of the executor.
+        if !layers.requirements().local_allowed() {
+            return Err(CodexErr::InvalidRequest(
+                "Local sessions are not allowed on this device.".to_string(),
+            ));
+        }
         args.config.validate_windows_mxc_requirement()?;
         let SessionSpawnArgs {
             attached_thread,
@@ -748,9 +839,11 @@ impl Session {
             skills_service,
             plugins_manager,
             mcp_manager,
+            network_proxy_hosting,
             code_mode_session_provider,
             extensions,
             conversation_history,
+            create_preparation,
             resume_preparation,
             history_initialization,
             disabled_plugin_ids,
@@ -767,6 +860,7 @@ impl Session {
             user_shell_override,
             inherited_exec_policy,
             inherited_environments,
+            inherited_model_id_mapping,
             parent_rollout_thread_trace,
             parent_trace: _,
             environment_requests,
@@ -811,10 +905,8 @@ impl Session {
                     roots
                 }
             };
-        let environment_selections = environment_requests
-            .into_iter()
-            .map(|request| TurnEnvironmentSelection::new(request, &selected_capability_roots))
-            .collect::<Vec<_>>();
+        let environment_selections =
+            TurnEnvironmentSelection::select_all(environment_requests, &selected_capability_roots);
         // Enforce snapshot-only instructions for both managed and inline isolated sessions.
         let instructions = if isolation == codex_extension_api::SessionIsolation::Isolated {
             SessionInstructions {
@@ -957,9 +1049,20 @@ impl Session {
             token_budget::apply_model_defaults(Arc::make_mut(&mut config), &model_info);
         }
         let configured_config = Arc::clone(&config);
-        let multi_agent_version = config.multi_agent_version_override().or_else(|| {
-            resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version)
-        });
+        let inherited =
+            resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version);
+        // The feature selects the shared runtime. A fresh root's first turn selects
+        // its tool version, which may differ from the startup model's preference.
+        let multi_agent_version = if inherited.is_none()
+            && !session_source.is_non_root_agent()
+            && config.features.enabled(Feature::MultiAgentV2)
+        {
+            None
+        } else {
+            config
+                .multi_agent_version_override(inherited.or(model_info.multi_agent_version))
+                .or(inherited)
+        };
         let history_mode = conversation_history.get_history_mode(
             requested_history_mode.unwrap_or_else(|| thread_store.default_history_mode()),
         );
@@ -1084,6 +1187,7 @@ impl Session {
             step_settings: Arc::new(StepSettings {
                 request_country,
                 collaboration_mode,
+                effort_before_override: None,
                 reasoning_summary: config.model_reasoning_summary,
                 service_tier,
                 spawn_service_tier_override,
@@ -1155,6 +1259,7 @@ impl Session {
             skills_service,
             plugins_manager,
             mcp_manager.clone(),
+            network_proxy_hosting,
             code_mode_session_provider,
             extensions,
             thread_extension_init,
@@ -1163,9 +1268,11 @@ impl Session {
             reserved_thread_id,
             environment_manager,
             inherited_environments,
+            inherited_model_id_mapping,
             analytics_events_client,
             image_store,
             thread_store,
+            create_preparation,
             resume_preparation,
             parent_rollout_thread_trace,
             attestation_provider,
@@ -1457,6 +1564,23 @@ async fn thread_title_from_thread_store(
     (!title.is_empty() && thread.preview.trim() != title).then(|| title.to_string())
 }
 
+#[instrument(
+    name = "tool_contributor.prepare_for_step",
+    level = "info",
+    skip_all,
+    fields(contributor = contributor.trace_name())
+)]
+async fn prepare_tool_contributor_for_step(
+    contributor: &dyn codex_extension_api::ToolContributor,
+    input: codex_extension_api::StepPreparationInput<'_>,
+    cancellation_token: &CancellationToken,
+) -> Result<(), codex_async_utils::CancelErr> {
+    contributor
+        .prepare_for_step(input)
+        .or_cancel(cancellation_token)
+        .await
+}
+
 impl Session {
     pub(crate) async fn app_server_client_metadata(&self) -> AppServerClientMetadata {
         let state = self.state.lock().await;
@@ -1500,12 +1624,13 @@ impl Session {
         spec: &crate::config::NetworkProxySpec,
         exec_policy: &codex_execpolicy::Policy,
         permission_profile: &PermissionProfile,
+        hosting: crate::NetworkProxyHosting,
         windows_sandbox_type: SandboxType,
         network_policy_decider: Option<Arc<dyn codex_network_proxy::NetworkPolicyDecider>>,
         blocked_request_observer: Option<Arc<dyn codex_network_proxy::BlockedRequestObserver>>,
         managed_network_requirements_enabled: bool,
         audit_metadata: NetworkProxyAuditMetadata,
-    ) -> anyhow::Result<(StartedNetworkProxy, SessionNetworkProxyRuntime)> {
+    ) -> anyhow::Result<(StartedNetworkProxy, Option<SessionNetworkProxyRuntime>)> {
         let spec = spec
             .with_exec_policy_network_rules(exec_policy)
             .map_err(|err| {
@@ -1517,6 +1642,7 @@ impl Session {
             .unwrap_or_else(|_| spec.clone());
         let network_proxy = spec
             .start_proxy(
+                hosting,
                 permission_profile,
                 managed_proxy_routing_for_windows_sandbox(windows_sandbox_type),
                 local_binding_policy_for_sandbox(windows_sandbox_type, Some(std::env::consts::OS)),
@@ -1527,13 +1653,14 @@ impl Session {
             )
             .await
             .map_err(|err| anyhow::anyhow!("failed to start managed network proxy: {err}"))?;
-        let session_network_proxy = {
-            let proxy = network_proxy.proxy();
-            SessionNetworkProxyRuntime {
-                http_addr: proxy.http_addr().to_string(),
-                socks_addr: proxy.socks_addr().to_string(),
-            }
-        };
+        let session_network_proxy =
+            network_proxy
+                .proxy()
+                .local_runtime()
+                .map(|local| SessionNetworkProxyRuntime {
+                    http_addr: local.http_addr().to_string(),
+                    socks_addr: local.socks_addr().to_string(),
+                });
         Ok((network_proxy, session_network_proxy))
     }
 
@@ -1590,20 +1717,24 @@ impl Session {
         }
         let managed_proxy_routing =
             managed_proxy_routing_for_windows_sandbox(session_configuration.windows_sandbox_type);
+        let broker_enabled = spec.credential_broker_enabled();
         let started_proxy = self.services.network_proxy.load_full();
         let network_policy_decider = started_proxy
             .as_ref()
             .and_then(|started_proxy| started_proxy.network_policy_decider());
         if let Some(started_proxy) = started_proxy
-            && started_proxy.proxy().managed_proxy_routing() == managed_proxy_routing
+            && started_proxy
+                .proxy()
+                .local_runtime()
+                .is_none_or(|local| local.managed_proxy_routing() == managed_proxy_routing)
         {
             if let Err(err) = spec.apply_to_started_proxy(started_proxy.as_ref()).await {
                 warn!("failed to refresh managed network proxy for sandbox change: {err}");
             } else {
                 self.services
                     .turn_environments
-                    .set_snapshot_credential_broker(if spec.credential_broker_enabled() {
-                        SnapshotCredentialBrokerState::Ready(started_proxy.proxy())
+                    .set_snapshot_credential_broker(if broker_enabled {
+                        SnapshotCredentialBrokerState::for_proxy(started_proxy.proxy())
                     } else {
                         SnapshotCredentialBrokerState::Inactive
                     });
@@ -1615,21 +1746,22 @@ impl Session {
             &spec,
             current_exec_policy.as_ref(),
             &session_configuration.permission_profile(),
+            self.services.network_proxy_hosting,
             session_configuration.windows_sandbox_type,
             network_policy_decider,
-            Some(build_blocked_request_observer(Arc::clone(
-                &self.services.network_approval,
-            ))),
+            (self.services.network_proxy_hosting == crate::NetworkProxyHosting::Local).then(|| {
+                build_blocked_request_observer(Arc::clone(&self.services.network_approval))
+            }),
             self.services.managed_network_requirements_configured,
             self.services.network_proxy_audit_metadata.clone(),
         )
         .await
         {
             Ok((started_proxy, _session_network_proxy)) => {
-                if spec.credential_broker_enabled() {
+                if broker_enabled {
                     self.services
                         .turn_environments
-                        .set_snapshot_credential_broker(SnapshotCredentialBrokerState::Ready(
+                        .set_snapshot_credential_broker(SnapshotCredentialBrokerState::for_proxy(
                             started_proxy.proxy(),
                         ));
                 }
@@ -1640,7 +1772,7 @@ impl Session {
             Err(err) => {
                 self.services
                     .turn_environments
-                    .set_snapshot_credential_broker(if spec.credential_broker_enabled() {
+                    .set_snapshot_credential_broker(if broker_enabled {
                         SnapshotCredentialBrokerState::Unavailable
                     } else {
                         SnapshotCredentialBrokerState::Inactive
@@ -1657,7 +1789,7 @@ impl Session {
     }
 
     pub(crate) fn subscribe_elicitation_pause_state(&self) -> watch::Receiver<bool> {
-        self.services.elicitations.subscribe()
+        self.services.elicitations.tool_results.subscribe()
     }
 
     pub(crate) fn mark_interrupted(&self) {
@@ -1968,6 +2100,10 @@ impl Session {
                         rollout_items.push(thread_settings_applied);
                     }
                     ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
+                        // A review's usage belongs only to the thread that requested it.
+                        rollout_items.retain(|item| {
+                            !matches!(item.event_msg(), Some(EventMsg::RawResponseCompleted(event)) if event.guardian.is_some())
+                        });
                         // Keep the copied prefix and effective child settings in one append so a
                         // cold resume cannot observe inherited settings as the latest value.
                         rollout_items.push(thread_settings_applied);
@@ -2794,6 +2930,7 @@ impl Session {
         let event = TurnStartedEvent {
             turn_attribution: (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
             turn_id: turn_context.sub_id.clone(),
+            client_turn_id: turn_context.client_turn_id.clone(),
             root_turn_id: Some(turn_context.root_turn_id()),
             trace_id: turn_context.trace_id.clone(),
             started_at: turn_context.turn_timing_state.started_at_unix_secs().await,
@@ -2872,7 +3009,29 @@ impl Session {
                 .analytics_events_client
                 .track_guardian_session_event(self.thread_id, &event);
         }
-        Box::pin(self.send_event_raw_with_persistence(event, /*persist*/ true, metadata)).await;
+        let timing = &turn_context.turn_timing_state;
+        if let Some(matched) =
+            timing.match_published_assistant_text(&turn_context.sub_id, &legacy_source)
+        {
+            let observation = Box::pin(self.send_event_raw_with_persistence(
+                event,
+                /*persist*/ true,
+                metadata,
+                || matched.capture(timing, self.thread_id, &turn_context.sub_id),
+            ))
+            .await;
+            if let Some(observation) = observation {
+                matched.deliver(observation);
+            }
+        } else {
+            Box::pin(self.send_event_raw_with_persistence(
+                event,
+                /*persist*/ true,
+                metadata,
+                || (),
+            ))
+            .await;
+        }
         self.maybe_publish_terminal_agent_result(turn_context, &legacy_source)
             .await;
         self.maybe_mirror_event_text_to_realtime(&legacy_source)
@@ -2903,7 +3062,7 @@ impl Session {
             return;
         }
 
-        let notify_native_parent = turn_context.multi_agent_version == MultiAgentVersion::V2
+        let notify_native_parent = turn_context.multi_agent_version.uses_v2_runtime()
             && matches!(
                 &turn_context.session_source,
                 SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -2957,6 +3116,15 @@ impl Session {
         if !is_final(&status) {
             return;
         }
+        // A standalone compaction completes a turn without answering the parent.
+        if matches!(status, AgentStatus::Completed(_))
+            && turn_context
+                .extension_data
+                .get::<StandaloneCompaction>()
+                .is_some()
+        {
+            return;
+        }
 
         let outcome = AgentTurnOutcome {
             thread_id: self.thread_id,
@@ -2974,7 +3142,11 @@ impl Session {
             let host_outcome = reporter.is_some().then(|| outcome.clone());
             self.services
                 .agent_control
-                .turn_finished(outcome, &self.services.rollout_thread_trace)
+                .turn_finished(
+                    outcome,
+                    turn_context.multi_agent_version,
+                    &self.services.rollout_thread_trace,
+                )
                 .await;
             host_outcome
         } else {
@@ -3047,11 +3219,12 @@ impl Session {
 
     pub(crate) async fn send_event_raw(&self, event: Event) {
         // Keep event persistence out of callers' stack frames.
-        Box::pin(
-            self.send_event_raw_with_persistence(
-                event, /*persist*/ true, /*metadata*/ None,
-            ),
-        )
+        Box::pin(self.send_event_raw_with_persistence(
+            event,
+            /*persist*/ true,
+            /*metadata*/ None,
+            || (),
+        ))
         .await;
     }
 
@@ -3065,16 +3238,17 @@ impl Session {
                 true
             }
         };
-        self.send_event_raw_with_persistence(event, persist, /*metadata*/ None)
+        self.send_event_raw_with_persistence(event, persist, /*metadata*/ None, || ())
             .await;
     }
 
-    async fn send_event_raw_with_persistence(
+    async fn send_event_raw_with_persistence<T>(
         &self,
         event: Event,
         persist: bool,
         metadata: Option<RolloutEventMetadata>,
-    ) {
+        at_publication: impl FnOnce() -> T,
+    ) -> T {
         let flush_guardian_completion = persist
             && matches!(event.msg, EventMsg::TurnComplete(_))
             && self.is_private_guardian_reviewer().await;
@@ -3125,7 +3299,11 @@ impl Session {
         if flush_guardian_completion && let Err(err) = self.flush_rollout().await {
             warn!("failed to flush completed Guardian review: {err}");
         }
+        // Freeze timing after awaited preparation. Host predicates and observers
+        // run in the caller, outside both the history and timing locks.
+        let captured = at_publication();
         self.deliver_event_raw(event).await;
+        captured
     }
 
     pub(crate) async fn deliver_event_raw(&self, event: Event) {
@@ -3460,7 +3638,13 @@ impl Session {
     ) -> ReviewDecision {
         let (network_approval_context, turn_binding) = network_approval.unzip();
         let user_wait_owner = self.user_wait_timing_owner(turn_context, timing_call_id);
-        let _elicitation = self.services.elicitations.register();
+        let elicitations = &self.services.elicitations;
+        let _delivery = elicitations.tool_results.register();
+        let pause_timeouts = || elicitations.command_timeouts.register();
+        // An approval for a running process (e.g. network access) can block it
+        // throughout the request. A proposed command only needs the prompt's pause.
+        let proposing_command = command_approval.is_some();
+        let _execution_pause = (!proposing_command).then(pause_timeouts);
         //  command-level approvals use `call_id`.
         // `approval_id` identifies subcommand callbacks and stdin writes.
         let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
@@ -3526,7 +3710,7 @@ impl Session {
             .as_deref_mut()
             .map(std::mem::take)
             .unwrap_or_default();
-        let serving_turn = if command_approval.is_some() && request.starts_command() {
+        let serving_turn = if proposing_command && request.starts_command() {
             let Some(state) = self
                 .active_turn
                 .lock()
@@ -3579,6 +3763,7 @@ impl Session {
                             turn_id: turn_context.sub_id.clone(),
                             command,
                         },
+                        proposing_command.then(pause_timeouts),
                     );
                     let prompt = ts.track_prompt(
                         request
@@ -3641,6 +3826,7 @@ impl Session {
                             turn_id: turn_context.sub_id.clone(),
                             command: Default::default(),
                         },
+                        /*timeout_pause*/ None,
                     )
                 }
                 None => None,
@@ -3666,10 +3852,6 @@ impl Session {
             .unwrap_or(ReviewDecision::Abort)
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub(crate) async fn request_permissions_for_environment(
         self: &Arc<Self>,
         step_context: &Arc<StepContext>,
@@ -3788,31 +3970,24 @@ impl Session {
         }
 
         let _elicitation = self.services.elicitations.register();
-        let (tx_response, rx_response) = oneshot::channel();
-        let prev_entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.insert_pending_request_permissions(
-                        call_id.clone(),
-                        PendingRequestPermissions {
-                            tx_response,
-                            requested_permissions: requested_permissions.clone(),
-                            environment: environment.clone(),
-                            turn_context: Arc::clone(turn_context),
-                        },
-                    )
-                }
-                None => None,
-            }
-        };
-        if prev_entry.is_some() {
-            warn!("Overwriting existing pending request_permissions for call_id: {call_id}");
-        }
+        let registration = self
+            .active_turn
+            .lock()
+            .await
+            .as_ref()?
+            .prompts
+            .permissions
+            .register(|tx_response| PendingRequestPermissions {
+                tx_response,
+                cancellation: cancellation_token.clone(),
+                requested_permissions: requested_permissions.clone(),
+                environment: environment.clone(),
+                turn_context: Arc::clone(turn_context),
+            });
 
         let event = EventMsg::RequestPermissions(RequestPermissionsEvent {
-            call_id: call_id.clone(),
+            reply_id: Some(registration.id),
+            call_id,
             turn_id: turn_context.sub_id.clone(),
             environment_id: Some(environment.selection.environment_id.clone()),
             started_at_ms: now_unix_timestamp_ms(),
@@ -3821,19 +3996,11 @@ impl Session {
             cwd: Some(cwd.clone().into()),
         });
         let _user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
-        self.send_event(turn_context.as_ref(), event).await;
+        self.send_event(turn_context, event).await;
         tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => {
-                drop(_user_wait);
-                let mut active = self.active_turn.lock().await;
-                if let Some(at) = active.as_mut() {
-                    let mut ts = at.turn_state.lock().await;
-                    let _ = ts.remove_pending_request_permissions(&call_id);
-                }
-                None
-            }
-            response = rx_response => response.ok(),
+            _ = cancellation_token.cancelled() => None,
+            response = registration.recv(self, |p| &p.permissions) => response,
         }
     }
 
@@ -3847,10 +4014,6 @@ impl Session {
             .await
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub(crate) async fn prompt_user(
         &self,
         turn_context: &TurnContext,
@@ -3860,11 +4023,10 @@ impl Session {
     ) -> Option<RequestUserInputResponse> {
         let user_wait_owner = self.user_wait_timing_owner(turn_context, Some(&call_id));
         let elicitation = self.services.elicitations.register();
-        let sub_id = &turn_context.sub_id;
-        let (tx_response, rx_response) = oneshot::channel();
-        let prompt = RequestUserInputEvent {
+        let mut prompt = RequestUserInputEvent {
+            reply_id: None,
             call_id,
-            turn_id: sub_id.clone(),
+            turn_id: turn_context.sub_id.clone(),
             questions: args.questions,
             is_blocking: args.is_blocking,
             auto_resolution_ms: args.auto_resolution_ms,
@@ -3872,33 +4034,26 @@ impl Session {
         // Roots that preserve review evidence verify the answer before the tool resumes.
         let mut verify_on_return = verify.then(|| prompt.clone());
         let verify_on_accept = verify_on_return.take_if(|_| self.preserve_review_writes);
-        let prev_entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.insert_pending_user_input(
-                        sub_id.clone(),
-                        PendingUserInput {
-                            tx_response,
-                            verify_on_accept,
-                        },
-                    )
-                }
-                None => None,
-            }
-        };
-        if prev_entry.is_some() {
-            warn!("Overwriting existing pending user input for sub_id: {sub_id}");
-        }
+        let registration = self
+            .active_turn
+            .lock()
+            .await
+            .as_ref()?
+            .prompts
+            .questions
+            .register(|tx_response| PendingUserInput {
+                tx_response,
+                verify_on_accept,
+            });
 
         turn_context
             .turn_metadata_state
             .mark_user_input_requested_during_turn();
         let user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
+        prompt.reply_id = Some(registration.id);
         self.send_event(turn_context, EventMsg::RequestUserInput(prompt))
             .await;
-        let mut accepted = rx_response.await.ok()?;
+        let mut accepted = registration.recv(self, |p| &p.questions).await?;
         drop(user_wait);
         drop(elicitation);
         if let Some(recording) = accepted.recording.take() {
@@ -3911,91 +4066,53 @@ impl Session {
 
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
+        reason = "reserve answer order before releasing admission"
     )]
-    pub async fn notify_user_input_response(
-        &self,
-        sub_id: &str,
-        response: RequestUserInputResponse,
-    ) {
-        let entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let sender = at.turn_state.lock().await.remove_pending_user_input(sub_id);
-                    match sender {
-                        Some(pending)
-                            if pending.verify_on_accept.is_some()
-                                && pending.tx_response.is_closed() =>
-                        {
-                            return;
-                        }
-                        Some(pending) => Some((pending, self.reserve_user_input_order().await)),
-                        None => None,
-                    }
-                }
-                None => None,
-            }
+    pub(crate) async fn answer_question(&self, id: Uuid, response: RequestUserInputResponse) {
+        let (pending, acceptance_order) = {
+            let active = self.active_turn.lock().await;
+            let Some(pending) = active
+                .as_ref()
+                .and_then(|turn| turn.prompts.questions.take(id))
+            else {
+                return;
+            };
+            (pending, self.reserve_user_input_order().await)
         };
-        match entry {
-            Some((pending, acceptance_order)) => {
-                let mut accepted = AcceptedUserInputResponse {
-                    response,
-                    acceptance_order,
-                    recording: None,
-                };
-                // Publish the answer before waking the cancellable tool waiter.
-                if let Some(event) = accepted.verified_answer(pending.verify_on_accept) {
-                    accepted.recording = self.start_retained_context(event).await;
-                }
-                let _ = pending.tx_response.send(accepted);
-            }
-            None => {
-                warn!("No pending user input found for sub_id: {sub_id}");
-            }
+        let mut accepted = AcceptedUserInputResponse {
+            response,
+            acceptance_order,
+            recording: None,
+        };
+        // Publish the answer before waking the cancellable tool waiter.
+        if let Some(event) = accepted.verified_answer(pending.verify_on_accept) {
+            accepted.recording = self.start_retained_context(event).await;
         }
+        let _ = pending.tx_response.send(accepted);
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
-    pub async fn notify_request_permissions_response(
-        &self,
-        call_id: &str,
-        response: RequestPermissionsResponse,
-    ) {
-        let entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.remove_pending_request_permissions(call_id)
-                }
-                None => None,
-            }
-        };
-        match entry {
-            Some(entry) => {
-                let sandbox_context = entry
-                    .environment
-                    .sandbox_context(/*additional_permissions*/ None);
-                let response = Self::normalize_request_permissions_response(
-                    entry.requested_permissions,
-                    response,
-                    &sandbox_context.policy_context(),
-                );
-                self.record_granted_request_permissions_for_turn(
-                    &response,
-                    &entry.environment.selection.environment_id,
-                    &entry.turn_context,
-                );
-                entry.tx_response.send(response).ok();
-            }
-            None => {
-                warn!("No pending request_permissions found for call_id: {call_id}");
-            }
-        }
+    async fn answer_permissions(&self, id: Uuid, response: RequestPermissionsResponse) {
+        let entry = self
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|turn| turn.prompts.take_permissions(id));
+        let Some(entry) = entry else { return };
+        let sandbox_context = entry
+            .environment
+            .sandbox_context(/*additional_permissions*/ None);
+        let response = Self::normalize_request_permissions_response(
+            entry.requested_permissions,
+            response,
+            &sandbox_context.policy_context(),
+        );
+        self.record_granted_request_permissions_for_turn(
+            &response,
+            &entry.environment.selection.environment_id,
+            &entry.turn_context,
+        );
+        let _ = entry.tx_response.send(response);
     }
 
     fn normalize_request_permissions_response(
@@ -4116,11 +4233,9 @@ impl Session {
         // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
         let turn_id = turn.task.as_ref().map(|task| &task.turn_context.sub_id);
         let pending = turn
-            .turn_state
-            .lock()
-            .await
-            .remove_pending_approval(approval_id, expected_turn_id)?;
-        (!pending.sender.is_closed()).then(|| (pending, turn_id.cloned()))
+            .take_pending_approval(approval_id, expected_turn_id)
+            .await?;
+        Some((pending, turn_id.cloned()))
     }
 
     pub async fn notify_approval(&self, approval_id: &str, decision: ReviewDecision) {
@@ -4156,8 +4271,20 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
-        mut items: Vec<ResponseItemEnvelope>,
+        items: Vec<ResponseItemEnvelope>,
     ) -> (Vec<ResponseItemEnvelope>, Vec<ImagePreparationMetadata>) {
+        self.prepare_history_media(turn_context, model_info, items, HistorySource::Internal)
+            .await
+    }
+
+    async fn prepare_history_media(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
+        mut items: Vec<ResponseItemEnvelope>,
+        source: HistorySource<'_>,
+    ) -> (Vec<ResponseItemEnvelope>, Vec<ImagePreparationMetadata>) {
+        let thread_id = self.thread_id.to_string();
         let image_mode = ImagePreparationMode::for_model(&turn_context.config.features, model_info);
         let resize_notices = if turn_context
             .config
@@ -4170,7 +4297,7 @@ impl Session {
         };
         // Keep nested image-upload futures out of every caller's future frame.
         let image_preparations = Box::pin(prepare_image_response_items(
-            &self.thread_id.to_string(),
+            &thread_id,
             turn_context.config.ephemeral,
             &mut items,
             image_mode,
@@ -4178,25 +4305,24 @@ impl Session {
             self.services.image_store.as_ref(),
         ))
         .await;
-        let file_backed = turn_context
-            .config
-            .features
-            .enabled(Feature::FileBackedToolAudio);
-        if file_backed {
-            Box::pin(file_audio::prepare_new_items(
-                &mut items,
-                self.services.image_store.as_ref(),
-                &self.thread_id.to_string(),
-                turn_context.config.ephemeral,
-                with_serialization_allowance(model_info.truncation_policy.into()).token_budget(),
-            ))
-            .await;
-        }
+        let budget =
+            with_serialization_allowance(model_info.truncation_policy.into()).token_budget();
         for envelope in &mut items {
-            let item = &mut envelope.item;
-            if !file_backed {
-                prepare_audio_response_items(std::slice::from_mut(item));
+            if matches!(
+                envelope.item,
+                ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
+            ) && envelope.item.audio_parts().next().is_some()
+            {
+                let cancellation = match source {
+                    HistorySource::Tool(token) => token.clone(),
+                    _ => turn_context.input_audio_cancellation(),
+                };
+                self.prepare_tool_audio(turn_context, envelope, &cancellation, &thread_id, budget)
+                    .await;
+            } else if !matches!(source, HistorySource::Client) || !envelope.item.is_user_message() {
+                prepare_audio_response_items(std::slice::from_mut(&mut envelope.item));
             }
+            let item = &mut envelope.item;
             // Most response items get their passthrough turn ID at the durable history boundary.
             Self::stamp_response_item_for_history(item, &turn_context.sub_id);
             self.assign_missing_response_item_id(item);
@@ -4286,6 +4412,7 @@ impl Session {
             items,
             image_preparations,
             /*realtime*/ None,
+            /*origin*/ None,
         )
         .await
         .unwrap_or_default()
@@ -4302,6 +4429,7 @@ impl Session {
         mut items: Vec<ResponseItemEnvelope>,
         image_preparations: Vec<ImagePreparationMetadata>,
         realtime: Option<RealtimeRecord<'_>>,
+        origin: Option<InputOrigin>,
     ) -> std::io::Result<u64> {
         // Save the originating history budget for replay.
         // Preserve any existing tool-specific override.
@@ -4346,6 +4474,7 @@ impl Session {
             .map(|envelope| envelope.item.clone())
             .collect::<Vec<_>>();
         let mut review_write = None;
+        let mut pending_handoff = None;
         {
             let mut state = self.state.lock().await;
             let pending_orders = turn_context
@@ -4381,7 +4510,7 @@ impl Session {
                         });
                 }
             }
-            if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
+            if let Some(RealtimeRecord::Handoff(prepared)) = realtime {
                 let envelope = if let Some(cached) = &prepared.cached_envelope {
                     cached.clone()
                 } else {
@@ -4392,7 +4521,7 @@ impl Session {
                     };
                     envelope.clone()
                 };
-                let envelope = self
+                let (envelope, guard) = self
                     .record_realtime_handoff_input(
                         &mut state,
                         &turn_context.sub_id,
@@ -4402,6 +4531,7 @@ impl Session {
                         policy,
                     )
                     .await?;
+                pending_handoff = Some((prepared, guard));
                 response_items = vec![envelope.item.clone()];
                 items = vec![envelope];
             } else if matches!(&realtime, Some(RealtimeRecord::Chunk)) {
@@ -4428,6 +4558,9 @@ impl Session {
                 });
                 review_write = token;
             }
+            if let Some(origin) = origin {
+                origin.record(turn_context);
+            }
             if initial_settings_pending {
                 state.take_initial_settings_pending();
             }
@@ -4448,8 +4581,9 @@ impl Session {
                     metadata: image,
                 });
         }
-        if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
-            self.finish_realtime_handoff(prepared, &items[0]).await;
+        if let Some((prepared, guard)) = pending_handoff {
+            self.finish_realtime_handoff(prepared, &items[0], guard)
+                .await;
         } else if !matches!(&realtime, Some(RealtimeRecord::Chunk)) {
             let settings_guard = if !prepare_before_recording
                 && has_user_turn_boundary
@@ -4540,8 +4674,18 @@ impl Session {
         }
     }
 
-    /// Retains the step captured for execution.
+    /// Retains a selected candidate for the matching active turn, if any.
     pub(crate) async fn set_last_known_step_context(&self, step_context: &Arc<StepContext>) {
+        self.retain_step_context(step_context, /*immediate*/ None)
+            .await;
+    }
+
+    async fn retain_step_context(
+        &self,
+        step_context: &Arc<StepContext>,
+        immediate: Option<(Uuid, &StepPreparationTiming)>,
+    ) {
+        let selected = Instant::now();
         let turn_state = {
             let active_turn = self.active_turn.lock().await;
             active_turn.as_ref().and_then(|active_turn| {
@@ -4552,9 +4696,34 @@ impl Session {
                     .map(|_| Arc::clone(&active_turn.turn_state))
             })
         };
+        let retained = turn_state.is_some();
         if let Some(turn_state) = turn_state {
             turn_state.lock().await.last_known_step_context = Some(Arc::clone(step_context));
         }
+        let finished = Instant::now();
+        let (preparation_id, deferred_us, offsets) = if let Some((id, timing)) = immediate {
+            (id, None, timing.offsets(finished))
+        } else if let Some(slot) = step_context.extension_data.remove::<PendingPreparation>()
+            && let Some(pending) = slot.get()
+        {
+            let (delay, offsets) = pending.summary(selected, finished);
+            (pending.id, Some(delay), offsets)
+        } else {
+            return;
+        };
+        let [instructions_us, tools_us, joined_us, resumed_us] = offsets;
+        info!(
+            thread_id = %self.thread_id,
+            turn_id = %step_context.turn.sub_id,
+            %preparation_id,
+            retained,
+            instructions_us,
+            tools_us,
+            joined_us,
+            resumed_us,
+            deferred_us,
+            "step_preparation_us"
+        );
     }
 
     /// Captures one request-scoped view of dynamic state and retains it for the active turn.
@@ -4584,15 +4753,18 @@ impl Session {
         required_servers: &[String],
         required_plugins: &HashSet<String>,
     ) -> CodexResult<Arc<StepContext>> {
-        let step_context = self
+        let preparation_id = PreparationId::reserve(&turn_context);
+        let (step_context, timing) = self
             .capture_step_context_inner(
                 turn_context,
                 cancellation_token,
                 required_servers,
                 required_plugins,
+                preparation_id,
             )
             .await?;
-        self.set_last_known_step_context(&step_context).await;
+        self.retain_step_context(&step_context, preparation_id.map(|id| (id, &timing)))
+            .await;
         Ok(step_context)
     }
 
@@ -4603,13 +4775,39 @@ impl Session {
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
     ) -> CodexResult<Arc<StepContext>> {
-        self.capture_step_context_inner(
-            turn_context,
-            cancellation_token,
-            /*required_servers*/ &[],
-            /*required_plugins*/ &HashSet::new(),
-        )
-        .await
+        let preparation_id = PreparationId::reserve(&turn_context);
+        let (step, timing) = self
+            .capture_step_context_inner(
+                turn_context,
+                cancellation_token,
+                /*required_servers*/ &[],
+                /*required_plugins*/ &HashSet::new(),
+                preparation_id,
+            )
+            .await?;
+        if let Some(id) = preparation_id {
+            // A window reset can use the candidate without retaining it for a model request.
+            let slot = step.extension_data.get_or_init(PendingPreparation::new);
+            let [instructions_us, tools_us, joined_us, prepared_us] =
+                timing.offsets(Instant::now());
+            info!(
+                thread_id = %self.thread_id,
+                turn_id = %step.turn.sub_id,
+                preparation_id = %id,
+                instructions_us,
+                tools_us,
+                joined_us,
+                prepared_us,
+                "candidate_preparation_us"
+            );
+            slot.get_or_init(|| DeferredPreparation {
+                id,
+                timing,
+                // A synchronous log write is still preparation, not selection delay.
+                available: Instant::now(),
+            });
+        }
+        Ok(step)
     }
 
     fn inherits_root_service_tier(&self, turn_context: &TurnContext) -> bool {
@@ -4635,14 +4833,24 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "step settings and environments require active_turn then state; cloud snapshots require the catalog publication lock"
     )]
-    #[tracing::instrument(name = "step_context.capture", level = "info", skip_all)]
+    #[tracing::instrument(
+        name = "step_context.capture",
+        level = "info",
+        skip_all,
+        fields(
+            thread_id = %self.thread_id,
+            turn_id = %turn_context.sub_id,
+            preparation_id = preparation_id.map(tracing::field::display)
+        )
+    )]
     async fn capture_step_context_inner(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
         required_servers: &[String],
         required_plugins: &HashSet<String>,
-    ) -> CodexResult<Arc<StepContext>> {
+        preparation_id: Option<Uuid>,
+    ) -> CodexResult<(Arc<StepContext>, StepPreparationTiming)> {
         // Read the step's model and record its environments together so an update cannot split them.
         // Match apply_turn_settings and activate_turn_environments: active_turn before state.
         // Wait for executor startup below, after releasing both locks.
@@ -4694,6 +4902,7 @@ impl Session {
         let environments = environments.or_cancel(cancellation_token).await?;
         let inherited_environments = inherited_environments.unwrap_or_else(|| environments.clone());
         // Keep both preparation futures off caller stacks while they are live together.
+        let started = Instant::now();
         let load_agents_md = Box::pin(async {
             let (loaded_agents_md, warnings) = self
                 .services
@@ -4702,7 +4911,7 @@ impl Session {
                 .or_cancel(cancellation_token)
                 .await?;
             self.emit_instruction_warnings(warnings).await;
-            loaded_agents_md
+            loaded_agents_md.map(|docs| (docs, Instant::now()))
         });
         let prepare_tools = Box::pin(async {
             let selected_capability_roots = self
@@ -4742,12 +4951,46 @@ impl Session {
                 session_telemetry.clone(),
             ));
             extension_data.insert_arc(Arc::clone(&settings.model_info.model));
+            extension_data.insert(Arc::clone(&dynamic_tools));
             // Standalone and hosted search must use the same turn-scoped permission mode.
             extension_data.insert(turn_context.config.web_search_mode.value());
+            if let Some(catalog) = turn_context
+                .extension_data
+                .get::<codex_utils_plugins::PluginIndex>()
+            {
+                extension_data.insert_arc(catalog);
+            }
+            if turn_context.config.use_search_mcp == Some(true) {
+                extension_data.insert(codex_api::SearchMcpSettings {
+                    allowed_domains: turn_context
+                        .config
+                        .web_search_config
+                        .as_ref()
+                        .and_then(|search| search.filters.as_ref())
+                        .and_then(|filters| filters.allowed_domains.clone()),
+                    ephemeral: turn_context.config.ephemeral,
+                });
+            }
             extension_data.insert_arc(
                 self.host_skills_for_step(&turn_context, &environments)
                     .await,
             );
+            if crate::skills::pathless_host_skills_enabled(&turn_context, &settings.model_info)
+                || turn_context
+                    .config
+                    .features
+                    .enabled(Feature::HostSkillsRead)
+            {
+                extension_data.insert(self.host_skill_reads(&turn_context, &environments));
+            }
+            if settings.model_info.compress_skill_paths.unwrap_or_else(|| {
+                turn_context
+                    .config
+                    .features
+                    .enabled(Feature::CompressSkillPaths)
+            }) {
+                extension_data.insert(codex_skills_extension::CompressSkillPaths);
+            }
             // Only skill discovery may use a turn's temporary file access. Plugin servers and
             // hooks use the session inventory because they can outlive the step.
             let turn_skill_discovery =
@@ -4756,6 +4999,9 @@ impl Session {
                         .config
                         .features
                         .enabled(Feature::SkillCatalogDeltas)
+                        || turn_context
+                            .config
+                            .uses_grouped_skill_catalog(&settings.model_info)
                     {
                         extension_data.insert(grants);
                     }
@@ -4801,6 +5047,7 @@ impl Session {
                 // MCP refresh can be large; keep it off the sampling request's stack.
                 Box::pin(self.mcp_runtime_for_step(
                     turn_context.as_ref(),
+                    &settings.model_info.slug,
                     &selected_capability_roots,
                     captured_executor_discovery_v2,
                     required_servers,
@@ -4887,8 +5134,9 @@ impl Session {
                 })
                 .collect::<Vec<_>>();
             for contributor in self.services.extensions.tool_contributors() {
-                contributor
-                    .prepare_for_step(codex_extension_api::StepPreparationInput {
+                prepare_tool_contributor_for_step(
+                    contributor.as_ref(),
+                    codex_extension_api::StepPreparationInput {
                         turn_id: &turn_context.sub_id,
                         ready_selected_capability_roots: &accessed_roots,
                         executor_capability_discovery: skill_discovery,
@@ -4898,9 +5146,10 @@ impl Session {
                         thread_store: &self.services.thread_extension_data,
                         turn_store: turn_context.extension_data.as_ref(),
                         step_store: &extension_data,
-                    })
-                    .or_cancel(cancellation_token)
-                    .await?;
+                    },
+                    cancellation_token,
+                )
+                .await?;
             }
             drop(catalogs);
             extension_data.insert(selected_plugins);
@@ -4915,21 +5164,33 @@ impl Session {
                 &dynamic_tools,
             )
             .await?;
-            Ok::<_, CodexErr>((executor_hook_sources, mcp, tool_router, extension_data))
+            Ok::<_, CodexErr>((
+                executor_hook_sources,
+                mcp,
+                tool_router,
+                extension_data,
+                Instant::now(),
+            ))
         });
-        // Returned warnings must finish delivery even if tools fail or preparation is cancelled.
-        let (loaded_agents_md, prepared_tools) =
-            tokio::join!(load_agents_md, prepare_tools.or_cancel(cancellation_token));
-        let loaded_agents_md = loaded_agents_md?;
+        // Tool discovery can stall behind the same instruction read. Only instruction errors
+        // can short-circuit so tool failures and cancellation still allow warnings to be delivered.
+        let ((loaded_agents_md, instructions), prepared_tools) = tokio::try_join!(
+            load_agents_md,
+            prepare_tools.or_cancel(cancellation_token).map(Ok),
+        )?;
+        let joined = Instant::now();
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
-        let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
-        Ok(Arc::new(StepContext {
+        let (executor_hook_sources, mcp, tool_router, extension_data, tools) = prepared_tools??;
+        let step = Arc::new(StepContext {
             active_collaboration_mode,
             sampled_through_sequence: None,
+            native_realtime_origin: Default::default(),
+            worker_self_stop: None,
             serving_assessment: None,
             guardian_probe: None,
+            hook_rewrote_input: false,
             turn_cancellation: cancellation_token.clone(),
             preempt: turn_context
                 .config
@@ -4948,12 +5209,22 @@ impl Session {
             mcp,
             tool_router,
             loaded_agents_md,
-        }))
+        });
+        if let Some(id) = preparation_id {
+            step.extension_data.insert(PreparationId(id));
+        }
+        let timing = StepPreparationTiming {
+            started,
+            instructions,
+            tools,
+            joined,
+        };
+        Ok((step, timing))
     }
 
     /// Builds the same history item whether the recipient is live or has been evicted.
     pub(crate) fn inter_agent_history_item(
-        communication: &InterAgentCommunication,
+        communication: &crate::PendingAgentMessage,
         config: &Config,
     ) -> ResponseItem {
         let mut response_item = communication.to_model_input_item();
@@ -5033,6 +5304,8 @@ impl Session {
                 std::slice::from_mut(&mut response_item),
                 model_info.truncation_policy.into(),
             );
+            // Both queued and batched agent mail can add instructions to a voice turn.
+            InputOrigin::UNKNOWN.record(turn_context);
             // Record the item and its sender at the history write, before shutdown can cancel persistence.
             self.services
                 .rollout_thread_trace
@@ -5153,16 +5426,22 @@ impl Session {
         let installation = installation.into();
         let (compaction_model_hash, trace) = match &installation {
             CompactedHistoryInstallation::Complete(metadata, trace) => {
-                (&metadata.compaction_model_hash, *trace)
+                (Some(&metadata.compaction_model_hash), *trace)
             }
-            CompactedHistoryInstallation::Prefix(prefix) => (&prefix.model_info.comp_hash, None),
+            CompactedHistoryInstallation::Prefix(prefix) => {
+                (Some(&prefix.model_info.comp_hash), None)
+            }
+            // Audio compaction retains existing encrypted summaries and their producer hashes.
+            CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
         };
-        if let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
-            matches!(
-                envelope.item,
-                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-            )
-        }) {
+        if let Some(compaction_model_hash) = compaction_model_hash
+            && let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
+                matches!(
+                    envelope.item,
+                    ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                )
+            })
+        {
             checkpoint
                 .metadata
                 .get_or_insert_default()
@@ -5180,17 +5459,34 @@ impl Session {
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
             let replacement = match installation {
+                CompactedHistoryInstallation::AudioBudget {
+                    snapshot,
+                    turn_context,
+                    started_item,
+                } => {
+                    if !state.history.same_audio_input(snapshot) {
+                        return false;
+                    }
+                    let (window_number, window_ids) = state.advance_auto_compact_window();
+                    CompactedHistoryReplacement {
+                        items,
+                        world_state_baseline,
+                        metadata: CompactedHistoryMetadata {
+                            input_goal_ids: Default::default(),
+                            message: String::new(),
+                            window_number,
+                            window_ids,
+                            compaction_response_id: None,
+                            compaction_model_hash: None,
+                            reviewer_compaction_hash: None,
+                        },
+                        started_item: Some((turn_context, started_item)),
+                    }
+                }
                 CompactedHistoryInstallation::Complete(metadata, _) => {
                     let mut world_state_baseline = world_state_baseline;
                     if let Some(previous) = state.history.world_state_baseline() {
                         world_state_baseline.retain_input_context(previous);
-                    }
-                    let context = world_state_baseline
-                        .restore_input_context(state.history.annotated_items(), &mut items);
-                    if !context.is_empty() {
-                        items = compact::insert_initial_context_before_last_real_user_or_summary(
-                            items, context,
-                        );
                     }
                     CompactedHistoryReplacement {
                         items,
@@ -5275,7 +5571,7 @@ impl Session {
             let compacted_item = CompactedItem {
                 message: metadata.message,
                 replacement_history: Some(replacement_history),
-                guardian_history: state.history.guardian_history_checkpoint(),
+                guardian_history: guardian_checkpoint::guardian_history_checkpoint(&state),
                 retained_context: Some(state.history.retained_context().clone()),
                 mcp_resource_origins: self.services.mcp_runtime.resource_origin_checkpoint(),
                 window_number: Some(metadata.window_number),
@@ -5487,6 +5783,7 @@ impl Session {
                 .contribute_thread_context(
                     &self.services.session_extension_data,
                     &self.services.thread_extension_data,
+                    &step_context.extension_data,
                 )
                 .await
             {
@@ -5786,6 +6083,13 @@ impl Session {
         state.advance_auto_compact_window()
     }
 
+    pub(crate) fn allows_auto_compaction(&self) -> bool {
+        self.services
+            .thread_extension_data
+            .get::<compact::AutoCompactionDisabled>()
+            .is_none()
+    }
+
     pub(crate) async fn request_new_context_window(&self) {
         let mut state = self.state.lock().await;
         state.request_new_context_window();
@@ -5805,12 +6109,14 @@ impl Session {
         let turn_context = step_context.turn.as_ref();
         let history = self.clone_history().await;
         let input_goal_ids = crate::context::UserGoalUpdate::message_ids(history.raw_items());
-        let retained_client_items = crate::compact_remote_v2::retained_client_items(
+        let mut retained_client_items = crate::compact_remote_v2::retained_client_items(
             history.annotated_items(),
             &history.file_audio_durations,
             ResponseItemEnvelope::is_always_retained,
             Some(&turn_context.config.features),
         );
+        crate::context::world_state::ActiveInputContext::from_history(&history)
+            .retain(history.annotated_items(), &mut retained_client_items);
         // Resolve the roster before allocating a new context window.
         let rendered = world_state.render_full_with_host_roster().await;
         let (window_number, window_ids) = self.state.lock().await.start_new_context_window();
@@ -5976,18 +6282,22 @@ impl Session {
         if only_world_state_changed {
             return;
         }
-        // Persist one `TurnContextItem` per real user turn so resume/lazy replay can recover the
-        // latest durable baseline even when this turn emitted no model-visible context diffs.
-        // Checkpoint current thread-owned settings after the first turn's context:
-        // the step may predate an acknowledged update or use executor-owned permissions.
-        // Serialize with settings updates so an older checkpoint cannot supersede a newer one.
-        let _settings_guard = if should_inject_full_context {
+        // TurnContext records what ran and also seeds resume metadata. Checkpoint
+        // the durable settings on the first turn (which may use executor-owned
+        // permissions) and while a temporary effort differs from what should resume.
+        let checkpoint = should_inject_full_context
+            || turn_context
+                .initial_settings
+                .selected()
+                .effort_before_override
+                .is_some();
+        let _settings_guard = if checkpoint {
             Some(thread_settings::acquire_persistence_lock(self).await)
         } else {
             None
         };
         let mut rollout_items = vec![RolloutItem::TurnContext(turn_context_item.clone())];
-        if should_inject_full_context {
+        if checkpoint {
             rollout_items.push(RolloutItem::EventMsg(
                 thread_settings::applied_event(self).await,
             ));
@@ -6004,15 +6314,17 @@ impl Session {
     pub(crate) async fn record_incomplete_response_usage(
         &self,
         turn_context: &TurnContext,
-        settings: &ResolvedStepSettings,
+        sampling_settings: Option<&ResolvedStepSettings>,
         incomplete: &ResponseIncompleteError,
         charge: crate::client_common::SamplingCharge,
     ) {
         if let Some(response_id) = &incomplete.response_id {
             self.record_response_token_usage(
                 turn_context,
+                sampling_settings,
                 response_id,
                 incomplete.token_usage.as_ref(),
+                /*incomplete_error*/ true,
             )
             .await;
         }
@@ -6020,7 +6332,7 @@ impl Session {
         let _ = self
             .record_token_usage_info(
                 turn_context,
-                settings,
+                sampling_settings.unwrap_or(&turn_context.initial_settings),
                 crate::client_common::SamplingUsage {
                     provider: incomplete.token_usage.clone(),
                     charge,
@@ -6054,6 +6366,7 @@ impl Session {
     pub(crate) async fn record_observed_response_completed(
         &self,
         turn_context: &TurnContext,
+        sampling_settings: Option<&ResolvedStepSettings>,
         response_id: &str,
         usage: Option<&TokenUsage>,
         usage_metadata: Option<&ResponseUsageMetadata>,
@@ -6062,37 +6375,81 @@ impl Session {
             turn_context,
             EventMsg::RawResponseCompleted(RawResponseCompletedEvent {
                 response_id: response_id.to_string(),
+                guardian: None,
                 token_usage: usage.cloned(),
                 usage_metadata: usage_metadata.cloned(),
             }),
         )
         .await;
-        self.record_response_token_usage(turn_context, response_id, usage)
-            .await;
+        self.record_response_token_usage(
+            turn_context,
+            sampling_settings,
+            response_id,
+            usage,
+            /*incomplete_error*/ false,
+        )
+        .await;
     }
 
     pub(crate) async fn record_response_token_usage(
         &self,
         turn_context: &TurnContext,
+        sampling_settings: Option<&ResolvedStepSettings>,
         response_id: &str,
         usage: Option<&TokenUsage>,
+        incomplete_error: bool,
     ) {
         let Some(usage) = usage else {
             return;
         };
         let record = self.state.lock().await.record_token_usage(
             self.thread_id,
-            &turn_context.sub_id,
+            turn_context,
             self.session_id(),
-            turn_context
-                .turn_metadata_state
-                .root_turn_id()
-                .unwrap_or_else(|| turn_context.sub_id.clone()),
             response_id.to_string(),
+            sampling_settings.map(|settings| settings.model_info.slug.as_str()),
             usage,
         );
+        if let Some(model) = &record.model {
+            self.forward_guardian_usage(turn_context, model, response_id, usage, incomplete_error)
+                .await;
+        }
         self.persist_rollout_items(&[RolloutItem::TokenUsageRecord(record)])
             .await;
+    }
+
+    pub(crate) async fn forward_guardian_usage(
+        &self,
+        turn_context: &TurnContext,
+        model: &str,
+        response_id: &str,
+        usage: &TokenUsage,
+        incomplete_error: bool,
+    ) {
+        if let Some(parent) = self
+            .services
+            .thread_extension_data
+            .get::<crate::guardian_review::GuardianParent>()
+            && let Some(parent_turn_id) = turn_context.turn_metadata_state.parent_turn_id()
+            && let Some(session) = parent.0.upgrade()
+        {
+            let attribution = codex_protocol::protocol::GuardianResponseAttribution {
+                parent_turn_id,
+                model: model.to_owned(),
+                incomplete_error,
+            };
+            let item = crate::guardian_review::guardian_usage_item(
+                attribution,
+                response_id.to_owned(),
+                usage.clone(),
+            );
+            // Let the parent finish the write without delaying the review verdict.
+            if let Some(write) = session.track_code_mode_message() {
+                session.start_review_write(vec![item], write, /*settings*/ None);
+            } else {
+                session.persist_rollout_items(&[item]).await;
+            }
+        }
     }
 
     pub(crate) async fn record_token_usage_info(
@@ -6327,34 +6684,35 @@ impl Session {
                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
             )]);
         }
-        let (prepared_items, image_preparations) = self
-            .prepare_conversation_items_for_history(
+        let envelope = ResponseItemEnvelope {
+            item: response_item,
+            metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
+                user_input_order: Some(order),
+                ..Default::default()
+            }),
+        };
+        let record_result = async {
+            let (items, images) = self
+                .prepare_input_items(turn_context, model_info, vec![envelope])
+                .await?;
+            apply_prepared_image_file_ids(
+                &mut user_message_item,
+                &items,
+                &user_image_content_indices,
+            );
+            self.record_prepared_items(
                 turn_context,
                 model_info,
-                vec![ResponseItemEnvelope {
-                    item: response_item,
-                    metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
-                        user_input_order: Some(order),
-                        ..Default::default()
-                    }),
-                }],
-            )
-            .await;
-        apply_prepared_image_file_ids(
-            &mut user_message_item,
-            &prepared_items,
-            &user_image_content_indices,
-        );
-        if let Err(error) = self
-            .record_prepared_items(
-                turn_context,
-                model_info,
-                prepared_items,
-                image_preparations,
+                items,
+                images,
                 realtime.as_ref().map(RealtimeRecord::Handoff),
+                (!input.is_empty())
+                    .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
             )
             .await
-        {
+        }
+        .await;
+        if let Err(error) = record_result {
             if let Some(prepared) = realtime {
                 self.reject_realtime_handoff(prepared.id).await;
             }
@@ -6548,6 +6906,7 @@ async fn build_hooks_config(
     environment: Option<&TurnEnvironment>,
     disabled_plugin_ids: &[String],
 ) -> HooksConfig {
+    // TODO(anp): Keep the local shell for host hooks when remote environments are also selected.
     let (hook_shell_program, hook_shell_argv) = environment
         .and_then(|environment| environment.shell.as_ref())
         .map(|shell| {

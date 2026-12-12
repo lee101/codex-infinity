@@ -35,9 +35,6 @@ members = [
     "plugin-host",
     "codex-home",
     "cloud-config",
-    "cloud-tasks",
-    "cloud-tasks-client",
-    "cloud-tasks-mock-client",
     "cli",
     "collaboration-mode-templates",
     "connectors",
@@ -58,6 +55,7 @@ members = [
     "http-client",
     "http-headers-helper",
     "secrets",
+    "environment-id",
     "exec",
     "file-system",
     "exec-server-protocol",
@@ -119,6 +117,7 @@ members = [
     "otel-trace-websocket",
     "tcp-tunnel",
     "tui",
+    "turn-milestones",
     "user-input",
     "user-verification",
     "tool-call-id",
@@ -175,12 +174,13 @@ members = [
     "codex-experimental-api-macros",
     "plugin",
     "plugin-archive-verification",
+    "plugin-materialization",
     "model-provider",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.172.0-infinity.1"
+version = "0.177.0-infinity.1"
 # Track the edition for all workspace crates in one place. Individual
 # crates can still override this value, but keeping it here means new
 # crates created with `cargo new -w ...` automatically inherit the 2024
@@ -217,8 +217,6 @@ codex-chatgpt = { path = "chatgpt" }
 codex-client = { path = "codex-client" }
 codex-collaboration-mode-templates = { path = "collaboration-mode-templates" }
 codex-cloud-config = { path = "cloud-config" }
-codex-cloud-tasks-client = { path = "cloud-tasks-client" }
-codex-cloud-tasks-mock-client = { path = "cloud-tasks-mock-client" }
 codex-code-mode = { path = "code-mode" }
 codex-code-mode-protocol = { path = "code-mode-protocol" }
 codex-code-mode-runtime = { path = "code-mode-runtime" }
@@ -243,6 +241,7 @@ codex-core-plugin-common = { path = "core-plugin-common" }
 codex-core-plugins = { path = "core-plugins" }
 codex-diagnostics = { path = "diagnostics" }
 codex-direct-tool-timing = { path = "direct-tool-timing" }
+codex-environment-id = { path = "environment-id" }
 codex-exec = { path = "exec" }
 codex-file-system = { path = "file-system" }
 codex-exec-server-protocol = { path = "exec-server-protocol" }
@@ -294,6 +293,7 @@ codex-otel = { path = "otel" }
 codex-otel-trace-websocket = { path = "otel-trace-websocket" }
 codex-plugin = { path = "plugin" }
 codex-plugin-archive-verification = { path = "plugin-archive-verification" }
+codex-plugin-materialization = { path = "plugin-materialization" }
 codex-model-provider = { path = "model-provider" }
 codex-process-hardening = { path = "process-hardening" }
 codex-protocol = { path = "protocol" }
@@ -322,6 +322,7 @@ codex-tool-call-id = { path = "tool-call-id" }
 codex-tools = { path = "tools" }
 codex-tcp-tunnel = { path = "tcp-tunnel" }
 codex-tui = { path = "tui" }
+codex-turn-milestones = { path = "turn-milestones" }
 codex-uds = { path = "uds" }
 codex-utils-absolute-path = { path = "utils/absolute-path" }
 codex-utils-approval-presets = { path = "utils/approval-presets" }
@@ -365,7 +366,7 @@ core_test_support = { path = "core/tests/common" }
 age = "0.12.1"
 ansi-to-tui = "8.0.1"
 anyhow = "1"
-arboard = { version = "3", features = ["wayland-data-control"] }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 arc-swap = "1.9.0"
 assert_cmd = "2"
 assert_matches = "1.5.0"
@@ -419,7 +420,7 @@ file-id = "0.2.3"
 flate2 = "1.1.8"
 futures = { version = "0.3", default-features = false }
 gethostname = "1.1.0"
-gix = { version = "0.89.0", default-features = false, features = ["sha1"] }
+gix = { version = "0.90.0", default-features = false, features = ["sha1"] }
 gix-url = "0.40.0"
 glob = "0.3"
 globset = "0.4"
@@ -484,6 +485,7 @@ ratatui = { version = "0.30.2", default-features = false, features = [
     "underline-color",
 ] }
 ratatui-macros = "0.7.2"
+rayon-core = "1.13.0"
 rcgen = { version = "0.14.7", default-features = false, features = [
     "aws_lc_rs",
     "pem",
@@ -507,7 +509,7 @@ seccompiler = "0.5.0"
 semver = "1.0"
 serde = { version = "1", features = ["rc"] }
 serde_ignored = "0.1.14"
-serde_json = "1"
+serde_json = "1.0.157"
 serde_path_to_error = "0.1.20"
 serde_with = "3.17"
 serde_yaml = "0.9"
@@ -526,6 +528,7 @@ symphonia = { version = "0.6.0", default-features = false, features = [
     "ogg",
     "wav",
 ] }
+symphonia-common = "0.6.0"
 # Keep SQLx versions in sync; when bumping, audit the SQLite constructor deny list in clippy.toml.
 sqlx = { version = "=0.9.0", default-features = false, features = [
     "chrono",
@@ -583,6 +586,7 @@ uds_windows = "1.1.0"
 unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 unicode-normalization = "0.1.25"
+unicode-general-category = "1.1"
 unicode-segmentation = "1.12.0"
 unicode-width = "0.2"
 url = "2"
@@ -602,7 +606,7 @@ winreg = "0.55.0"
 wl-clipboard-rs = "0.9.3"
 # Keep the zip 2.x feature set. In zip 9, `bzip2-rs` selects the bzip2-sys
 # backend we already build; the default selects libbz2-rs-sys instead.
-zip = { version = "9.0.0", default-features = false, features = [
+zip = { version = "9.9.0", default-features = false, features = [
     "aes-crypto",
     "bzip2-rs",
     "deflate",
@@ -702,7 +706,7 @@ opt-level = 0
 [patch.crates-io]
 # Uncomment to debug local changes.
 # ratatui = { path = "../../ratatui" }
-crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "37ca4a27a9424ec5dbe6451f48c339d7b45f8d63" }
+crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "dba8a0c326f197ff20ad2653cbecd736eb8374d0" }
 # SQLx 0.9.0 excludes libsqlite3-sys 0.39. Keep its driver and Core traits on
 # the same reviewed source until a release includes transact-rs/sqlx#4502.
 sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }

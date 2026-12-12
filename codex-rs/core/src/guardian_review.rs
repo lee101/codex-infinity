@@ -1,4 +1,4 @@
-//! Host adapter types and assessment results for synchronous Guardian review.
+//! Host adapters and assessment results for Guardian review.
 //! The extension supplies agent startup and owns the reviewer pool and its lifecycle.
 
 pub use crate::guardian::GuardianReviewSession;
@@ -6,6 +6,52 @@ pub use crate::guardian::GuardianReviewState;
 pub use crate::guardian::PreparedGuardianContext;
 pub use crate::guardian::prepare_review_prewarm;
 pub use crate::mcp_tool_call::conversation_history::conversation_history_tools;
+
+use crate::session::session::Session;
+use codex_history::RolloutItem;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::GuardianResponseAttribution;
+use codex_protocol::protocol::RawResponseCompletedEvent;
+use codex_protocol::protocol::TokenUsage;
+use std::sync::Weak;
+
+/// Reviewers are pooled across turns, so only the requesting thread is bound here.
+pub(crate) struct GuardianParent(pub(crate) Weak<Session>);
+
+/// Match Code Mode exec outputs against the actor's complete, retained tool inventory.
+pub fn exec_output_matcher(
+    thread: &crate::CodexThread,
+) -> impl Fn(&ResponseItem, &[String]) -> bool + '_ {
+    let calls = &thread.session.services.executed_tool_calls;
+    move |output, names| calls.exec_output_matches(output, names)
+}
+
+impl crate::CodexThread {
+    /// Save a classifier response on the requesting turn, even after that turn ends.
+    pub async fn record_guardian_usage(
+        &self,
+        attribution: GuardianResponseAttribution,
+        response_id: String,
+        usage: TokenUsage,
+    ) {
+        let item = guardian_usage_item(attribution, response_id, usage);
+        self.session.persist_rollout_items(&[item]).await;
+    }
+}
+
+pub(crate) fn guardian_usage_item(
+    attribution: GuardianResponseAttribution,
+    response_id: String,
+    usage: TokenUsage,
+) -> RolloutItem {
+    RolloutItem::EventMsg(EventMsg::RawResponseCompleted(RawResponseCompletedEvent {
+        response_id,
+        guardian: Some(attribution),
+        token_usage: Some(usage),
+        usage_metadata: None,
+    }))
+}
 
 /// Opts a root into session-owned evidence saves that survive turn cancellation.
 /// Install at thread startup. Reviewers do not wait for these writes.
@@ -61,9 +107,7 @@ pub fn reviewer_headers(config: &crate::config::Config) -> crate::CodexResponses
 /// Kept out of the authoritative reviewer slot so routing and prewarming stay unchanged.
 pub struct ShadowReviewer {
     pub reviewer: std::sync::Arc<dyn AttachedReviewer>,
-    /// Blocks new shadow reviews after intake exits. Never cancels an admitted verdict.
-    pub intake_stopped: tokio_util::sync::CancellationToken,
-    /// Stops this actor when it shuts down or the root leaves Auto Review.
+    /// Cancels in-flight shadows on intake failure, shutdown or leaving Auto Review.
     pub cancellation: tokio_util::sync::CancellationToken,
 }
 
@@ -109,7 +153,9 @@ pub trait AttachedReviewer: Send + Sync {
 /// Dropping an interrupted reservation discards its partially admitted conversation.
 pub trait PreparedAssessment: Send + Sync {
     fn runtime(&self) -> &GuardianReviewSession;
-    /// Whether this reservation opened a reviewer or continued a retained one.
+    /// How the reviewer was acquired for this request.
     fn session_kind(&self) -> codex_analytics::GuardianReviewSessionKind;
+    /// A fork can start either cold or with a prior completed review.
+    fn has_prior_review_context(&self) -> bool;
     fn finish(self: Box<Self>, disposition: codex_guardian_reviewer::SessionDisposition);
 }

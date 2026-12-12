@@ -82,7 +82,6 @@ impl TurnInputContributor for TestTurnInputContributor {
                 recorded_environments.push(RecordedTurnInputEnvironment {
                     environment_id: environment.environment_id,
                     cwd: environment.cwd,
-                    is_primary: environment.is_primary,
                 });
             }
             Vec::new()
@@ -94,13 +93,13 @@ impl TurnInputContributor for TestTurnInputContributor {
 struct RecordedTurnInputEnvironment {
     environment_id: String,
     cwd: PathUri,
-    is_primary: bool,
 }
 
 fn skills_extensions() -> Arc<ExtensionRegistry<Config>> {
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     install(&mut extensions, |config: &Config| SkillsExtensionConfig {
         include_instructions: config.include_skill_instructions,
+        catalog_layout: config.skill_catalog_layout,
         catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         omit_descriptions: false,
         max_context_tokens: config.skill_max_context_tokens,
@@ -208,7 +207,6 @@ async fn turn_input_contributors_receive_foreign_environment_cwds() -> Result<()
         vec![RecordedTurnInputEnvironment {
             environment_id,
             cwd,
-            is_primary: true,
         }]
     );
 

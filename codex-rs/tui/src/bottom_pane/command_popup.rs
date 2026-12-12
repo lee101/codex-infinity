@@ -1,3 +1,6 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::widgets::WidgetRef;
@@ -21,7 +24,10 @@ use crate::slash_command::SlashCommand;
 // Hide alias commands in the default popup list so each unique action appears once.
 // `quit` is an alias of `exit`, and `btw` is an alias of `side`, so we skip
 // those aliases here.
-const ALIAS_COMMANDS: &[SlashCommand] = &[SlashCommand::Quit, SlashCommand::Btw];
+const ALIAS_COMMANDS: &[(SlashCommand, SlashCommand)] = &[
+    (SlashCommand::Quit, SlashCommand::Exit),
+    (SlashCommand::Btw, SlashCommand::Side),
+];
 const COMMAND_COLUMN_WIDTH: ColumnWidthConfig = ColumnWidthConfig::new(
     ColumnWidthMode::AutoAllRows,
     /*name_column_width*/ None,
@@ -40,6 +46,7 @@ pub(crate) struct CommandPopup {
     commands: Vec<CommandItem>,
     side_conversation_active: bool,
     state: ScrollState,
+    persistent_command_description: Option<&'static str>,
     daybreak_command_description: Option<&'static str>,
 }
 
@@ -53,6 +60,9 @@ pub(crate) struct CommandPopupFlags {
     pub(crate) service_tier_commands_enabled: bool,
     pub(crate) daybreak_command_description: Option<&'static str>,
     pub(crate) goal_command_enabled: bool,
+    pub(crate) persistent_command_description: Option<&'static str>,
+    pub(crate) pets_command_enabled: bool,
+    pub(crate) dots_enabled: bool,
     pub(crate) voice_command_enabled: bool,
     pub(crate) worktrees_enabled: bool,
     pub(crate) windows_degraded_sandbox_active: bool,
@@ -69,6 +79,9 @@ impl From<CommandPopupFlags> for BuiltinCommandFlags {
             service_tier_commands_enabled: value.service_tier_commands_enabled,
             daybreak_command_description: value.daybreak_command_description,
             goal_command_enabled: value.goal_command_enabled,
+            persistent_command_description: value.persistent_command_description,
+            pets_command_enabled: value.pets_command_enabled,
+            dots_enabled: value.dots_enabled,
             voice_command_enabled: value.voice_command_enabled,
             worktrees_enabled: value.worktrees_enabled,
             allow_elevate_sandbox: value.windows_degraded_sandbox_active,
@@ -78,6 +91,27 @@ impl From<CommandPopupFlags> for BuiltinCommandFlags {
 }
 
 impl CommandPopup {
+    /// Stable sorting keeps menu order for ties. Filtering still prioritizes exact matches
+    /// and available commands.
+    pub(super) fn with_frequencies(mut self, mut frequencies: HashMap<String, usize>) -> Self {
+        for (alias, primary) in ALIAS_COMMANDS {
+            let count = frequencies
+                .get(alias.command())
+                .copied()
+                .unwrap_or_default()
+                + frequencies
+                    .get(primary.command())
+                    .copied()
+                    .unwrap_or_default();
+            frequencies.insert(alias.command().to_owned(), count);
+            frequencies.insert(primary.command().to_owned(), count);
+        }
+        self.commands.sort_by_key(|item| {
+            Reverse(frequencies.get(item.command()).copied().unwrap_or_default())
+        });
+        self
+    }
+
     pub(crate) fn new(
         flags: CommandPopupFlags,
         service_tier_commands: Vec<ServiceTierCommand>,
@@ -96,6 +130,7 @@ impl CommandPopup {
             commands,
             side_conversation_active: flags.side_conversation_active,
             state: ScrollState::new(),
+            persistent_command_description: flags.persistent_command_description,
             daybreak_command_description: flags.daybreak_command_description,
         }
     }
@@ -130,7 +165,15 @@ impl CommandPopup {
         }
         self.command_filter = Some(filter.to_owned());
         self.state.reset();
-        self.state.clamp_selection(self.filtered_items().len());
+        let items = self.filtered_items();
+        // Shutdown commands require a full name or explicit navigation.
+        if let Some(item) = items.first()
+            && item.requires_explicit_selection()
+            && !filter.eq_ignore_ascii_case(item.command())
+        {
+            return;
+        }
+        self.state.clamp_selection(items.len());
     }
 
     /// Determine the preferred height of the popup for a given width.
@@ -147,15 +190,14 @@ impl CommandPopup {
         )
     }
 
-    /// Compute exact/prefix matches over built-in commands and user prompts,
-    /// paired with optional highlight indices. Preserves the original
-    /// presentation order for built-ins and prompts.
+    /// Preserve usage order within each match tier and compute highlight indices.
     fn filtered(&self) -> Vec<(CommandItem, Option<Vec<usize>>)> {
         let filter = self.command_filter.as_deref().unwrap_or_default();
         let mut out: Vec<(CommandItem, Option<Vec<usize>>)> = Vec::new();
         if filter.is_empty() {
             for command in self.commands.iter() {
-                if matches!(command, CommandItem::Builtin(cmd) if ALIAS_COMMANDS.contains(cmd)) {
+                if matches!(command, CommandItem::Builtin(cmd) if ALIAS_COMMANDS.iter().any(|(alias, _)| alias == cmd))
+                {
                     continue;
                 }
                 if self.unavailable_reason(command).is_some() {
@@ -209,6 +251,14 @@ impl CommandPopup {
                     CommandItem::Builtin(SlashCommand::Feedback) if self.disconnected => {
                         "show the current thread ID"
                     }
+                    CommandItem::Builtin(SlashCommand::Goal)
+                        if self.persistent_command_description.is_some() =>
+                    {
+                        "use persistent mode for long-running tasks"
+                    }
+                    CommandItem::Builtin(SlashCommand::Persistent) => self
+                        .persistent_command_description
+                        .unwrap_or(item.description()),
                     CommandItem::Builtin(SlashCommand::Daybreak) => self
                         .daybreak_command_description
                         .unwrap_or(item.description()),
@@ -273,6 +323,21 @@ impl CommandPopup {
             .filter(|item| self.unavailable_reason(item).is_none())
     }
 
+    /// Find an unhighlighted shutdown command eligible for text completion only.
+    pub(super) fn unselected_tab_completion(&self, items: &[CommandItem]) -> Option<CommandItem> {
+        let [item] = items else {
+            return None;
+        };
+        (self.state.selected_idx.is_none()
+            && self
+                .command_filter
+                .as_ref()
+                .is_some_and(|filter| !filter.is_empty())
+            && item.requires_explicit_selection()
+            && self.unavailable_reason(item).is_none())
+        .then(|| item.clone())
+    }
+
     fn unavailable_reason(&self, item: &CommandItem) -> Option<&'static str> {
         if self.disconnected
             && !matches!(item, CommandItem::Builtin(cmd) if cmd.available_when_disconnected())
@@ -289,6 +354,13 @@ impl CommandPopup {
 }
 
 impl CommandItem {
+    pub(super) fn requires_explicit_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::Builtin(SlashCommand::Exit | SlashCommand::Quit | SlashCommand::Logout)
+        )
+    }
+
     pub(crate) fn command(&self) -> &str {
         match self {
             Self::Builtin(cmd) => cmd.command(),
@@ -337,13 +409,13 @@ mod tests {
         assert!(
             !popup
                 .filtered_items()
-                .contains(&CommandItem::Builtin(SlashCommand::Archive))
+                .contains(&CommandItem::Builtin(SlashCommand::Resume))
         );
 
-        popup.on_composer_text_change("/arch".to_string());
+        popup.on_composer_text_change("/resu".to_string());
         assert_eq!(
             popup.filtered_items(),
-            vec![CommandItem::Builtin(SlashCommand::Archive)]
+            vec![CommandItem::Builtin(SlashCommand::Resume)]
         );
         assert_eq!(popup.selected_item(), None);
 
@@ -611,6 +683,34 @@ mod tests {
     }
 
     #[test]
+    fn ranked_shutdown_commands_require_explicit_selection() {
+        let mut popup = CommandPopup::new(CommandPopupFlags::default(), Vec::new())
+            .with_frequencies(HashMap::from([("quit".into(), 2), ("btw".into(), 1)]));
+        popup.on_composer_text_change("/".into());
+        assert_eq!(popup.selected_item(), None);
+        assert!(popup.blocks_submit_fallback());
+        let rows = popup.rows_from_matches(popup.filtered());
+        let labels = rows
+            .iter()
+            .take(3)
+            .map(|row| format!("{}{}", row.name_prefix_spans[0].content, row.name))
+            .collect::<Vec<_>>();
+        insta::assert_snapshot!(format!("{labels:?}"), @r#"["  /exit", "  /side", "  /model"]"#);
+        popup.move_down();
+        assert_eq!(
+            popup.selected_item(),
+            Some(CommandItem::Builtin(SlashCommand::Exit))
+        );
+        popup.on_composer_text_change("/logo".into());
+        assert_eq!(popup.selected_item(), None);
+        popup.on_composer_text_change("/logout".into());
+        assert_eq!(
+            popup.selected_item(),
+            Some(CommandItem::Builtin(SlashCommand::Logout))
+        );
+    }
+
+    #[test]
     fn quit_hidden_in_empty_filter_but_shown_for_prefix() {
         let mut popup = CommandPopup::new(CommandPopupFlags::default(), Vec::new());
         popup.on_composer_text_change("/".to_string());
@@ -665,6 +765,9 @@ mod tests {
                 service_tier_commands_enabled: false,
                 daybreak_command_description: None,
                 goal_command_enabled: false,
+                persistent_command_description: None,
+                pets_command_enabled: false,
+                dots_enabled: false,
                 voice_command_enabled: false,
                 worktrees_enabled: true,
                 windows_degraded_sandbox_active: false,

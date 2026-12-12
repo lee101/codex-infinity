@@ -19,8 +19,22 @@ mod source_telemetry_tests;
 #[path = "tool_metrics_tests.rs"]
 mod tool_metrics_tests;
 
+#[path = "host_read_tests.rs"]
+mod host_read_tests;
+
 #[path = "name_resolution_tests.rs"]
 mod name_resolution_tests;
+
+fn host_skills_read() -> std::io::Result<codex_skills_extension::HostSkillsRead> {
+    Ok(codex_skills_extension::HostSkillsRead {
+        file_system: Arc::clone(&LOCAL_FS),
+        sandbox: codex_exec_server::FileSystemSandboxContext::from_permission_profile(
+            codex_protocol::models::PermissionProfile::read_only(),
+            PathUri::from_host_native_path(std::env::temp_dir())?,
+        ),
+        on_invocation: Box::new(|_| Box::pin(std::future::ready(()))),
+    })
+}
 
 fn cloud_skill(name: &str) -> SkillCatalogEntry {
     let package = format!("skill://Plugin_123/{name}");
@@ -87,6 +101,7 @@ impl MergeHarness {
         config: TestConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let providers = SkillProviders::new()
+            .with_host_provider(Arc::new(HostSkillProvider::new()))
             .with_executor_provider(Arc::new(executor))
             .with_cloud_provider(Arc::new(cloud));
         let mut builder = ExtensionRegistryBuilder::new();
@@ -298,6 +313,49 @@ fn selected_plugins(roots: &[Option<&str>], disabled: &[&str]) -> SelectedPlugin
         disabled_plugin_ids: disabled.iter().map(|id| (*id).to_string()).collect(),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn grouped_v2_catalog_routes_through_the_cloud_package_to_an_executor() -> TestResult {
+    let mut config = default_config();
+    config.catalog_layout = Some(codex_config::SkillCatalogLayout::DescriptionsAndNames);
+    let cloud = cloud_skill("work");
+    let installed = installed_skill("matching", "work")?;
+    let harness = MergeHarness::new(
+        provider(vec![installed.clone()]),
+        provider(vec![cloud.clone()]),
+        config,
+    )
+    .await?;
+    harness
+        .turn_store
+        .insert(selected_plugins(&[None, Some("env-1:matching")], &[]));
+    let tools = harness.tools(&harness.step_store).await;
+    let rendered = harness.render().await?;
+    assert!(
+        rendered.contains(
+            "- deploy [cloud, executor via skills.installations] (plugin, 1 skill) | work"
+        ),
+        "{rendered}"
+    );
+    let list = call_tool(&tools, "list", json!({"authority":{"kind":"cloud"}})).await?;
+    let package = &list["skills"][0]["package"];
+    assert_eq!(package, &json!(cloud.id.0));
+    let locations = call_tool(&tools, "installations", json!({"package":package})).await?;
+    let environment = locations["installations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|location| location.get("environment_id"))
+        .expect("executor installation");
+    let result = call_tool(
+        &tools,
+        "read",
+        json!({"package":package,"source":{"kind":"executor","environment_id": environment}}),
+    )
+    .await?;
+    assert_eq!(result["resource"], installed.main_prompt.as_str());
+    Ok(())
 }
 
 #[tokio::test]
@@ -1184,15 +1242,15 @@ async fn v2_rendering_and_tools_retain_their_step_catalog() -> TestResult {
 async fn v2_implicit_and_explicit_invocations_retain_their_step_catalog() -> TestResult {
     let installed =
         installed_skill("matching", "work")?.with_plugin_id(Some("matching".to_string()));
-    let cloud = cloud_skill("work").hidden_from_prompt();
+    // Both copies share a displayed path; the executor package still identifies just one.
+    let cloud = cloud_skill("work")
+        .with_display_path(installed.main_prompt.as_str())
+        .hidden_from_prompt();
     let cloud_provider = provider(vec![cloud.clone()]);
-    let reads = cloud_provider.read_requests.clone();
-    let harness = MergeHarness::new(
-        provider(vec![installed.clone()]),
-        cloud_provider,
-        default_config(),
-    )
-    .await?;
+    let cloud_reads = cloud_provider.read_requests.clone();
+    let executor_provider = provider(vec![installed.clone()]);
+    let executor_reads = executor_provider.read_requests.clone();
+    let harness = MergeHarness::new(executor_provider, cloud_provider, default_config()).await?;
     harness
         .turn_store
         .insert(selected_plugins(&[None, Some("env-1:matching")], &[]));
@@ -1229,17 +1287,32 @@ async fn v2_implicit_and_explicit_invocations_retain_their_step_catalog() -> Tes
         )),
     );
     assert!(detect(&next_step).is_none());
-    for (step_store, allowed) in [(&harness.step_store, true), (&next_step, false)] {
+    let ambiguous = UserInput::Text {
+        text: format!("[$deploy:work]({})", installed.main_prompt.as_str()),
+        text_elements: Vec::new(),
+    };
+    let specific = UserInput::Text {
+        text: format!("[$deploy:work]({}) $deploy:work", installed.id.0),
+        text_elements: Vec::new(),
+    };
+    // Put the ambiguous link first regardless of the parser's link order.
+    let mentions = [ambiguous, specific];
+    for (step_store, user_input, allowed) in [
+        (&harness.step_store, &mentions[..], true),
+        (&harness.step_store, &mentions[..1], true),
+        (&next_step, &mentions[1..], false),
+    ] {
         let fragments = prepared_turn_input(
             &harness.registry,
             TurnInputContext {
                 step_store,
                 turn_id: "turn-1".to_string(),
-                user_input: &[UserInput::Mention {
-                    name: installed.name.clone(),
-                    path: installed.main_prompt.as_str().to_string(),
+                user_input,
+                environments: vec![codex_extension_api::TurnInputEnvironment {
+                    environment_id: "env-1".to_string(),
+                    cwd: workdir.clone(),
+                    fs: &FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS),
                 }],
-                environments: Vec::new(),
             },
             /*extension_metrics*/ None,
             &harness.session_store,
@@ -1249,17 +1322,18 @@ async fn v2_implicit_and_explicit_invocations_retain_their_step_catalog() -> Tes
         .await;
         assert_eq!(fragments.len(), usize::from(allowed));
         if allowed {
-            assert!(
-                fragments[0]
-                    .render()
-                    .expect_text()
-                    .contains("<name>deploy:work</name>")
-            );
+            let rendered = fragments[0].render().expect_text();
+            assert!(rendered.contains("<name>deploy:work</name>"));
+            assert!(rendered.contains(installed.main_prompt.as_str()));
         }
     }
     assert_eq!(
-        read_request_keys(&reads),
+        read_request_keys(&cloud_reads),
         vec![(cloud.authority, cloud.id, cloud.main_prompt)]
+    );
+    assert_eq!(
+        read_request_keys(&executor_reads),
+        vec![(installed.authority, installed.id, installed.main_prompt)]
     );
     Ok(())
 }

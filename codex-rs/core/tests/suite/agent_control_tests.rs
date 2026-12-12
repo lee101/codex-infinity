@@ -284,6 +284,7 @@ impl AgentControl for TestAgentControl {
     fn turn_finished<'a>(
         &'a self,
         _outcome: AgentTurnOutcome,
+        _version: MultiAgentVersion,
         _trace: &'a ThreadTraceContext,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
@@ -321,6 +322,65 @@ impl AgentControl for TestAgentControl {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
+}
+
+#[test_case(true, true; "per_environment_with_child")]
+#[test_case(true, false; "per_environment_empty")]
+#[test_case(false, true; "default_with_child")]
+#[test_case(false, false; "default_empty")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_roster_can_be_the_only_environment_context(
+    per_environment: bool,
+    has_child: bool,
+) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let response = responses::mount_sse_once(&server, responses::sse_completed("roster")).await;
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.thread_lifecycle_contributor(Arc::new(HostRuntime));
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(move |config| {
+            config.include_environment_context_time = false;
+            config
+                .features
+                .enable(Feature::MultiAgentV2)
+                .expect("enable multi-agent V2");
+            config
+                .features
+                .set_enabled(Feature::PerEnvironmentContext, per_environment)
+                .expect("configure environment format");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    if has_child {
+        let reader = test
+            .codex
+            .thread_extension_data()
+            .get::<HostSessionReader>()
+            .expect("host reader");
+        *reader.children.lock().expect("host roster") = Some(vec![AgentRef {
+            thread_id: ThreadId::new(),
+            path: AgentPath::root().join("worker").expect("child path"),
+        }]);
+    }
+    test.submit_turn_with_environments("Check the roster.", Some(Vec::new()))
+        .await?;
+    let messages = response.single_request().message_input_texts("user");
+    let hint = messages
+        .iter()
+        .find(|text| text.starts_with("<environment_context>"));
+    assert_eq!(
+        hint.map(String::as_str),
+        has_child.then_some(
+            r#"<environment_context>
+  <subagents>
+    <agent name="/root/worker" />
+  </subagents>
+</environment_context>"#
+        )
+    );
+    Ok(())
 }
 
 async fn test_with_host_control(
@@ -917,6 +977,7 @@ async fn hosted_child_reports_terminal_turn_outcomes() -> anyhow::Result<()> {
             ]),
             responses::sse_failed("failed", "invalid_prompt", FAILURE),
             responses::sse_completed("silent-followup"),
+            super::compact::remote_v2_compaction_response(),
         ],
     )
     .await;
@@ -989,13 +1050,18 @@ async fn hosted_child_reports_terminal_turn_outcomes() -> anyhow::Result<()> {
         ),
         (Some(ASSIGNING_TURN), Some(assigner)),
     );
+
+    // Both turns have no reply text. Only the follow-up should reach the parent.
+    thread.submit(Op::Compact).await?;
+    core_test_support::wait_for_successful_turn(thread).await;
+    ThreadIdle::wait(thread).await;
     assert_eq!(
-        reports.try_recv().err(),
-        Some(mpsc::error::TryRecvError::Empty)
+        reports.try_recv().map(|report| report.status),
+        Err(mpsc::error::TryRecvError::Empty)
     );
     thread.shutdown_and_wait().await?;
     let requests = responses::received_responses_requests(&server).await;
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert_eq!(
         requests[2].body_json()["client_metadata"]["turn_id"],
         report.turn_id

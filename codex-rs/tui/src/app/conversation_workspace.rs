@@ -3,13 +3,16 @@
 
 use super::App;
 use super::agents_overview_view::AgentsOverviewView;
+use super::agents_overview_view::StartingTask;
 use super::sidebar::PaneFocus;
+use crate::activation_key_guard::ActivationKeyGuard;
 use crate::activation_key_guard::ActivationKeySuppression;
 use crate::app_event::AppEvent;
 use crate::app_event::ExitMode;
 use crate::app_server_session::AppServerSession;
 use crate::bottom_pane::BottomPaneView;
 use crate::bottom_pane::CancellationEvent;
+use crate::chatwidget::ChatWidget;
 use crate::key_hint::KeyBinding;
 use crate::key_hint::KeyBindingListExt;
 use crate::render::renderable::Renderable;
@@ -26,11 +29,76 @@ use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
 
+pub(super) fn dispatch_docked_key(
+    view: &mut AgentsOverviewView,
+    widget: &mut ChatWidget,
+    key: KeyEvent,
+    activation: Option<KeyBinding>,
+) {
+    view.handle_task_key(key, || {
+        widget.set_view_transition_key_guard(ActivationKeyGuard::for_task_action(
+            activation.unwrap_or_else(|| KeyBinding::from_event(key)),
+            Instant::now(),
+        ));
+    });
+}
+
 const CENTER_WIDTH: u16 = 36;
 // One column for the divider and one for padding before the conversation.
 const GUTTER_WIDTH: u16 = 2;
 const MIN_CHAT_WIDTH: u16 = 48;
 const MIN_SPLIT_WIDTH: u16 = CENTER_WIDTH + GUTTER_WIDTH + MIN_CHAT_WIDTH;
+
+fn split_areas(viewport: Rect, width: Option<u16>, fraction: f64) -> Option<(Rect, Rect)> {
+    if viewport.width < MIN_SPLIT_WIDTH {
+        return None;
+    }
+    let width = center_width(i32::from(width.unwrap_or(CENTER_WIDTH)), viewport.width);
+    let [center, _, conversation] = Layout::horizontal([
+        Constraint::Length((f64::from(width) * fraction).round() as u16),
+        Constraint::Length(GUTTER_WIDTH),
+        Constraint::Min(MIN_CHAT_WIDTH),
+    ])
+    .areas(viewport);
+    Some((center, conversation))
+}
+
+/// Keep the dock visible while session preparation borrows the app and the draft owns input.
+pub(crate) struct DraftCommandCenter {
+    view: Box<AgentsOverviewView>,
+    width: Option<u16>,
+}
+
+impl DraftCommandCenter {
+    pub(crate) fn set_starting_directory(&mut self, cwd: &std::path::Path) {
+        if let Some(task) = &mut self.view.starting_task {
+            cwd.clone_into(&mut task.cwd);
+        }
+    }
+
+    pub(crate) fn cancel_start(&mut self) {
+        self.view.starting_task = None;
+    }
+
+    pub(crate) fn areas(&self, viewport: Rect) -> Option<(Rect, Rect)> {
+        split_areas(viewport, self.width, /*fraction*/ 1.0)
+    }
+
+    pub(crate) fn paint(&self, frame: &mut crate::custom_terminal::Frame<'_>) -> Rect {
+        let viewport = frame.area();
+        let Some((center, conversation)) = self.areas(viewport) else {
+            return viewport;
+        };
+        self.view.render(center, frame.buffer);
+        super::side_pane::paint_divider(
+            frame,
+            center.right(),
+            /*drag*/ None,
+            /*highlight_divider*/ false,
+        );
+        conversation
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
@@ -55,9 +123,13 @@ impl Workspace {
 
     pub(super) fn focus_center(&mut self) {
         self.focus = Some(Pane::Center);
+        if let Some(view) = &self.view {
+            view.follow_keyboard_selection();
+        }
     }
 
     pub(super) fn replace_view(&mut self, mut view: AgentsOverviewView) {
+        view.hosted_in_dock = true;
         if self.focus == Some(Pane::Conversation)
             && let Some(previous) = &self.view
         {
@@ -79,6 +151,34 @@ pub(super) fn center_width(width: i32, total: u16) -> u16 {
 }
 
 impl App {
+    fn command_center_motion(&self) -> crate::motion::MotionMode {
+        crate::motion::MotionMode::from_animations_enabled(self.local_settings.tui.animations)
+    }
+
+    pub(super) fn draft_command_center(
+        &self,
+        tui: &Tui,
+        name: Option<&str>,
+    ) -> Option<DraftCommandCenter> {
+        let workspace = &self.agents_overview.workspace;
+        if !workspace.is_open() {
+            return None;
+        }
+        let mut view = Box::new(workspace.view.as_ref()?.clone());
+        view.dock_focused = Some(false);
+        view.hint_focus = crate::footer_hint::HintFocus::Inactive;
+        view.dock_motion = Some((self.command_center_motion(), tui.frame_requester()));
+        view.starting_task = Some(StartingTask {
+            name: name.unwrap_or_default().to_owned(),
+            started_at: Instant::now(),
+            cwd: self.chat_widget.config_ref().cwd.to_path_buf(),
+        });
+        Some(DraftCommandCenter {
+            view,
+            width: workspace.width,
+        })
+    }
+
     /// Both blank gutter cells belong to the painted outer divider. The task
     /// details separator inside the center is not a workspace resize handle.
     pub(super) fn center_divider_area(&self, viewport: Rect) -> Option<Rect> {
@@ -119,22 +219,14 @@ impl App {
     }
 
     pub(super) fn workspace_areas(&self, viewport: Rect) -> (Option<Rect>, Option<Rect>) {
-        if viewport.width >= MIN_SPLIT_WIDTH {
-            let preferred = self
-                .divider_drag
-                .and_then(|drag| drag.center_preview(viewport))
-                .or(self.agents_overview.workspace.width)
-                .unwrap_or(CENTER_WIDTH);
-            let width = center_width(i32::from(preferred), viewport.width);
-            let [center, _, conversation] = Layout::horizontal([
-                Constraint::Length(
-                    (f64::from(width) * self.agents_overview.workspace.fraction.unwrap_or(1.0))
-                        .round() as u16,
-                ),
-                Constraint::Length(GUTTER_WIDTH),
-                Constraint::Min(MIN_CHAT_WIDTH),
-            ])
-            .areas(viewport);
+        let workspace = &self.agents_overview.workspace;
+        let width = self
+            .divider_drag
+            .and_then(|drag| drag.center_preview(viewport))
+            .or(workspace.width);
+        if let Some((center, conversation)) =
+            split_areas(viewport, width, workspace.fraction.unwrap_or(1.0))
+        {
             (Some(center), Some(conversation))
         } else if self.workspace_center_owns_input() {
             (Some(viewport), None)
@@ -155,7 +247,7 @@ impl App {
         }
         self.cancel_transcript_browsing(tui);
         self.transcript_view.end_select_mode();
-        self.transcript_view.end_selection(&self.transcript_cells);
+        self.end_transcript_selection();
         self.transcript_view.cancel_search();
         self.transcript_view.clear_activity_focus();
         self.cancel_pending_key_chord();
@@ -167,6 +259,10 @@ impl App {
         app_server: &mut AppServerSession,
         mut key: KeyEvent,
     ) {
+        if self.cancel_dot_open(tui, app_server, &key).await {
+            tui.frame_requester().schedule_frame();
+            return;
+        }
         if self.should_recover_vim_insert_escape(tui, key)
             && let Some(view) = &mut self.agents_overview.workspace.view
         {
@@ -185,7 +281,7 @@ impl App {
             .view
             .as_ref()
             .is_some_and(|view| !view.owns_nested_input())
-            && !self.agents_overview_binding_matches(key)
+            && !self.keymap.agents_binding_matches(key)
         {
             let bindings = &self.keymap.app;
             let main = bindings.focus_main_composer.is_pressed(key);
@@ -225,8 +321,7 @@ impl App {
         };
         if !view.owns_nested_input() && self.keymap.app.select_transcript.is_pressed(key) {
             self.focus_workspace_composer(tui);
-            self.transcript_view
-                .begin_select_mode(&self.transcript_cells);
+            self.begin_transcript_selection();
         } else {
             if crate::key_hint::ctrl(KeyCode::Char('c')).is_press(key) {
                 if view.on_ctrl_c() == CancellationEvent::NotHandled {
@@ -234,19 +329,23 @@ impl App {
                         .send(AppEvent::Exit(ExitMode::ShutdownFirst));
                 }
             } else {
+                let activation = self.routed_key_activation;
                 // The destination widget inherits this guard, including during a slow resume.
+                let thread_view = self.thread_views.current_mut();
                 if self.keymap.list.action_for(key) == Some(crate::keymap::ListAction::Accept) {
                     let activation = self
                         .routed_key_activation
                         .take()
                         .unwrap_or_else(|| crate::key_hint::KeyBinding::from_event(key));
-                    self.chat_widget.suppress_current_view_key_until_release(
-                        activation,
-                        std::time::Instant::now(),
-                        crate::activation_key_guard::ActivationKeySuppression::ReportedRepeats,
-                    );
+                    thread_view
+                        .chat_widget
+                        .suppress_current_view_key_until_release(
+                            activation,
+                            std::time::Instant::now(),
+                            crate::activation_key_guard::ActivationKeySuppression::ReportedRepeats,
+                        );
                 }
-                view.handle_key_event(key);
+                dispatch_docked_key(view, &mut thread_view.chat_widget, key, activation);
             }
             if view.is_complete() {
                 self.agents_overview.workspace.focus = None;
@@ -283,6 +382,15 @@ impl App {
                 {
                     view.click_row(point);
                 }
+            }
+            if pressed
+                || self
+                    .agents_overview
+                    .workspace
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.scroll_mouse(mouse))
+            {
                 tui.frame_requester().schedule_frame();
             }
             return true;
@@ -321,15 +429,11 @@ impl App {
             frame.cursor_position = None;
         }
         let area = center;
+        let motion = self.command_center_motion();
         if let Some(view) = &mut self.agents_overview.workspace.view {
             view.dock_focused = conversation.map(|_| center_focused);
             view.hint_focus = hint_focus;
-            view.dock_motion = Some((
-                crate::motion::MotionMode::from_animations_enabled(
-                    self.local_settings.tui.animations,
-                ),
-                frames.clone(),
-            ));
+            view.dock_motion = Some((motion, frames.clone()));
             view.render(area, frame.buffer);
             if hint_focus.is_active() {
                 frame.cursor_position = view.cursor_pos(area).map(Into::into);

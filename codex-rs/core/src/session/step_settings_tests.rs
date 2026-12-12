@@ -28,6 +28,7 @@ use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::TurnEnvironmentSelections;
+use codex_utils_path_uri::PathUri;
 use core_test_support::test_codex::local;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeSet;
@@ -291,9 +292,45 @@ async fn environment_only_update_revalidates_existing_step_settings() {
     );
 }
 
+/// A restriction on /tmp narrows a root write grant only on POSIX executors.
+#[tokio::test]
+async fn full_disk_write_follows_the_selected_executor_path_convention() {
+    use FileSystemSpecialPath::Root;
+    use FileSystemSpecialPath::SlashTmp;
+
+    let mut configuration = make_session_configuration_for_tests().await;
+    let policy = FileSystemSandboxPolicy::restricted(vec![
+        FileSystemSandboxEntry::new(
+            FileSystemPath::Special { value: Root },
+            FileSystemAccessMode::Write,
+        ),
+        FileSystemSandboxEntry::new(
+            FileSystemPath::Special { value: SlashTmp },
+            FileSystemAccessMode::Deny,
+        ),
+    ]);
+    configuration
+        .set_permission_profile_for_tests(PermissionProfile::from_runtime_permissions(
+            &policy,
+            NetworkSandboxPolicy::Restricted,
+        ))
+        .unwrap();
+
+    let mut environment = local(configuration.cwd().clone());
+    environment.environment_id = "remote".to_string();
+    for (cwd, expected) in [("file:///work", false), ("file:///C:/work", true)] {
+        environment.cwd = PathUri::parse(cwd).unwrap();
+        environment.workspace_roots = vec![environment.cwd.clone()];
+        let constraints =
+            configuration.step_settings_constraints(std::slice::from_ref(&environment));
+        assert_eq!(constraints.has_full_disk_write_access, expected, "{cwd}");
+    }
+}
+
 fn configured_settings() -> StepSettings {
     StepSettings {
         request_country: RequestCountry::from_iso_code("DE").unwrap(),
+        effort_before_override: None,
         collaboration_mode: CollaborationMode {
             mode: ModeKind::Default,
             settings: Settings {
@@ -416,6 +453,7 @@ async fn model_resolution_preserves_startup_overrides_and_instruction_provenance
 ) {
     let configured_instructions = "explicit instructions";
     let auto_review = AutoReviewMessages {
+        deny_threshold_basis_points: None,
         policy: Some("catalog review policy".into()),
         policy_template: Some("catalog review template".into()),
         node_repl_policy: None,

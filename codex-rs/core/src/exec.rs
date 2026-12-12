@@ -60,6 +60,7 @@ use codex_sandboxing::windows_sandbox_uses_elevated_backend;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
+use codex_utils_pty::process_group::CANCELLATION_TERMINATION_GRACE_PERIOD;
 use codex_utils_pty::process_group::kill_child_process_group;
 use codex_utils_pty::process_group::kill_process_group;
 use codex_utils_pty::process_group::terminate_process_group;
@@ -72,7 +73,6 @@ const SIGKILL_CODE: i32 = 9;
 const TIMEOUT_CODE: i32 = 64;
 const EXIT_CODE_SIGNAL_BASE: i32 = 128; // conventional shell: 128 + signal
 const EXEC_TIMEOUT_EXIT_CODE: i32 = 124; // conventional timeout exit code
-const CANCELLATION_TERMINATION_GRACE_PERIOD: Duration = Duration::from_millis(50);
 
 // I/O buffer sizing
 const READ_CHUNK_SIZE: usize = 8192; // bytes per read
@@ -430,6 +430,7 @@ pub(crate) async fn capture_sandbox_request(
     let SandboxExecRequest {
         command,
         native_program,
+        attached_fds,
         cwd,
         env,
         network,
@@ -474,6 +475,7 @@ pub(crate) async fn capture_sandbox_request(
     let raw_output_result = get_raw_output_result(
         params,
         native_program,
+        attached_fds,
         network_sandbox_policy,
         stdout_stream,
         after_spawn,
@@ -492,6 +494,7 @@ pub(crate) async fn capture_sandbox_request(
 async fn get_raw_output_result(
     params: ExecParams,
     native_program: Option<OsString>,
+    attached_fds: Vec<i32>,
     network_sandbox_policy: NetworkSandboxPolicy,
     stdout_stream: Option<StdoutStream>,
     after_spawn: Option<Box<dyn FnOnce() + Send>>,
@@ -519,6 +522,7 @@ async fn get_raw_output_result(
     exec(
         params,
         native_program,
+        attached_fds,
         network_sandbox_policy,
         stdout_stream,
         after_spawn,
@@ -899,6 +903,7 @@ fn aggregate_output(
 async fn exec(
     params: ExecParams,
     native_program: Option<OsString>,
+    attached_fds: Vec<i32>,
     network_sandbox_policy: NetworkSandboxPolicy,
     stdout_stream: Option<StdoutStream>,
     after_spawn: Option<Box<dyn FnOnce() + Send>>,
@@ -933,6 +938,7 @@ async fn exec(
         program: native_program.map_or_else(|| PathBuf::from(program), PathBuf::from),
         args: args.into(),
         arg0: arg0_ref,
+        attached_fds,
         cwd,
         network_sandbox_policy,
         network: None,

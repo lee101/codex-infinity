@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use tokio::task;
@@ -40,6 +41,8 @@ pub enum ConfigEdit {
         model: Option<String>,
         effort: Option<ReasoningEffort>,
     },
+    /// Set the number of concurrent subagents, excluding the lead.
+    SetSubagentLimit(NonZeroUsize),
     /// Update the service tier preference for future turns.
     SetServiceTier { service_tier: Option<String> },
     /// Toggle the acknowledgement flag under `[notice]`.
@@ -58,6 +61,11 @@ pub enum ConfigEdit {
     SetNoticeExternalConfigMigrationPromptProjectLastPromptedAt(String, i64),
     /// Record that a migration prompt was shown for an old->new model mapping.
     RecordModelMigrationSeen { from: String, to: String },
+    /// Set or remove one server in the user config.
+    EditMcpServer {
+        name: String,
+        entry: Option<TomlTable>,
+    },
     /// Replace the entire `[mcp_servers]` table.
     ReplaceMcpServers(BTreeMap<String, McpServerConfig>),
     /// Add a disabled tool suggestion under `[tool_suggest].disabled_tools`.
@@ -235,6 +243,32 @@ impl ConfigDocument {
                 );
                 mutated
             }),
+            ConfigEdit::SetSubagentLimit(limit) => {
+                const KEY: &str = "max_concurrent_threads_per_session";
+                // Only an existing v2 override counts the lead. Creating one would
+                // shadow [agents] limits from projects and the command line.
+                let v2 = self
+                    .doc
+                    .get_mut("features")
+                    .and_then(|features| features.as_table_like_mut()?.get_mut("multi_agent_v2"))
+                    .and_then(|feature| feature.as_table_like_mut()?.get_mut(KEY));
+                let (slot, count) = if let Some(slot) = v2 {
+                    (slot, limit.get().saturating_add(1))
+                } else {
+                    let agents = self
+                        .doc
+                        .entry("agents")
+                        .or_insert_with(toml_edit::table)
+                        .as_table_like_mut()
+                        .context("agents must be a table")?;
+                    agents.remove("max_threads");
+                    (agents.entry(KEY).or_insert(TomlItem::None), limit.get())
+                };
+                let mut replacement = value(i64::try_from(count)?);
+                Self::preserve_decor(slot, &mut replacement);
+                *slot = replacement;
+                Ok(true)
+            }
             ConfigEdit::SetServiceTier { service_tier } => Ok(self.write_optional_value(
                 &["service_tier"],
                 service_tier.as_ref().map(|service_tier| {
@@ -309,6 +343,25 @@ impl ConfigDocument {
                 &[NOTICE_TABLE_KEY, "model_migrations", from.as_str()],
                 value(to.clone()),
             )),
+            ConfigEdit::EditMcpServer { name, entry } => {
+                let root = self.doc.as_table_mut();
+                if let Some(entry) = entry {
+                    let servers = root
+                        .entry("mcp_servers")
+                        .or_insert_with(|| TomlItem::Table(document_helpers::new_implicit_table()));
+                    let table = servers
+                        .as_table_like_mut()
+                        .context("mcp_servers must be a table")?;
+                    document_helpers::set_mcp_server_entry(table, name, entry.clone());
+                    Ok(true)
+                } else {
+                    Ok(root
+                        .get_mut("mcp_servers")
+                        .and_then(TomlItem::as_table_like_mut)
+                        .and_then(|table| table.remove(name))
+                        .is_some())
+                }
+            }
             ConfigEdit::ReplaceMcpServers(servers) => self.replace_mcp_servers(servers),
             ConfigEdit::AddToolSuggestDisabledTool(disabled_tool) => {
                 Ok(self.add_tool_suggest_disabled_tool(disabled_tool))
@@ -506,18 +559,8 @@ impl ConfigDocument {
         }
 
         for (name, config) in servers {
-            if let Some(existing) = table.get_mut(name.as_str()) {
-                if let TomlItem::Value(value) = existing
-                    && let Some(inline) = value.as_inline_table_mut()
-                {
-                    let replacement = document_helpers::serialize_mcp_server_inline(config)?;
-                    document_helpers::merge_inline_table(inline, replacement);
-                } else {
-                    *existing = document_helpers::serialize_mcp_server(config)?;
-                }
-            } else {
-                table.insert(name, document_helpers::serialize_mcp_server(config)?);
-            }
+            let entry = document_helpers::serialize_mcp_server_table(config)?;
+            document_helpers::set_mcp_server_entry(table, name, entry);
         }
 
         Ok(true)
@@ -771,15 +814,15 @@ fn write_skill_config_selector(table: &mut TomlTable, selector: &SkillConfigSele
 /// Persist edits using a blocking strategy.
 pub fn apply_blocking(codex_home: &Path, edits: &[ConfigEdit]) -> anyhow::Result<()> {
     let config_path = codex_home.join(CONFIG_TOML_FILE);
-    apply_blocking_to_resolved_file(&config_path, edits)
+    apply_blocking_to_resolved_file(&config_path, edits).map(drop)
 }
 
 fn apply_blocking_to_resolved_file(
     resolved_config_file: &Path,
     edits: &[ConfigEdit],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if edits.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let write_paths = resolve_symlink_write_paths(resolved_config_file)?;
@@ -806,7 +849,7 @@ fn apply_blocking_to_resolved_file(
     }
 
     if !mutated {
-        return Ok(());
+        return Ok(false);
     }
 
     write_atomically(&write_paths.write_path, &document.doc.to_string()).with_context(|| {
@@ -816,7 +859,7 @@ fn apply_blocking_to_resolved_file(
         )
     })?;
 
-    Ok(())
+    Ok(true)
 }
 
 /// Fluent builder to batch config edits and apply them atomically.
@@ -883,6 +926,22 @@ impl ConfigEditsBuilder {
     pub fn set_model_availability_nux_count(mut self, shown_count: &HashMap<String, u32>) -> Self {
         self.edits
             .extend(model_availability_nux_count_edits(shown_count));
+        self
+    }
+
+    pub fn set_mcp_server(mut self, name: &str, server: &McpServerConfig) -> anyhow::Result<Self> {
+        self.edits.push(ConfigEdit::EditMcpServer {
+            name: name.to_string(),
+            entry: Some(document_helpers::serialize_mcp_server_table(server)?),
+        });
+        Ok(self)
+    }
+
+    pub fn remove_mcp_server(mut self, name: &str) -> Self {
+        self.edits.push(ConfigEdit::EditMcpServer {
+            name: name.to_string(),
+            entry: None,
+        });
         self
     }
 
@@ -1030,11 +1089,16 @@ impl ConfigEditsBuilder {
 
     /// Apply edits on a blocking thread.
     pub fn apply_blocking(self) -> anyhow::Result<()> {
-        apply_blocking_to_resolved_file(&self.config_path, &self.edits)
+        apply_blocking_to_resolved_file(&self.config_path, &self.edits).map(drop)
     }
 
     /// Apply edits asynchronously via a blocking offload.
     pub async fn apply(self) -> anyhow::Result<()> {
+        self.apply_and_report_change().await.map(drop)
+    }
+
+    /// Report whether any edit wrote to the config file.
+    pub async fn apply_and_report_change(self) -> anyhow::Result<bool> {
         task::spawn_blocking(move || {
             apply_blocking_to_resolved_file(&self.config_path, &self.edits)
         })
@@ -1046,3 +1110,7 @@ impl ConfigEditsBuilder {
 #[cfg(test)]
 #[path = "edit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mcp_edit_tests.rs"]
+mod mcp_edit_tests;

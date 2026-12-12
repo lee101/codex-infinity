@@ -322,11 +322,12 @@ pub struct ConfigToml {
     #[serde(default)]
     pub mcp_enterprise_managed_auth: Option<McpEnterpriseManagedAuthConfig>,
 
-    /// Preferred backend for storing MCP OAuth credentials.
+    /// Local MCP OAuth credential storage policy.
     /// keyring: Use an OS-specific keyring service.
     ///          https://github.com/openai/codex/blob/main/codex-rs/rmcp-client/src/oauth.rs#L2
     /// file: Use a file in the Codex home directory.
     /// auto (default): Use the OS-specific keyring service if available, otherwise use a file.
+    /// disabled: Skip local credential reads, writes, deletes, and OAuth login.
     #[serde(default)]
     pub mcp_oauth_credentials_store: Option<OAuthCredentialsStoreMode>,
 
@@ -366,9 +367,12 @@ pub struct ConfigToml {
     /// Default: `300000` (5 minutes).
     pub background_terminal_max_timeout: Option<u64>,
 
-    /// Seconds a thread must have no subscribers and no activity before app-server
-    /// unloads it. Defaults to 60 (1 minute); zero unloads immediately.
-    /// Resolved when each thread is loaded; request config overrides apply per thread.
+    /// Seconds app-server waits to unload an idle thread after its last subscriber leaves.
+    /// Automatic progress subscriptions alone do not keep a reloadable child loaded
+    /// once its owner leaves. The delay restarts when the last observer leaves.
+    /// Unloading releases the thread's MCP connections. State held only by an MCP
+    /// server can be lost when its last connection closes.
+    /// Defaults to 60 seconds. Zero unloads immediately. Resolved per thread at load time.
     pub thread_unload_delay_secs: Option<u64>,
 
     /// Deprecated: ignored.
@@ -975,6 +979,11 @@ impl ConfigToml {
     }
 }
 
+/// Whether this ID is reserved for a built-in provider, even when it allows some overrides.
+pub fn is_reserved_model_provider_id(provider_id: &str) -> bool {
+    RESERVED_MODEL_PROVIDER_IDS.contains(&provider_id)
+}
+
 pub fn validate_reserved_model_provider_ids(
     model_providers: &HashMap<String, ModelProviderInfo>,
 ) -> Result<(), String> {
@@ -992,7 +1001,7 @@ pub fn validate_reserved_model_provider_ids(
             !matches!(
                 key.as_str(),
                 AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID | GCP_PROVIDER_ID
-            ) && RESERVED_MODEL_PROVIDER_IDS.contains(&key.as_str())
+            ) && is_reserved_model_provider_id(key)
         })
         .map(|key| format!("`{key}`"))
         .collect::<Vec<_>>();
@@ -1062,6 +1071,14 @@ where
 #[cfg(test)]
 #[path = "bedrock_runtime_tests.rs"]
 mod bedrock_runtime_tests;
+
+#[cfg(test)]
+#[path = "config_toml_tests.rs"]
+mod config_toml_tests;
+
+#[cfg(test)]
+#[path = "tui_config_tests.rs"]
+mod tui_config_tests;
 
 pub fn validate_oss_provider(provider: &str) -> std::io::Result<()> {
     match provider {

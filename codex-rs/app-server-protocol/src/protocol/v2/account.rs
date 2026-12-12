@@ -11,6 +11,7 @@ use codex_protocol::protocol::RateLimitReachedType as CoreRateLimitReachedType;
 use codex_protocol::protocol::RateLimitSnapshot as CoreRateLimitSnapshot;
 use codex_protocol::protocol::RateLimitWindow as CoreRateLimitWindow;
 use codex_protocol::protocol::SpendControlLimitSnapshot as CoreSpendControlLimitSnapshot;
+pub use codex_protocol::protocol::SpendControlUnit;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -218,6 +219,15 @@ pub struct AccountSessionsAddParams {
     pub switch_to_added_account: bool,
 }
 
+/// A pending browser authorization that adds an independently managed ChatGPT login.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct AccountSessionsAddResponse {
+    pub login_id: String,
+    pub auth_url: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -237,7 +247,7 @@ pub struct AccountSessionsLogoutParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AccountSessionsSwitchParams {
-    /// Opaque active-login identifier returned by accountSession/list.
+    /// Opaque saved-login identifier returned by accountSession/list.
     pub session_id: String,
     /// Workspace to select within that login; this is not a user identifier.
     pub account_id: String,
@@ -263,6 +273,9 @@ pub enum AccountSessionsSwitchResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AccountSessionsResponse {
+    /// Older servers only support selecting workspaces within the active login.
+    #[serde(default)]
+    pub supports_chatgpt_account_switching: bool,
     pub active_session_id: Option<String>,
     pub sessions: Vec<AccountSession>,
 }
@@ -290,6 +303,11 @@ pub struct AccountSessionWorkspace {
     pub name: Option<String>,
     pub image_url: Option<String>,
     pub kind: Option<AccountSessionWorkspaceKind>,
+    #[serde(default)]
+    pub is_deactivated: bool,
+    #[serde(default)]
+    pub is_fedramp_compliant_workspace: bool,
+    pub can_access_with_session: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -348,11 +366,14 @@ impl fmt::Debug for ChatgptAuthTokensRefreshResponse {
     }
 }
 
-/// Usage-read capabilities of the requesting client, never inferred from its experiment arm.
+/// Provider selection and client capabilities for an account rate-limit read.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct GetAccountRateLimitsParams {
+    /// Use the loaded thread's provider for this account-wide read. Omit for the default provider.
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
     /// The client supports automatic Luna Reserve fallback. For eligible ChatGPT CLI users,
     /// allow the backend to record experiment exposure after ordinary usage is blocked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -497,6 +518,16 @@ pub struct GetAccountTokenUsageResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub struct AccountVoiceSettingsReadParams {
+    #[ts(optional = nullable)]
+    pub spoken_language: Option<String>,
+}
+
+pub type NullableAccountVoiceSettingsReadParams = Option<AccountVoiceSettingsReadParams>;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct AccountVoiceSettingsReadResponse {
     pub selected: String,
     pub voices: Vec<AccountVoiceOption>,
@@ -508,6 +539,9 @@ pub struct AccountVoiceSettingsReadResponse {
 pub struct AccountVoiceOption {
     pub voice: String,
     pub name: String,
+    pub description: Option<String>,
+    pub accent: Option<String>,
+    pub preview_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -954,8 +988,13 @@ impl From<CoreCreditsSnapshot> for CreditsSnapshot {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct SpendControlLimitSnapshot {
+    /// Unit of `used` and any numeric `limit`. Older servers omit this for credits.
+    #[serde(default)]
+    pub unit: SpendControlUnit,
+    /// Decimal amount, or "unlimited" when the provider has no spend cap.
     pub limit: String,
     pub used: String,
+    /// For an unlimited cap this is 100 for compatibility. Ignore it for display and warnings.
     pub remaining_percent: i32,
     #[ts(type = "number")]
     pub resets_at: i64,
@@ -964,6 +1003,7 @@ pub struct SpendControlLimitSnapshot {
 impl From<CoreSpendControlLimitSnapshot> for SpendControlLimitSnapshot {
     fn from(value: CoreSpendControlLimitSnapshot) -> Self {
         Self {
+            unit: value.unit,
             limit: value.limit,
             used: value.used,
             remaining_percent: value.remaining_percent,

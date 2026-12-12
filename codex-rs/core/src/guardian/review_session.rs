@@ -37,6 +37,7 @@ pub use codex_guardian_reviewer::GuardianReviewState;
 use codex_guardian_reviewer::GuardianTranscriptSource;
 use codex_guardian_reviewer::PendingNodeReplEvidenceAdmission;
 use codex_guardian_reviewer::ReviewModel;
+use codex_guardian_reviewer::ReviewResponseSelection;
 use codex_guardian_reviewer::ReviewSessionResult;
 use codex_guardian_reviewer::ReviewTurnResult;
 use codex_guardian_reviewer::SessionDisposition;
@@ -59,7 +60,6 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TokenUsage;
 use futures::future::BoxFuture;
-use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -116,7 +116,7 @@ pub(crate) struct GuardianReviewSessionParams {
     pub(crate) category: GuardianScope,
     pub(crate) reasons: ApprovalRequestReasons,
     pub(super) authorization: Option<super::review::ReviewAuthorization>,
-    pub(crate) schema: Value,
+    pub(crate) deny_threshold_basis_points: Option<u16>,
     pub(crate) review_model: ReviewModel,
     pub(crate) external_cancel: Option<CancellationToken>,
     pub(crate) deadline: ReviewDeadline,
@@ -145,6 +145,8 @@ pub struct GuardianReviewSessionReuseKey {
     // history rewrites that invalidate existing reviewer context.
     parent_history_version: u64,
     parent_reset_version: u64,
+    // Reuse encrypted history only with the same connector and namespace schemas.
+    encrypted_namespace: Option<(Option<String>, Arc<codex_tools::ResponsesApiNamespace>)>,
     // Never carry a recorded decision into a review with different or absent root evidence.
     root_evidence: Option<Arc<codex_app_server_protocol::GuardianRootEvidence>>,
     root_review_version: Option<(crate::codex_thread::GuardianAuthorizationVersion, u64)>,
@@ -184,6 +186,7 @@ impl GuardianReviewSessionReuseKey {
             root_evidence: None,
             root_review_version: None,
             parent_reset_version: 0,
+            encrypted_namespace: None,
             parent_history_version: match ReviewContextPolicy::for_context(
                 context_mode,
                 &spawn_config.features,
@@ -244,8 +247,9 @@ pub(super) fn review_turn(
     config: &Config,
     review_model: &ReviewModel,
     items: Vec<codex_protocol::user_input::UserInput>,
-    schema: Value,
-) -> TurnInputRequest {
+    deny_threshold_basis_points: Option<u16>,
+) -> codex_guardian_reviewer::ReviewerTurn {
+    // TODO(anp): Preserve unavailable parent selections so readiness can't create a review default.
     let parent_turn_environments = context
         .environments()
         .turn_environments()
@@ -261,7 +265,8 @@ pub(super) fn review_turn(
     // parent environments do not fall back to the host-native config cwd.
     let parent_turn_legacy_fallback_cwd = context
         .environments()
-        .primary()
+        .resolve_env(/*target*/ None)
+        .ok()
         .and_then(|environment| environment.cwd().to_abs_path().ok())
         .unwrap_or_else(|| context.turn().config.cwd.clone());
 
@@ -285,11 +290,10 @@ pub(super) fn review_turn(
             .parent_response
             .as_ref()
             .map(|parent| parent.id.clone()),
-        schema,
+        deny_threshold_basis_points,
         parent_turn_id: parent_turn.sub_id.clone(),
         root_turn_id: parent_turn.turn_metadata_state.root_turn_id(),
     }
-    .into_request()
 }
 
 async fn run_review_on_session(
@@ -331,7 +335,7 @@ async fn run_review_on_session(
         had_prior_context,
     );
     if prior_review_count > 0 {
-        ensure_guardian_followup_reminder(review_session).await;
+        ensure_guardian_followup_reminder(review_session, params.deny_threshold_basis_points).await;
     }
 
     match run_before_review_deadline(
@@ -429,6 +433,7 @@ async fn run_review_on_session(
             deadline,
             params.external_cancel.as_ref(),
             &mut analytics_result,
+            params.deny_threshold_basis_points,
         )
         .await;
         execution_attempt.finish(result.turn_completed);
@@ -444,7 +449,8 @@ async fn run_review_on_session(
         }
 
         if prior_review_count > 0 {
-            ensure_guardian_followup_reminder(review_session).await;
+            ensure_guardian_followup_reminder(review_session, params.deny_threshold_basis_points)
+                .await;
         }
     }
 
@@ -600,7 +606,7 @@ async fn run_review_on_session(
         &params.spawn_config,
         review_model,
         items,
-        params.schema.clone(),
+        params.deny_threshold_basis_points,
     );
     let result = review_session
         .run_sync_verdict(
@@ -658,11 +664,14 @@ async fn run_review_on_session(
     }
 }
 
-pub(super) async fn ensure_guardian_followup_reminder(review_session: &GuardianReviewSession) {
-    let followup_reminder = GuardianFollowupReviewReminder
-        .body()
-        .into_text()
-        .unwrap_or_default();
+pub(super) async fn ensure_guardian_followup_reminder(
+    review_session: &GuardianReviewSession,
+    deny_threshold_basis_points: Option<u16>,
+) {
+    let reminder = GuardianFollowupReviewReminder {
+        deny_threshold_basis_points,
+    };
+    let followup_reminder = reminder.body().into_text().unwrap_or_default();
     let already_injected = review_session
         .session
         .clone_history()
@@ -680,7 +689,7 @@ pub(super) async fn ensure_guardian_followup_reminder(review_session: &GuardianR
         return;
     }
 
-    let reminder: ResponseItem = ContextualUserFragment::into(GuardianFollowupReviewReminder);
+    let reminder: ResponseItem = ContextualUserFragment::into(reminder);
     review_session
         .session
         .inject_no_new_turn(vec![reminder], /*current_turn_context*/ None)
@@ -753,7 +762,7 @@ pub(super) async fn prepare_verdict_session(
     review_session
         .session
         .inject_client_response_items(vec![item], turn_context.as_ref())
-        .await;
+        .await?;
 
     Ok(())
 }
@@ -780,12 +789,17 @@ fn finish_budgeted_verdict(
 
 /// Input for one verdict, with the evidence that replaces the prompt marker at admission.
 pub(super) struct PreparedVerdictTurn {
-    pub(super) request: TurnInputRequest,
+    pub(super) request: codex_guardian_reviewer::ReviewerTurn,
     pub(super) evidence: PendingReviewContext,
     pub(super) node_repl_evidence_sequence: Option<u64>,
 }
 
 impl GuardianReviewSession {
+    /// Capture the idle reviewer's model window before admitting a new action.
+    pub async fn fork_history(&self) -> InitialHistory {
+        InitialHistory::Forked(self.session.guardian_fork_history().await)
+    }
+
     /// Returns the turn result and whether prompt finalization consumed its evidence.
     pub(super) async fn run_sync_verdict(
         &self,
@@ -796,13 +810,15 @@ impl GuardianReviewSession {
         analytics: &mut GuardianReviewAnalyticsResult,
     ) -> Result<(ReviewTurnResult, bool), GuardianReviewSessionOutcome> {
         let store = &self.session.services.thread_extension_data;
-        if self
-            .reuse_key
-            .features
-            .enabled(Feature::GuardianDenialReconsideration)
-        {
-            store.insert(codex_guardian_reviewer::DenialResample::default());
-        }
+        let deny_threshold_basis_points = turn.request.deny_threshold_basis_points;
+        let selection = Arc::new(ReviewResponseSelection::new(
+            self.reuse_key
+                .features
+                .enabled(Feature::GuardianDenialReconsideration),
+            deny_threshold_basis_points,
+        ));
+        store.insert_arc(Arc::clone(&selection));
+        analytics.reviewed_action_truncated = turn.evidence.context.planned_action_truncated;
         store.insert(turn.evidence);
         store.insert(super::PendingReviewRouting(context.parent_response.clone()));
         let mut observation =
@@ -811,9 +827,13 @@ impl GuardianReviewSession {
                 context.review_execution.clone(),
             );
         let result = async {
-            let id =
-                codex_guardian_reviewer::start_review_turn(self, turn.request, deadline, cancel)
-                    .await?;
+            let id = codex_guardian_reviewer::start_review_turn(
+                self,
+                turn.request.into_request(),
+                deadline,
+                cancel,
+            )
+            .await?;
             if let Some(response_sequence) = turn.node_repl_evidence_sequence {
                 self.state.lock().await.pending_node_repl_evidence_admission =
                     Some(PendingNodeReplEvidenceAdmission {
@@ -821,21 +841,29 @@ impl GuardianReviewSession {
                         response_sequence,
                     });
             }
-            let result = wait_for_guardian_review(self, &id, deadline, cancel, analytics).await;
+            let result = wait_for_guardian_review(
+                self,
+                &id,
+                deadline,
+                cancel,
+                analytics,
+                deny_threshold_basis_points,
+            )
+            .await;
             observation.finish(result.turn_completed);
             let budget = store.remove::<ExhaustedReviewBudget>();
             Ok(finish_budgeted_verdict(result, budget.as_deref()))
         }
         .await;
         store.remove::<super::PendingReviewRouting>();
+        store.remove::<ReviewResponseSelection>();
         let admitted = store.remove::<PendingReviewContext>().is_none();
-        let resample = store.remove::<codex_guardian_reviewer::DenialResample>();
         result.map(|turn| {
-            let turn = match resample {
-                Some(resample) => resample.finish(turn, &context.turn().session_telemetry),
-                None => turn,
-            };
-            (turn, admitted)
+            let telemetry = store
+                .get::<crate::guardian_review::ShadowReviewSession>()
+                .is_none()
+                .then_some(&context.turn().session_telemetry);
+            (selection.finish(turn, telemetry), admitted)
         })
     }
 

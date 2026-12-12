@@ -647,7 +647,6 @@ mod tests {
     use crate::runtime::ConfigState;
     use crate::runtime::NetworkProxyAuditMetadata;
     use crate::state::NetworkProxyConstraints;
-    use crate::state::build_config_state;
     use crate::state::network_proxy_state_for_policy;
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
@@ -684,7 +683,7 @@ mod tests {
             ..NetworkProxyConfig::default()
         };
         let config = network;
-        let state = build_config_state(
+        let state = ConfigState::new(
             config,
             NetworkProxyConstraints::default(),
             crate::Platform::native(),
@@ -841,7 +840,9 @@ mod tests {
             network.set_allowed_domains(vec!["example.com".to_string()]);
             network
         });
-        state.register_execution("token-baseline-allow", "local", "execution-baseline-allow");
+        state
+            .register_execution("token-baseline-allow", "local", "execution-baseline-allow")
+            .expect("unique token");
         let state = state
             .for_execution_token("token-baseline-allow")
             .expect("expected registered execution");
@@ -882,7 +883,9 @@ mod tests {
             network.set_denied_domains(vec!["blocked.com".to_string()]);
             network
         });
-        state.register_execution("token-baseline-deny", "local", "execution-baseline-deny");
+        state
+            .register_execution("token-baseline-deny", "local", "execution-baseline-deny")
+            .expect("unique token");
         let state = state
             .for_execution_token("token-baseline-deny")
             .expect("expected registered execution");

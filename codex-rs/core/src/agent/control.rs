@@ -1,3 +1,4 @@
+use crate::CodexThread;
 use crate::TurnInputRequest;
 use crate::TurnInputSubmission;
 use crate::TurnStartOptions;
@@ -80,8 +81,10 @@ mod legacy;
 mod mailbox;
 mod residency;
 pub use residency::ThreadEvictionOutcome;
+pub use residency::ThreadEvictionPolicy;
 mod resume;
 mod root_handoff;
+pub(crate) use root_handoff::guardian_mcp_handoff;
 mod runtime;
 mod runtime_context;
 mod sender_context;
@@ -147,6 +150,18 @@ impl LocalAgentControl {
     ) -> CodexResult<String> {
         let state = self.runtime.upgrade()?;
         let thread = state.get_thread(agent_id).await?;
+        self.send_input_to_thread(&thread, input, start_options)
+            .await
+    }
+
+    /// Send input to the selected runtime without resolving its thread ID again.
+    pub(crate) async fn send_input_to_thread(
+        &self,
+        thread: &Arc<CodexThread>,
+        input: Vec<ResolvedUserInput>,
+        start_options: TurnStartOptions,
+    ) -> CodexResult<String> {
+        let state = self.runtime.upgrade()?;
         let result = match thread
             .start_or_steer_resolved_turn(
                 TurnInputRequest::<ResolvedUserInput>::user_input(input).on_start(start_options),
@@ -167,7 +182,7 @@ impl LocalAgentControl {
             )),
             Err(err) => Err(err),
         };
-        self.handle_thread_request_result(agent_id, &state, result)
+        self.handle_thread_request_result(thread, &state, result)
             .await
     }
 
@@ -273,12 +288,12 @@ impl LocalAgentControl {
     ) -> CodexResult<String> {
         let terminal_result = context.kind == AgentCommunicationKind::Result;
         let publish = || {
-            MessageDelivery::publish(
-                context.sender_thread_id,
-                context.source_tool_call_id.clone(),
+            Some(MessageDelivery::publish(
+                &context,
                 state.extensions.message_lifecycle_contributors(),
-                terminal_result.then_some(&self.runtime.unconfirmed_results),
-            )
+                (terminal_result || context.kind == AgentCommunicationKind::ParentMessage)
+                    .then_some(&self.runtime.unconfirmed_results),
+            ))
         };
         let log_content = crate::agent_communication::send_log_content(&communication);
         let (thread, guard) = {
@@ -313,16 +328,14 @@ impl LocalAgentControl {
                 );
                 return Ok(submission_id);
             }
-            (
-                thread.cloned().ok_or(CodexErr::ThreadNotFound(agent_id))?,
-                guard,
-            )
+            let thread = thread.cloned().ok_or(CodexErr::ThreadNotFound(agent_id))?;
+            if guard.is_some() {
+                self.runtime.touch_v2_recipient(&thread);
+            }
+            (thread, guard)
         };
         let guard = match guard {
-            Some(guard) => {
-                self.runtime.touch_v2_recipient(&thread);
-                Some(guard)
-            }
+            Some(guard) => Some(guard),
             None => self.runtime.pin_v2_residency(&thread).await?,
         };
         let delivery = publish();
@@ -337,39 +350,54 @@ impl LocalAgentControl {
             },
         )
         .await;
-        self.handle_thread_request_result(agent_id, state, result)
+        self.handle_thread_request_result(&thread, state, result)
             .await
     }
 
     /// Interrupt the current task for an existing agent thread.
     pub(crate) async fn interrupt_agent(&self, agent_id: ThreadId, op: Op) -> CodexResult<String> {
         let state = self.runtime.upgrade()?;
-        self.handle_thread_request_result(
-            agent_id,
-            &state,
-            state
-                .send_op(
-                    agent_id, op, /*parent_turn_id*/ None, /*root_turn_id*/ None,
-                    /*message_delivery*/ None,
-                )
-                .await,
-        )
-        .await
+        let thread = state.get_thread(agent_id).await?;
+        self.interrupt_thread(&thread, op).await
     }
 
-    async fn handle_thread_request_result(
+    pub(crate) async fn interrupt_thread(
         &self,
-        agent_id: ThreadId,
-        state: &Arc<ThreadManagerState>,
-        result: CodexResult<String>,
+        thread: &Arc<CodexThread>,
+        op: Op,
     ) -> CodexResult<String> {
+        let state = self.runtime.upgrade()?;
+        let result = state
+            .send_pinned_op(
+                thread, op, /*parent_turn_id*/ None, /*root_turn_id*/ None,
+                /*residency_guard*/ None, /*message_delivery*/ None,
+            )
+            .await;
+        self.handle_thread_request_result(thread, &state, result)
+            .await
+    }
+
+    async fn handle_thread_request_result<T>(
+        &self,
+        thread: &Arc<CodexThread>,
+        state: &ThreadManagerState,
+        result: CodexResult<T>,
+    ) -> CodexResult<T> {
+        let agent_id = thread.session.thread_id;
         if result
             .as_ref()
             .is_err_and(|err| matches!(err.details(), CodexErrorDetails::InternalAgentDied))
         {
-            let _ = state.remove_thread(&agent_id).await;
-            self.forget_v2_residency(agent_id);
-            self.runtime.registry.release_spawned_thread(agent_id);
+            let _ = state.remove_thread_if_matches(&agent_id, thread).await;
+            let threads = state.threads.read().await;
+            if threads.get(&agent_id).is_none_or(|thread| {
+                !Arc::ptr_eq(
+                    &self.runtime.registry,
+                    &thread.session.services.local_agent_runtime.registry,
+                )
+            }) {
+                self.runtime.registry.release_spawned_thread(agent_id);
+            }
         }
         result
     }
@@ -521,9 +549,9 @@ impl LocalAgentControl {
             };
             let child_thread = state.get_thread(child_thread_id).await.ok();
             let child_uses_multi_agent_v2 = match child_thread.as_ref() {
-                Some(child_thread) => {
-                    child_thread.multi_agent_version() == Some(MultiAgentVersion::V2)
-                }
+                Some(child_thread) => child_thread
+                    .multi_agent_version()
+                    .is_some_and(MultiAgentVersion::uses_v2_runtime),
                 None => true,
             };
             if child_agent_path.is_some() && child_uses_multi_agent_v2 {
@@ -575,7 +603,7 @@ impl LocalAgentControl {
             {
                 MultiAgentVersion::Disabled => None,
                 MultiAgentVersion::V1 => Some(ContentItemNamespace::MultiAgentV1),
-                MultiAgentVersion::V2 => Some(
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => Some(
                     config
                         .multi_agent_v2
                         .tool_namespace

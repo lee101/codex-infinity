@@ -6,6 +6,7 @@
 //! in interaction priority order, then paint the surviving labels in reading order.
 
 use super::*;
+use crate::bottom_pane::PASTE_REVIEW_HINT;
 use crate::bottom_pane::footer::goal_status_indicator_line;
 use crate::bottom_pane::footer::mode_indicator_line;
 use crate::line_truncation::line_width;
@@ -250,6 +251,16 @@ pub(super) fn hint_area(area: Rect) -> Rect {
 
 impl ChatComposer {
     pub(super) fn passive_hints(&self, options: ComposerRenderOptions<'_>) -> Option<Hints> {
+        let mut hints = Hints::default();
+        if self.image_paste_is_current() && !options.footer.is_some_and(|f| f.is_interactive) {
+            let reminder = self
+                .footer
+                .image_submit_blocked
+                .then_some(PASTE_REVIEW_HINT);
+            let forms = reminder.into_iter().chain(["Paste pending."]);
+            hints.add(Action, forms.map(|text| text.dim().into()));
+            return Some(hints);
+        }
         let mode = self.footer_mode();
         if options.footer.is_some()
             || self.custom_footer_height().is_some()
@@ -260,7 +271,6 @@ impl ChatComposer {
         {
             return None;
         }
-        let mut hints = Hints::default();
         hints.add(Shell, self.shell_mode_footer_line());
         hints.add(Vim, self.vim_mode_indicator_span().map(Line::from));
         let can_navigate = self.has_focus && self.draft.input_enabled && !self.popup_active();
@@ -291,6 +301,7 @@ impl ChatComposer {
         if mode == FooterMode::ComposerHasDraft
             && can_type
             && self.is_task_running
+            && !self.persistent_turn
             && let Some(key) = self.footer.queue_key
         {
             hints.add(
@@ -307,7 +318,14 @@ impl ChatComposer {
             } else {
                 SideNav
             };
-            hints.add(kind, [side_conversation_context_line(label)]);
+            let forms = std::iter::once(side_conversation_context_line(label));
+            let forms = forms.chain(
+                label
+                    .split(" · ")
+                    .find(|part| *part == crate::dot::reactions::LATEST_HINT)
+                    .map(side_conversation_context_line),
+            );
+            hints.add(kind, forms);
         }
         if !self.footer.status_line_enabled
             && let Some(agent) = &self.footer.active_agent_label

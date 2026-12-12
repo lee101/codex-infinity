@@ -213,7 +213,10 @@ async fn next_step_waits_for_environment_publication_before_capturing() {
     assert_eq!(
         (
             step.settings.model_info.slug.as_str(),
-            step.environments.primary().map(TurnEnvironment::cwd),
+            step.environments
+                .resolve_env(/*target*/ None)
+                .ok()
+                .map(TurnEnvironment::cwd),
             step.inherited_environments.all_selections(),
         ),
         ("next-step-model", Some(&next_cwd), selections),
@@ -685,7 +688,7 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
     lookup.wait_until_blocked().await;
     let refresh = session
         .mcp_refresh
-        .acquire()
+        .acquire("test")
         .await
         .expect("MCP refresh lock");
     session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
@@ -1338,6 +1341,7 @@ fn parent_review_messages(model: &mut ModelInfo) -> &mut AutoReviewMessages {
         .expect("model messages")
         .auto_review
         .get_or_insert(AutoReviewMessages {
+            deny_threshold_basis_points: None,
             policy: None,
             policy_template: None,
             node_repl_policy: None,

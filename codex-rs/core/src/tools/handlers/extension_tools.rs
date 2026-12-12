@@ -22,6 +22,7 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
+use crate::tools::is_goal_tool;
 use crate::tools::lifecycle::extension_tool_call_source;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -59,9 +60,13 @@ impl ToolExecutor<ToolInvocation> for ExtensionToolAdapter {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let step = &invocation.step_context;
+            let default = step.environments.resolve_env(/*target*/ None).ok();
             let selected: Vec<_> = match &invocation.environments {
                 ToolEnvironments::Arguments(environments) => {
                     environments.iter().map(|(_, env)| env.as_ref()).collect()
+                }
+                ToolEnvironments::All if self.0.uses_only_default_environment() => {
+                    default.into_iter().collect()
                 }
                 _ => step.environments.turn_environments().collect(),
             };
@@ -72,11 +77,13 @@ impl ToolExecutor<ToolInvocation> for ExtensionToolAdapter {
             let environments = accessors
                 .iter()
                 .map(|(environment, fs)| {
-                    ToolEnvironment::new(
+                    let mut target = ToolEnvironment::new(
                         environment.selection.environment_id.clone(),
                         environment.cwd().clone(),
                         fs,
-                    )
+                    );
+                    target.is_default = default.is_some();
+                    target
                 })
                 .collect();
             self.0
@@ -101,13 +108,7 @@ impl CoreToolRuntime for ExtensionToolAdapter {
                 let env = invocation
                     .step_context
                     .environments
-                    .turn_environments()
-                    .find(|env| env.selection.environment_id == id)
-                    .ok_or_else(|| {
-                        codex_tools::FunctionCallError::RespondToModel(format!(
-                            "unknown or unavailable environment ID: {id}"
-                        ))
-                    })?;
+                    .resolve_env(id.as_deref())?;
                 Ok((field, Arc::new(env.clone())))
             })
             .collect::<Result<_, _>>()
@@ -116,12 +117,6 @@ impl CoreToolRuntime for ExtensionToolAdapter {
 
     fn is_builtin_control_tool(&self) -> bool {
         let tool_name = self.0.tool_name();
-        if tool_name.is_default_namespace() {
-            return matches!(
-                tool_name.name.as_str(),
-                "get_goal" | "create_goal" | "update_goal"
-            );
-        }
         matches!(
             (tool_name.namespace.as_deref(), tool_name.name.as_str()),
             (
@@ -135,7 +130,25 @@ impl CoreToolRuntime for ExtensionToolAdapter {
                 Some("history"),
                 "list_windows" | "list_items" | "read_item" | "search_contents"
             )
-        )
+        ) || is_goal_tool(&tool_name)
+    }
+
+    fn with_updated_hook_input(
+        &self,
+        invocation: &ToolInvocation,
+        updated_input: serde_json::Value,
+    ) -> Result<ToolPayload, codex_tools::FunctionCallError> {
+        let payload =
+            crate::tools::registry::with_updated_function_input(invocation, updated_input)?;
+        // A hook can't add targets after Core has already selected the filesystems.
+        if matches!(invocation.environments, ToolEnvironments::All)
+            && !self.0.environment_arguments(&payload)?.is_empty()
+        {
+            return Err(codex_tools::FunctionCallError::RespondToModel(
+                "hook input rewrite cannot add environment selectors".into(),
+            ));
+        }
+        Ok(payload)
     }
 
     fn matches_kind(&self, payload: &ToolPayload) -> bool {
@@ -404,7 +417,11 @@ mod tests {
     #[tokio::test]
     async fn exposes_generic_hook_payloads() {
         let handler = ExtensionToolAdapter::new(Arc::new(StubExtensionExecutor));
-        let (session, turn) = crate::session::tests::make_session_and_context().await;
+        let (session, turn) =
+            crate::session::tests::make_session_and_context_with_post_tool_use_hook(
+                "^extension_echo$",
+            )
+            .await;
         let turn = Arc::new(turn);
         let invocation = ToolInvocation {
             session: session.into(),
@@ -436,6 +453,7 @@ mod tests {
                 tool_cwd: None,
                 tool_name: HookToolName::new("extension_echo"),
                 tool_use_id: "call-extension".to_string(),
+                parent_tool_use_id: None,
                 tool_input: json!({ "message": "hello" }),
                 tool_response: json!({ "ok": true }),
             })

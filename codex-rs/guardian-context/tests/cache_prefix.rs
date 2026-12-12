@@ -59,6 +59,7 @@ impl SectionHistory for History<'_> {
     fn audio_transcripts_for<'a>(
         &'a self,
         item: &'a ResponseItem,
+        _metadata: Option<&'a codex_history::CodexHarnessMetadata>,
     ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
         Box::new(self.audio.iter().filter_map(move |(source, transcript)| {
             std::ptr::eq(*source, item).then_some(*transcript)
@@ -151,6 +152,7 @@ fn changing_retained_context_and_attestations_preserves_history_before_the_curre
                 paths: vec![format!("/skills/skill-{generation}/SKILL.md")],
             };
             let action = PlannedAction {
+                arguments_truncated: false,
                 tool_descriptions: None,
                 kind: PlannedActionKind::Command {
                     json: format!(r#"{{"tool":"inspect","path":"file-{generation}"}}"#),
@@ -306,7 +308,7 @@ fn elastic_verified_answers_preserve_question_answer_identity() {
                 (ElasticSection::TrustedUserAnswers, limits),
                 (
                     ElasticSection::TranscriptMessages,
-                    // The other section defaults total 9,100 tokens; minimums must sum to 128K.
+                    // Exercise the cache prefix with reservations at the nominal budget.
                     ElasticSectionLimits::new(
                         /*min_total_section_tokens*/ 118_900 - 2 * entry_tokens,
                         /*max_section_entry_tokens*/ 5_000,
@@ -426,7 +428,7 @@ fn completed_audio_uses_its_own_budget_and_preserves_the_delta_cursor() {
             &tool_result,
             AudioTranscript::ToolOutput {
                 call_id,
-                text: &long_transcript,
+                text: Some(&long_transcript),
             },
         ),
     ];

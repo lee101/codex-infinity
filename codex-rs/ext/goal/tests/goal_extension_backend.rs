@@ -107,6 +107,7 @@ async fn installed_goal_tools_apply_maximum_token_budget() -> anyhow::Result<()>
     let harness = GoalExtensionHarness::new(runtime.clone(), thread_id).await?;
     harness.thread_store.insert(GoalExtensionConfig {
         enabled: true,
+        deferred: false,
         max_goal_token_budget: Some(100),
     });
     let tools = harness.tools();
@@ -1664,6 +1665,7 @@ async fn installed_tools_with_start(
         goal_service,
         |_| GoalExtensionConfig {
             enabled: true,
+            deferred: false,
             max_goal_token_budget: None,
         },
     );
@@ -1688,7 +1690,9 @@ async fn installed_tools_with_start(
     registry
         .tool_contributors()
         .iter()
-        .flat_map(|contributor| contributor.tools(&session_store, &thread_store))
+        .flat_map(|contributor| {
+            contributor.tools_for_step(&session_store, &thread_store, &ExtensionData::new("step"))
+        })
         .collect()
 }
 
@@ -1721,6 +1725,7 @@ impl GoalExtensionHarness {
             Arc::clone(&goal_service),
             |_| GoalExtensionConfig {
                 enabled: true,
+                deferred: false,
                 max_goal_token_budget: None,
             },
         );
@@ -1795,10 +1800,13 @@ impl GoalExtensionHarness {
     }
 
     fn tools(&self) -> Vec<Arc<dyn ToolExecutor>> {
+        let step_store = ExtensionData::new("step");
         self.registry
             .tool_contributors()
             .iter()
-            .flat_map(|contributor| contributor.tools(&self.session_store, &self.thread_store))
+            .flat_map(|contributor| {
+                contributor.tools_for_step(&self.session_store, &self.thread_store, &step_store)
+            })
             .collect()
     }
 
@@ -1951,7 +1959,7 @@ impl GoalExtensionHarness {
 fn tool_by_name<'a>(tools: &'a [Arc<dyn ToolExecutor>], name: &str) -> &'a Arc<dyn ToolExecutor> {
     tools
         .iter()
-        .find(|tool| tool.tool_name().namespace.is_none() && tool.tool_name().name == name)
+        .find(|tool| tool.tool_name() == codex_extension_api::ToolName::namespaced("goals", name))
         .expect("requested goal tool should exist")
 }
 
@@ -1959,7 +1967,7 @@ fn tool_call(tool_name: &str, call_id: &str, arguments: serde_json::Value) -> To
     ToolCall {
         turn_id: "turn-1".to_string(),
         call_id: call_id.to_string(),
-        tool_name: codex_extension_api::ToolName::plain(tool_name),
+        tool_name: codex_extension_api::ToolName::namespaced("goals", tool_name),
         model: "gpt-test".to_string(),
         codex_turn_metadata: None,
         truncation_policy: TruncationPolicy::Bytes(1024),

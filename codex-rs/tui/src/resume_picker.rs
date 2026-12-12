@@ -19,6 +19,7 @@ use crate::legacy_core::config::Config;
 use crate::legacy_core::config::edit::ConfigEditsBuilder;
 use crate::markdown_render::render_streaming_markdown_lines_with_width_and_cwd as render_assistant;
 use crate::pager_overlay::Overlay;
+use crate::pager_overlay::TranscriptOverlay;
 use crate::status::format_directory_display;
 use crate::style::footer_hint_label_style;
 use crate::style::readable_color_on;
@@ -128,7 +129,7 @@ impl SessionTarget {
     pub(crate) fn ensure_backend(&self, backend_id: crate::backend_id::BackendId) -> Result<()> {
         color_eyre::eyre::ensure!(
             self.backend_id == backend_id,
-            "This session belongs to a different backend. Open the session picker again."
+            crate::backend_id::FOREIGN_SESSION
         );
         Ok(())
     }
@@ -806,6 +807,10 @@ async fn run_session_picker_event_loop(
     loop {
         tokio::select! {
             Some(ev) = tui_events.next() => {
+                #[cfg(unix)]
+                if let Some(message) = alt.tui.event_broker.take_suspend_timeout_message() {
+                    state.inline_error = Some(message.into());
+                }
                 alt.tui.clipboard.poll();
                 let screen_size = alt.tui.screen_size_for_event(&ev)?;
                 if alt.tui.dismiss_shortcut_on_input(&ev, &mut state.chord_matcher) { continue; }
@@ -1245,7 +1250,7 @@ async fn load_app_server_page(
     params: ThreadListParams,
 ) -> std::io::Result<PickerPage> {
     let response = app_server
-        .thread_list(params)
+        .discover_threads(params)
         .await
         .map_err(std::io::Error::other)?;
     let num_scanned_files = response.data.len();
@@ -1429,45 +1434,47 @@ impl PickerState {
         use crate::keymap::KeymapContext;
         use crate::keymap::KeymapContextSet;
 
-        let mut contexts = KeymapContextSet::new(if self.overlay.is_some() {
+        let transcript = self.overlay.as_ref().and_then(Overlay::input_transcript);
+        let searching = transcript.is_some_and(TranscriptOverlay::is_search_editing);
+        let selecting = !searching && transcript.is_some_and(TranscriptOverlay::is_select_mode);
+        let mut contexts = KeymapContextSet::new(if searching {
+            KeymapContext::Editor
+        } else if self.overlay.is_some() {
             KeymapContext::Pager
         } else {
             KeymapContext::List
         });
-        if let Some(Overlay::Transcript(overlay)) = &self.overlay {
-            if overlay.is_search_editing() {
-                contexts = KeymapContextSet::new(KeymapContext::Editor);
-            }
-            let selecting = overlay.is_select_mode() && !overlay.is_search_editing();
-            if selecting {
-                contexts = contexts.with_transcript_select();
-            }
-            if overlay.owns_interaction_key(key) {
-                let markdown_chord = selecting
-                    && match self
-                        .chord_matcher
-                        .clone()
-                        .advance(key, &self.keymap.chords, contexts)
-                    {
-                        KeyChordMatch::Completed(key) => {
-                            self.keymap.pager.mark_markdown.is_pressed(key)
-                        }
-                        KeyChordMatch::Pending(prefix) => {
-                            self.keymap.chords.bindings.iter().any(|binding| {
-                                binding.action.action == "mark_markdown"
-                                    && binding.chord.prefix == prefix
-                            })
-                        }
-                        KeyChordMatch::PassThrough
-                        | KeyChordMatch::Cancelled
-                        | KeyChordMatch::Ignored => false,
-                    };
-                if !markdown_chord {
-                    if self.chord_matcher.cancel() {
-                        self.requester.schedule_frame();
+        if selecting {
+            contexts = contexts.with_transcript_select();
+        }
+        let key = self
+            .keymap
+            .resolve_layout(key, &self.chord_matcher, || contexts);
+        if transcript.is_some_and(|view| view.owns_interaction_key(key)) {
+            let markdown_chord = selecting
+                && match self
+                    .chord_matcher
+                    .clone()
+                    .advance(key, &self.keymap.chords, contexts)
+                {
+                    KeyChordMatch::Completed(key) => {
+                        self.keymap.pager.mark_markdown.is_pressed(key)
                     }
-                    return Some(key);
+                    KeyChordMatch::Pending(prefix) => {
+                        self.keymap.chords.bindings.iter().any(|binding| {
+                            binding.action.action == "mark_markdown"
+                                && binding.chord.prefix == prefix
+                        })
+                    }
+                    KeyChordMatch::PassThrough
+                    | KeyChordMatch::Cancelled
+                    | KeyChordMatch::Ignored => false,
+                };
+            if !markdown_chord {
+                if self.chord_matcher.cancel() {
+                    self.requester.schedule_frame();
                 }
+                return Some(key);
             }
         }
         let was_pending = self.chord_matcher.is_pending();
@@ -4250,6 +4257,65 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::tempdir;
 
+    #[tokio::test]
+    async fn cloud_picker_pages_send_desktop_originators() {
+        use codex_app_server_client::AppServerClient;
+        use codex_app_server_client::CloudClient;
+        use codex_app_server_client::CloudOperation;
+        use codex_app_server_protocol::ClientRequest;
+        use serde_json::json;
+
+        let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 1);
+        let mut session = AppServerSession::new(
+            BackendId::new(),
+            AppServerClient::Cloud(client),
+            crate::ThreadParamsMode::Cloud,
+        );
+        for (cursor, status) in [
+            (None, SessionStatus::Active),
+            (Some("next"), SessionStatus::Archived),
+        ] {
+            let params = thread_list_params(
+                cursor.map(str::to_string),
+                /*cwd_filter*/ None,
+                status,
+                ProviderFilter::All,
+                ThreadSortKey::UpdatedAt,
+                /*include_non_interactive*/ false,
+                /*use_state_db_only*/ false,
+            );
+            let expected = ThreadListParams {
+                originators: Some(vec![
+                    "codex_cloud".to_string(),
+                    "codex_work_cca".to_string(),
+                ]),
+                ..params.clone()
+            };
+            let serve_page = async {
+                let command =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), commands.recv())
+                        .await
+                        .expect("cloud picker page timed out")
+                        .expect("cloud picker request channel closed");
+                let CloudOperation::Request(request) = command.operation else {
+                    panic!("expected a Cloud request");
+                };
+                let ClientRequest::ThreadList { params, .. } = *request else {
+                    panic!("expected thread/list");
+                };
+                assert_eq!(params, expected);
+                command
+                    .response
+                    .send(Ok(Ok(json!({"data": [], "nextCursor": "next"}))))
+                    .unwrap();
+            };
+            let (page, ()) = tokio::join!(load_app_server_page(&mut session, params), serve_page);
+            assert!(
+                matches!(page.unwrap().next_cursor, Some(PageCursor::AppServer(cursor)) if cursor == "next")
+            );
+        }
+    }
+
     pub(super) fn page(
         rows: Vec<Row>,
         next_cursor: Option<&str>,
@@ -5288,6 +5354,16 @@ mod tests {
 
         let snapshot = terminal.backend().to_string();
         assert_snapshot!("resume_picker_search_error", snapshot);
+
+        #[cfg(unix)]
+        {
+            state.inline_error = Some(crate::tui::EventBroker::SUSPEND_TIMEOUT_MESSAGE.into());
+            let mut frame = terminal.get_frame();
+            let line = search_line(&state, frame.area().width);
+            frame.render_widget_ref(&line, frame.area());
+            terminal.flush().expect("flush");
+            assert_snapshot!(terminal.backend().to_string(), @"Press Ctrl+Z to retry. Timed out waiting for terminal color reports.");
+        }
     }
 
     #[test]
@@ -7817,6 +7893,7 @@ session_picker_view = "dense"
             name: None,
             turns: vec![codex_app_server_protocol::Turn {
                 id: String::from("turn-1"),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![
@@ -7921,6 +7998,7 @@ session_picker_view = "dense"
             name: None,
             turns: vec![codex_app_server_protocol::Turn {
                 id: String::from("turn-1"),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(ThreadItemPayload::Reasoning {
@@ -8002,6 +8080,7 @@ session_picker_view = "dense"
             name: None,
             turns: vec![codex_app_server_protocol::Turn {
                 id: String::from("turn-1"),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(ThreadItemPayload::Reasoning {

@@ -186,7 +186,7 @@ fn paste_burst_expired_before_tab_still_queues() {
 fn paste_burst_modified_queue_binding_still_dispatches() {
     let (mut composer, _rx) = new_test_composer();
     composer.set_task_running(/*running*/ true);
-    composer.queue_keys = vec![key_hint::ctrl(KeyCode::Char('q'))];
+    composer.keymap.composer.queue = vec![key_hint::ctrl(KeyCode::Char('q'))];
     composer.handle_input_basic_with_time(KeyEvent::from(KeyCode::Char('x')), Instant::now());
 
     let (result, _) =
@@ -226,12 +226,115 @@ fn pasting_filepath_attaches_image() {
     assert_eq!(std::fs::read(attachment).unwrap(), expected);
     let next = composer
         .app_event_tx
-        .new_scope(composer.app_event_tx.app_event_tx.clone());
+        .new_scope(composer.app_event_tx.channel());
     drop(composer);
     assert_eq!(std::fs::read(attachment).unwrap(), expected);
     next.pasted_images.clear();
     assert!(!attachment.exists());
     assert_eq!(std::fs::read(tmp_path).unwrap(), b"changed");
+}
+
+#[test]
+fn pasting_relative_image_paths_preserves_shell_escaping() {
+    let tmp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let prefix = tmp.path().file_name().unwrap().to_str().unwrap();
+    for (name, color) in [
+        ("plain.png", [1u8, 2, 3, 255]),
+        ("O'Brien.png", [4, 5, 6, 255]),
+        ("O'Brien image.png", [7, 8, 9, 255]),
+        ("O\\'Brien.png", [10, 11, 12, 255]),
+        ("'plain'.png", [13, 14, 15, 255]),
+        ("Photo of O'Brien.png", [16, 17, 18, 255]),
+        ("Photo\\ of\\ O\\'Brien.png", [19, 20, 21, 255]),
+        #[cfg(unix)]
+        ("Photo of 12\".png", [22, 23, 24, 255]),
+        #[cfg(unix)]
+        ("Photo\\ of\\ 12\\\".png", [25, 26, 27, 255]),
+    ] {
+        let path = tmp.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        ImageBuffer::from_pixel(3, 2, Rgba(color))
+            .save(path)
+            .unwrap();
+    }
+
+    for (pasted, expected) in [
+        ("plain.png", "plain.png"),
+        ("O'Brien.png", "O'Brien.png"),
+        ("O'Brien image.png", "O'Brien image.png"),
+        ("\"O'Brien image.png\"", "O'Brien image.png"),
+        ("'O'\\''Brien image.png'", "O'Brien image.png"),
+        ("O\\'Brien.png", "O'Brien.png"),
+        ("'plain'.png", "plain.png"),
+        ("Photo of O'Brien.png", "Photo of O'Brien.png"),
+        ("\"Photo of O'Brien.png\"", "Photo of O'Brien.png"),
+        ("'Photo of O'\\''Brien.png'", "Photo of O'Brien.png"),
+        ("Photo\\ of\\ O\\'Brien.png", "Photo of O'Brien.png"),
+        #[cfg(unix)]
+        ("Photo of 12\".png", "Photo of 12\".png"),
+        #[cfg(unix)]
+        ("'Photo of 12\".png'", "Photo of 12\".png"),
+        #[cfg(unix)]
+        ("Photo\\ of\\ 12\\\".png", "Photo of 12\".png"),
+    ] {
+        let (mut composer, _rx) = new_test_composer();
+        composer.handle_paste(format!("{prefix}/{pasted}"));
+
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(composer.current_text().trim_end(), @"[Image #1]");
+        }
+        let images = composer.take_recent_submission_images();
+        let [attachment] = images.as_slice() else {
+            panic!("expected one attachment for {pasted}");
+        };
+        assert_eq!(
+            std::fs::read(attachment).unwrap(),
+            std::fs::read(tmp.path().join(expected)).unwrap(),
+            "{pasted}"
+        );
+    }
+}
+
+#[test]
+fn pasting_invalid_image_paths_keeps_the_exact_text() {
+    let tmp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let prefix = tmp.path().file_name().unwrap().to_str().unwrap();
+    for name in ["plain.png", "plain.png plain.png"] {
+        ImageBuffer::from_pixel(3, 2, Rgba([1u8, 2, 3, 255]))
+            .save(tmp.path().join(name))
+            .unwrap();
+    }
+    for name in [
+        "O'Brien.txt",
+        "O'Broken.png",
+        "Photo of O'Brien.txt",
+        "Photo of O'Broken.png",
+    ] {
+        std::fs::write(tmp.path().join(name), b"not an image").unwrap();
+    }
+
+    for pasted in [
+        format!("{prefix}/plain.png plain.png"),
+        format!("{prefix}/plain.png {prefix}/plain.png"),
+        format!("{prefix}/plain.png '{prefix}/missing.png"),
+        format!("{prefix}/plain.png {prefix}/plain.png '{prefix}/missing.png"),
+        format!("'{prefix}/plain.png"),
+        format!("{prefix}/O'Missing.png"),
+        format!("{prefix}/O'Brien.txt"),
+        format!("{prefix}/O'Broken.png"),
+        format!("{prefix}/Photo of O'Missing.png"),
+        format!("{prefix}/Photo of O'Brien.txt"),
+        format!("{prefix}/Photo of O'Broken.png"),
+    ] {
+        let (mut composer, _rx) = new_test_composer();
+        composer.handle_paste(pasted.clone());
+
+        assert_eq!(composer.current_text(), pasted);
+        assert_eq!(
+            composer.take_recent_submission_images(),
+            Vec::<PathBuf>::new()
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -271,4 +374,43 @@ fn oversized_pasted_image_reports_error_without_copying() {
         .collect::<Vec<_>>()
         .join("\n");
     insta::assert_snapshot!("oversized_pasted_image_error", message);
+}
+
+/// Behavior: fast "paste-like" ASCII input should buffer and then flush as a single paste. If
+/// the payload is small, it should insert directly (no placeholder).
+#[test]
+fn burst_paste_fast_small_buffers_and_flushes_on_stop() {
+    let (mut composer, _rx) = new_test_composer();
+
+    let count = 32;
+    let mut now = Instant::now();
+    let step = Duration::from_millis(/*millis*/ 1);
+    for _ in 0..count {
+        let _ = composer.handle_input_basic_with_time(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            now,
+        );
+        assert!(
+            composer.is_in_paste_burst(),
+            "expected active paste burst during fast typing"
+        );
+        assert!(
+            composer.draft.textarea.text().is_empty(),
+            "text should not appear during burst"
+        );
+        now += step;
+    }
+
+    assert!(
+        composer.draft.textarea.text().is_empty(),
+        "text should remain empty until flush"
+    );
+    let flush_time = now + PasteBurst::recommended_active_flush_delay() + step;
+    let flushed = composer.handle_paste_burst_flush(flush_time);
+    assert!(flushed, "expected buffered text to flush after stop");
+    assert_eq!(composer.draft.textarea.text(), "a".repeat(count));
+    assert!(
+        composer.draft.pending_pastes.is_empty(),
+        "no placeholder for small burst"
+    );
 }

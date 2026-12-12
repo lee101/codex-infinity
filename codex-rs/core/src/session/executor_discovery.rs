@@ -19,6 +19,10 @@ use std::time::Duration;
 
 const DISCOVERY_PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Skips executor inventories and capability-root discovery for a thread.
+/// Insert into `StartThreadOptions::thread_extension_init` before starting the thread.
+pub(crate) struct SkipExecutorCapabilityDiscovery;
+
 #[derive(Default)]
 pub(crate) struct ExecutorDiscovery {
     cache: ExecutorCapabilityDiscoveryV2Cache,
@@ -76,24 +80,32 @@ impl ExecutorDiscovery {
 
 impl Session {
     pub(crate) fn invalidate_executor_discovery(&self) {
-        self.services
-            .thread_extension_data
-            .get_or_init(ExecutorDiscovery::default)
-            .cache
-            .invalidate();
+        if !self.skip_executor_capability_discovery {
+            self.services
+                .thread_extension_data
+                .get_or_init(ExecutorDiscovery::default)
+                .cache
+                .invalidate();
+        }
         self.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
     }
 
     /// Acquires V2 inventories and reports changes without scheduling an MCP refresh.
+    #[tracing::instrument(
+        name = "capability_roots.snapshot_for_step_v2",
+        skip_all,
+        fields(for_skills = skill_turn.is_some())
+    )]
     pub(super) async fn executor_capability_discovery_for_step_v2(
         &self,
         config: &Config,
         environments: &TurnEnvironmentSnapshot,
         skill_turn: Option<&TurnContext>,
     ) -> (Option<Vec<ExecutorCapabilityDiscoveryV2Snapshot>>, bool) {
-        if !config
-            .features
-            .enabled(Feature::ExecutorCapabilityDiscoveryV2)
+        if self.skip_executor_capability_discovery
+            || !config
+                .features
+                .enabled(Feature::ExecutorCapabilityDiscoveryV2)
         {
             return (None, false);
         }

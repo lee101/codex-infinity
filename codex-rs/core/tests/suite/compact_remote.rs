@@ -629,10 +629,6 @@ async fn provider_automatic_compaction_uses_v2_responses_endpoint(
                     config.model_reasoning_summary = Some(ReasoningSummary::Detailed);
                     config
                         .features
-                        .enable(Feature::IncrementalToolsLegacyGcp)
-                        .expect("enable incremental tools on Vertex");
-                    config
-                        .features
                         .enable(Feature::RemoteCompactionV2)
                         .expect("test config should allow feature update");
                 }),
@@ -763,8 +759,10 @@ async fn provider_automatic_compaction_uses_v2_responses_endpoint(
             for request in &response_requests {
                 assert_eq!(request.body_json()["reasoning"].get("summary"), None);
                 assert_eq!(
-                    request.header("x-openai-internal-codex-responses-lite"),
-                    None
+                    request
+                        .header("x-openai-internal-codex-responses-lite")
+                        .as_deref(),
+                    Some("true")
                 );
                 assert!(!request.inputs_of_type("additional_tools").is_empty());
             }
@@ -990,6 +988,13 @@ async fn remote_compact_v2_budgets_persisted_file_audio_atomically(
     let builder = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(|config| {
+            // This scenario isolates the retained token budget from the Responses byte limit.
+            config.model_provider.name = "Test compaction provider".into();
+            config
+                .model_provider
+                .capabilities
+                .get_or_insert_default()
+                .remote_compaction = Some(codex_model_provider_info::RemoteCompactionSupport::V2);
             config
                 .features
                 .set_enabled(Feature::CompactionImageBudget, /*enabled*/ false)
@@ -1517,7 +1522,7 @@ async fn remote_compact_v2_retries_failures_with_stream_retry_budget() -> Result
             .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
             .with_config(|config| {
                 config.model_provider.request_max_retries = Some(0);
-                config.model_provider.stream_max_retries = Some(2);
+                config.model_provider.stream_max_retries = Some(3);
             }),
     )
     .await?;
@@ -1530,7 +1535,10 @@ async fn remote_compact_v2_retries_failures_with_stream_retry_budget() -> Result
                 responses::ev_assistant_message("m1", "FIRST_REMOTE_REPLY"),
                 responses::ev_completed("resp-1"),
             ])),
-            ResponseTemplate::new(500).set_body_string("first compact open failed"),
+            responses::sse_response(responses::sse(vec![responses::ev_response_created(
+                "interrupted",
+            )])),
+            ResponseTemplate::new(500).set_body_string("compact open failed"),
             responses::sse_response(responses::sse(vec![serde_json::json!({
                 "type": "response.output_item.done",
                 "item": {
@@ -1577,11 +1585,11 @@ async fn remote_compact_v2_retries_failures_with_stream_retry_budget() -> Result
 
     let response_requests = responses_mock.requests();
     assert_eq!(
-        5,
+        6,
         response_requests.len(),
-        "expected initial turn, failed open, failed stream, compact retry, and follow-up turn"
+        "expected initial turn, three failed attempts, successful compact, and follow-up turn"
     );
-    for compact_request in &response_requests[1..=3] {
+    for compact_request in &response_requests[1..=4] {
         assert_eq!("/v1/responses", compact_request.path());
         let compact_metadata: Value = serde_json::from_str(
             &compact_request
@@ -1986,7 +1994,7 @@ async fn remote_mid_turn_compact_v2_sends_turn_state_over_websocket() -> Result<
         .with_config(|config| {
             config.model_auto_compact_token_limit = Some(200);
         });
-    let test = builder.build_with_websocket_server(&server).await?;
+    let test = builder.build_with_prewarmed_websocket(&server).await?;
 
     // Phase 1: startup prewarm stays empty, then WebSocket sampling mints state and schedules
     // inline v2 compaction.

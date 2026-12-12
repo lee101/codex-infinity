@@ -34,6 +34,17 @@ pub(super) enum SidebarContent {
     Subagents,
 }
 
+impl SidebarContent {
+    pub(super) fn tab(self) -> Option<SidebarTab> {
+        match self {
+            Self::Chooser => None,
+            Self::Chat(id) => Some(SidebarTab::Chat(id)),
+            Self::Document(id) => Some(SidebarTab::Document(id)),
+            Self::Subagents => Some(SidebarTab::Subagents),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PaneFocus {
     Main,
@@ -111,6 +122,7 @@ pub(super) struct SidebarPane {
     pub(super) closing_chats: HashMap<ThreadId, JoinHandle<()>>,
     // Visit order is independent of the order in which tabs appear.
     visits: Vec<SidebarTab>,
+    pub(super) link_history: Vec<super::sidebar_visibility::LinkOrigin>,
     pub(super) choice: usize,
     pub(super) chooser_scroll: ChooserScroll,
     pub(super) showing_file_path: bool,
@@ -170,6 +182,14 @@ impl SidebarPane {
     }
 
     pub(super) fn show(&mut self, content: SidebarContent, focus: PaneFocus) {
+        if self.content != content {
+            self.link_history.clear();
+        }
+        self.restore_content(content, focus);
+    }
+
+    /// Display an existing surface without discarding earlier link origins.
+    pub(super) fn restore_content(&mut self, content: SidebarContent, focus: PaneFocus) {
         let resume_chooser = self.hidden && self.content == SidebarContent::Chooser;
         self.hidden = false;
         if self.content != content {
@@ -374,6 +394,10 @@ impl SidebarPane {
             .find(|tab| Some(*tab) != excluding)
     }
 
+    pub(super) fn has_content(&self, content: SidebarContent) -> bool {
+        content.tab().is_none_or(|tab| self.tabs.contains(&tab))
+    }
+
     pub(super) fn adjacent_tab(&self, step: isize) -> Option<SidebarTab> {
         let Some(selected) = self.recent_tab(/*excluding*/ None) else {
             return if step < 0 {
@@ -474,10 +498,7 @@ impl SidebarPane {
         self.visits.retain(|other| *other != tab);
         self.tabs_revision += 1;
         if is_diff && self.content == SidebarContent::Document(id) {
-            self.content = SidebarContent::Chooser;
-            self.focus = None;
-            self.hidden = false;
-            self.motion = PaneMotion::default();
+            self.dismiss(/*hidden_content*/ None);
         }
     }
 
@@ -555,6 +576,7 @@ impl SidebarPane {
     }
 
     pub(super) fn hide(&mut self) {
+        self.link_history.clear();
         self.hidden |= self.focus.is_some();
         self.cancel_hidden_document_primary(/*visible*/ false);
         self.focus_document_request = None;
@@ -565,6 +587,14 @@ impl SidebarPane {
             files.scan = None;
         }
         self.focus = None;
+    }
+
+    /// A closed tab cannot paint the slide-out frames. Keep a hidden tab available for Restore.
+    pub(super) fn dismiss(&mut self, hidden_content: Option<SidebarContent>) {
+        self.hide();
+        self.content = hidden_content.unwrap_or_default();
+        self.hidden = hidden_content.is_some();
+        self.motion = PaneMotion::default();
     }
 
     pub(super) fn remove_chat(&mut self, id: ThreadId, storage: SideChatStorage) {
@@ -653,7 +683,7 @@ impl App {
         let backend_id = server.backend_id();
         let displayed_parent = displayed.then(|| self.sidebar_parent()).flatten();
         let mut restart = None;
-        for (parent, pane) in &mut self.sidebars {
+        for (parent, pane) in &mut self.threads.sidebars {
             if let Some(cycle) = pane.invalidate_discovery(Some(backend_id))
                 && *parent == displayed_parent
                 && (cycle || pane.visible_content() == Some(SidebarContent::Chooser))
@@ -683,7 +713,7 @@ impl App {
         let area = (self.sidebar_parent() == Some(parent))
             .then(|| self.chooser_area(tui))
             .flatten();
-        let Some(pane) = self.sidebars.get_mut(&Some(parent)) else {
+        let Some(pane) = self.threads.sidebars.get_mut(&Some(parent)) else {
             return;
         };
         let ids = area.map_or_else(Vec::new, |area| {
@@ -721,6 +751,7 @@ impl App {
             _ => return,
         };
         let Some(chat) = self
+            .threads
             .sidebars
             .values_mut()
             .find_map(|pane| pane.choices.iter_mut().find(|chat| chat.id == id))
@@ -741,7 +772,7 @@ impl App {
     }
 
     fn side_creation_pending(&self, owner: crate::backend_id::BackendId) -> bool {
-        self.sidebars.values().any(|pane| {
+        self.threads.sidebars.values().any(|pane| {
             pane.creation
                 .as_ref()
                 .is_some_and(|creation| creation.owner == owner && creation.request().is_some())
@@ -753,7 +784,6 @@ impl App {
     pub(super) fn defer_side_startup_notification(
         &self,
         event: &crate::app_server_session::AppServerSessionEvent,
-        displayed: crate::backend_id::BackendId,
     ) -> bool {
         use codex_app_server_client::AppServerEvent;
         use codex_app_server_protocol::ServerNotification;
@@ -769,27 +799,27 @@ impl App {
         };
         id.and_then(|id| ThreadId::from_string(id).ok())
             .is_some_and(|id| {
-                (event.backend_id != displayed || !self.owns_thread_for_routing(id))
+                (event.backend_id != self.selected_backend_id()
+                    || !self.owns_thread_for_routing(id))
                     && self.side_creation_pending(event.backend_id)
             })
     }
 
     pub(super) fn sidebar_parent(&self) -> Option<ThreadId> {
         self.active_side_parent_thread_id()
-            .or_else(|| {
-                self.docked_agent()
-                    .filter(|(_, agent)| Some(*agent) == self.current_displayed_thread_id())
-                    .map(|(parent, _)| parent)
-            })
+            .or_else(|| self.displayed_docked_agent().map(|(parent, _)| parent))
             .or_else(|| self.current_displayed_thread_id())
     }
 
     pub(super) fn sidebar(&self) -> Option<&SidebarPane> {
-        self.sidebars.get(&self.sidebar_parent())
+        self.threads.sidebars.get(&self.sidebar_parent())
     }
 
     pub(super) fn sidebar_mut(&mut self) -> &mut SidebarPane {
-        self.sidebars.entry(self.sidebar_parent()).or_default()
+        self.threads
+            .sidebars
+            .entry(self.sidebar_parent())
+            .or_default()
     }
 
     pub(super) fn chooser_focus(&self) -> Option<PaneFocus> {
@@ -854,7 +884,7 @@ pub(super) fn paint_layout(app: &mut App, tui: &Tui, area: Rect) -> Option<Sideb
         && app.pane_resize.is_none()
         && app.divider_drag.is_none();
     let parent = app.sidebar_parent();
-    let pane = app.sidebars.get_mut(&parent)?;
+    let pane = app.threads.sidebars.get_mut(&parent)?;
     let open = pane.focus.is_some();
     let fraction = pane
         .motion

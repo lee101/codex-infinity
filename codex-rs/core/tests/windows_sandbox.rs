@@ -295,6 +295,85 @@ fn windows_sandbox_cli_preserves_managed_deny_reads_across_launches() -> anyhow:
     Ok(())
 }
 
+#[test]
+#[serial(codex_home)]
+fn windows_sandbox_first_launch_reads_private_paths_while_helper_is_busy() -> anyhow::Result<()> {
+    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
+    let home = codex_home_for_windows_sandbox_test("windows-cli-private-reads")?;
+    let fixture = TempDir::new()?;
+    let root = dunce::canonicalize(fixture.path())?;
+    let (codex, _) = stage_windows_sandbox_cli(&root.join("bin"))?;
+    for dir in ["work", "extra", "denied", "profile/Documents"] {
+        std::fs::create_dir_all(root.join(dir))?;
+    }
+    // A deny keeps the explicit read root visible even on policies that normally
+    // collapse full disk access to an empty list of readable roots.
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"default_permissions = "test"
+[windows]
+sandbox = "elevated"
+allow_mxc = false
+[permissions.test.filesystem]
+":root" = "read"
+"{}" = "read"
+"{}" = "read"
+"{}" = "deny"
+[permissions.test.network]
+enabled = false
+"#,
+            escape_toml_path(&root.join("extra")),
+            escape_toml_path(&root.join("profile")),
+            escape_toml_path(&root.join("denied")),
+        ),
+    )?;
+
+    // Keep the background helper busy for the entire launch, without a timing dependency.
+    let output = Command::new("powershell.exe")
+        .current_dir(root.join("work"))
+        .env("CODEX_HOME", home.path())
+        .env("USERPROFILE", root.join("profile"))
+        .env("TEST_CODEX", codex)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+            $ErrorActionPreference = 'Stop'
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $system = [Environment]::SystemDirectory
+            foreach ($dir in '.', '..\extra', '..\profile\Documents') {
+                & "$system\icacls.exe" $dir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" | Out-Null
+                if ($LASTEXITCODE) { throw 'could not make fixture private' }
+            }
+            Set-Content -Encoding ascii work.txt WORK
+            Set-Content -Encoding ascii ..\extra\extra.txt EXTRA
+            Set-Content -Encoding ascii ..\profile\Documents\doc.txt PROFILE
+            $busy = [Threading.Mutex]::new($false, 'Local\CodexSandboxReadAcl')
+            $extra = (Resolve-Path ..\extra\extra.txt).Path
+            $doc = (Resolve-Path ..\profile\Documents\doc.txt).Path
+            Set-Content -Encoding ascii probe.cmd @(
+                '@type work.txt'
+                ('@type "' + $extra + '"')
+                ('@type "' + $doc + '"')
+            )
+            & $env:TEST_CODEX sandbox -- "$system\cmd.exe" /d /c probe.cmd
+            $busy.Dispose()
+            exit $LASTEXITCODE
+        "#,
+        ])
+        .output()?;
+    assert!(output.status.success(), "first launch failed: {output:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        ["WORK", "EXTRA", "PROFILE"]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[serial(codex_home)]
 async fn windows_elevated_setup_rejects_default_root_deny() -> anyhow::Result<()> {
@@ -608,10 +687,22 @@ async fn windows_elevated_does_not_create_missing_workspace_metadata() -> anyhow
         codex_home_for_windows_sandbox_test("windows-elevated-missing-metadata-codex-home")?;
     let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
     stage_windows_sandbox_helpers()?;
-    let workspace = TempDir::new()?;
+    let user_profile = dirs::home_dir().context("resolve user profile")?;
+    let workspace = TempDir::new_in(&user_profile)?;
+    let other = TempDir::new_in(&user_profile)?;
     let cwd = dunce::canonicalize(workspace.path())?.abs();
-    let permission_profile = PermissionProfile::workspace_write()
-        .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&cwd));
+    let roots = [cwd.clone(), dunce::canonicalize(other.path())?.abs()];
+    let target = cwd.join("missing-target");
+    std::fs::create_dir(&target)?;
+    let junction = Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(other.path().join(".codex"))
+        .arg(target.as_path())
+        .output()?;
+    assert!(junction.status.success(), "mklink /J failed: {junction:?}");
+    std::fs::remove_dir(&target)?;
+    let permission_profile =
+        PermissionProfile::workspace_write().materialize_project_roots_with_workspace_roots(&roots);
 
     let output = process_exec_tool_call(
         ExecParams {
@@ -634,7 +725,7 @@ async fn windows_elevated_does_not_create_missing_workspace_metadata() -> anyhow
         },
         &permission_profile,
         &cwd,
-        std::slice::from_ref(&cwd),
+        &roots,
         &None,
         /*codex_self_exe*/ &None,
         /*use_legacy_landlock*/ false,
@@ -643,6 +734,7 @@ async fn windows_elevated_does_not_create_missing_workspace_metadata() -> anyhow
     .await?;
 
     assert_eq!(output.exit_code, 0, "sandboxed command should complete");
+    assert!(!target.try_exists()?, "setup created the junction target");
     for name in codex_protocol::permissions::PROTECTED_METADATA_PATH_NAMES {
         let path = cwd.join(name);
         assert!(

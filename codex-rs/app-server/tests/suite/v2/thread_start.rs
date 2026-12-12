@@ -7,6 +7,7 @@ use app_test_support::TestAppServer;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::to_response;
 use app_test_support::write_chatgpt_auth;
+use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
@@ -268,7 +269,7 @@ model = "gpt-5.4-mini"
         })
         .await?;
 
-    assert_eq!(response.model, "openai.gpt-6.2-sol");
+    assert_eq!(response.model, "openai.gpt-6.3-astra");
     Ok(())
 }
 
@@ -399,6 +400,7 @@ async fn thread_start_provider_model_fallback_uses_bedrock_static_catalog() -> R
     .await?;
     for model in [
         "openai.gpt-6.1-sol",
+        "openai.gpt-6.3-astra",
         "openai.gpt-6.2-astra",
         "openai.gpt-6.2-sol",
         "openai.gpt-6.1-terra",
@@ -430,7 +432,7 @@ async fn thread_start_provider_model_fallback_uses_bedrock_static_catalog() -> R
             supported_with_fallback.model,
             unsupported_without_fallback.model,
         ],
-        vec!["openai.gpt-6.2-sol", "openai.gpt-5.5", "gpt-5.4-mini"]
+        vec!["openai.gpt-6.3-astra", "openai.gpt-5.5", "gpt-5.4-mini"]
     );
     Ok(())
 }
@@ -451,6 +453,8 @@ async fn thread_start_bedrock_runtime_prefers_global_cross_region_models() -> Re
     for model in [
         "global.openai.gpt-6.1-sol",
         "us.openai.gpt-6.1-sol",
+        "global.openai.gpt-6.3-astra",
+        "us.openai.gpt-6.3-astra",
         "global.openai.gpt-6.2-astra",
         "us.openai.gpt-6.2-astra",
         "global.openai.gpt-6.2-sol",
@@ -476,7 +480,7 @@ async fn thread_start_bedrock_runtime_prefers_global_cross_region_models() -> Re
         /*allow_provider_model_fallback*/ true,
     )
     .await?;
-    assert_eq!(response.model, "global.openai.gpt-6.2-sol");
+    assert_eq!(response.model, "global.openai.gpt-6.3-astra");
 
     Ok(())
 }
@@ -499,6 +503,64 @@ async fn thread_start_provider_model_fallback_ignores_dynamic_catalog() -> Resul
     .await?;
 
     assert_eq!(response.model, "unlisted-dynamic-model");
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_defaults_to_manual_review_and_respects_auto_review_override() -> Result<()> {
+    let mut server = TestAppServer::builder()
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let params = ThreadStartParams {
+        permissions: Some(":workspace".to_string()),
+        ..Default::default()
+    };
+    let default = server.start_thread(params.clone()).await?;
+    let auto_review = server
+        .start_thread(ThreadStartParams {
+            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            ..params
+        })
+        .await?;
+    assert_eq!(
+        (default.approvals_reviewer, auto_review.approvals_reviewer),
+        (ApprovalsReviewer::User, ApprovalsReviewer::AutoReview)
+    );
+    assert_eq!(default.approval_policy, auto_review.approval_policy);
+    assert_eq!(default.sandbox, auto_review.sandbox);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_defaults_to_manual_review_without_writable_workspace_roots() -> Result<()> {
+    let mut server = TestAppServer::builder()
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let profile = json!({ "filesystem": { ":root": "read", ":workspace_roots": "write" } });
+    // An explicit test environment would supply its own workspace roots.
+    let response: ThreadStartResponse = server
+        .request(|request_id| ClientRequest::ThreadStart {
+            request_id,
+            params: ThreadStartParams {
+                config: Some([("permissions".into(), json!({ "dev": profile }))].into()),
+                permissions: Some("dev".into()),
+                runtime_workspace_roots: Some(Vec::new()),
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    assert_eq!(
+        (response.sandbox, response.approvals_reviewer),
+        (
+            codex_app_server_protocol::SandboxPolicy::ReadOnly {
+                network_access: false,
+            },
+            ApprovalsReviewer::User,
+        )
+    );
     Ok(())
 }
 
@@ -1837,6 +1899,7 @@ required = true
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,

@@ -1,4 +1,4 @@
-//! Filesystem RPCs on the app-server host, usable by sessions and background requests.
+//! Filesystem requests and sidebar previews. Only local snapshots read on the TUI host.
 
 use super::AppServerSession;
 use base64::Engine;
@@ -9,6 +9,8 @@ use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::FsCreateDirectoryParams;
 use codex_app_server_protocol::FsCreateDirectoryResponse;
+use codex_app_server_protocol::FsGetMetadataParams;
+use codex_app_server_protocol::FsGetMetadataResponse;
 use codex_app_server_protocol::FsReadFileParams;
 use codex_app_server_protocol::FsReadFileResponse;
 use codex_app_server_protocol::FsRemoveParams;
@@ -26,7 +28,33 @@ use color_eyre::eyre::Result;
 use color_eyre::eyre::WrapErr;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
+
+// The socket client accepts 128 MiB messages. Reserve 1 KiB for the JSON-RPC
+// envelope, then allow three source bytes per four base64 characters.
+const MAX_SOCKET_PREVIEW_BYTES: u64 = ((128 << 20) - 1024) / 4 * 3;
+
+const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// A live tab can open files that cannot be read as bounded snapshots.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum ManualOpen {
+    #[error("Preview exceeds 8 MiB")]
+    TooLarge,
+    #[error("Remote file")]
+    Remote,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PreviewUnavailable {
+    #[error("Not a UTF-8 text file")]
+    InvalidUtf8,
+    #[error("Not a text file")]
+    Binary,
+    #[error("File previews on Windows hosts are unavailable")]
+    Windows,
+}
 
 impl AppServerFileSystem {
     pub(crate) async fn resolve_thread_file(
@@ -60,17 +88,38 @@ impl AppServerFileSystem {
                 },
             })
             .await?;
+        // TODO(anp): Carry the file's environment ID into preview requests to select its workspace.
         let environments = response.thread.environments.as_deref();
         environments
             .filter(|_| {
                 crate::windows_sandbox::host_from_environments(environments)
                     == crate::app::WindowsSandboxHost::Local
             })
-            .and_then(|envs| envs.first())
-            .and_then(|primary| primary.cwd.to_inferred_path_uri())
+            .and_then(|envs| match envs {
+                [only] => only.cwd.to_inferred_path_uri(),
+                _ => None,
+            })
             .ok_or_else(|| {
                 color_eyre::eyre::eyre!("File previews require a workspace on the app-server host")
             })
+    }
+
+    async fn checked_preview_workspace(
+        &self,
+        source: ThreadId,
+        original_path: &AppServerPath,
+        resolved_path: &PathUri,
+    ) -> Result<PathUri> {
+        color_eyre::eyre::ensure!(
+            resolved_path.infer_path_convention() == Some(PathConvention::Posix),
+            PreviewUnavailable::Windows
+        );
+        let workspace = self.preview_workspace(source).await?;
+        color_eyre::eyre::ensure!(
+            resolve_preview_path(original_path, &workspace)? == *resolved_path,
+            "Workspace changed. Reopen the file to try again."
+        );
+        Ok(workspace)
     }
 
     pub(crate) async fn read_preview_file(
@@ -79,17 +128,14 @@ impl AppServerFileSystem {
         original_path: &AppServerPath,
         resolved_path: &PathUri,
     ) -> Result<Vec<u8>> {
-        color_eyre::eyre::ensure!(
-            resolved_path.infer_path_convention() == Some(PathConvention::Posix),
-            "File previews on Windows hosts are unavailable"
-        );
-        let workspace = self.preview_workspace(source).await?;
-        color_eyre::eyre::ensure!(
-            resolve_preview_path(original_path, &workspace)? == *resolved_path,
-            "Workspace changed. Reopen the file to try again."
-        );
+        let workspace = self
+            .checked_preview_workspace(source, original_path, resolved_path)
+            .await?;
         // fs/readFile follows symlinks. Only a server-side open can enforce no-follow.
         let path = AppServerPath::from_app_server(resolved_path.inferred_native_path_string());
+        if matches!(self.request_handle, AppServerRequestHandle::Remote(_)) {
+            self.check_preview_size(&path).await?;
+        }
         let bytes = self.fs_read_file_path(&path).await?;
         color_eyre::eyre::ensure!(
             self.preview_workspace(source).await? == workspace,
@@ -97,9 +143,86 @@ impl AppServerFileSystem {
         );
         Ok(bytes)
     }
+
+    async fn check_preview_size(&self, path: &AppServerPath) -> Result<()> {
+        let metadata = self
+            .request_fs_path::<FsGetMetadataResponse>(
+                "fs/getMetadata",
+                path,
+                |request_id, path| ClientRequest::FsGetMetadata {
+                    request_id,
+                    params: FsGetMetadataParams { path },
+                },
+                || json!({ "path": path.as_str() }),
+            )
+            .await;
+        // Older servers may lack the method or omit sizeBytes.
+        if let Err(error) = &metadata
+            && error
+                .downcast_ref::<TypedRequestError>()
+                .is_some_and(super::is_method_not_found)
+        {
+            return Ok(());
+        }
+        if let Some(size) = metadata?.size_bytes
+            && size > MAX_SOCKET_PREVIEW_BYTES
+        {
+            let mib = size as f64 / (1 << 20) as f64;
+            color_eyre::eyre::bail!("This {mib:.1} MiB file is too large to preview.");
+        }
+        Ok(())
+    }
+}
+
+// The file can grow after stat. Read one extra byte to distinguish an exact fit from overflow.
+async fn read_snapshot_bytes(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    color_eyre::eyre::ensure!(
+        bytes.len() as u64 <= MAX_SNAPSHOT_BYTES,
+        ManualOpen::TooLarge
+    );
+    Ok(bytes)
 }
 
 impl AppServerSession {
+    pub(crate) async fn read_model_snapshot(
+        &self,
+        source: ThreadId,
+        original_path: &AppServerPath,
+        resolved_path: &PathUri,
+    ) -> Result<Vec<u8>> {
+        // Never interpret a remote path on the client. fs/readFile cannot bound a read.
+        if self.uses_remote_workspace() {
+            return Err(ManualOpen::Remote.into());
+        }
+        let fs = self.file_system();
+        let workspace = fs
+            .checked_preview_workspace(source, original_path, resolved_path)
+            .await?;
+        // Like Desktop, local previews use the viewer's access, including symlink targets.
+        // Read the opened file directly so even a growing file cannot exceed the snapshot budget.
+        let path = resolved_path.to_abs_path()?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        // Opening a FIFO must not block before we can check the opened file type.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        let file = options.open(path.as_path()).await?;
+        let metadata = file.metadata().await?;
+        color_eyre::eyre::ensure!(metadata.is_file(), "File previews require a regular file");
+        color_eyre::eyre::ensure!(metadata.len() <= MAX_SNAPSHOT_BYTES, ManualOpen::TooLarge);
+        let bytes = read_snapshot_bytes(file).await?;
+        color_eyre::eyre::ensure!(
+            fs.preview_workspace(source).await? == workspace,
+            "Workspace changed. Reopen the file to try again."
+        );
+        Ok(bytes)
+    }
+
     pub(crate) fn supports_document_previews(&self) -> bool {
         self.thread_params_mode() != super::ThreadParamsMode::Cloud
             && self.app_server_platform_family() != Some("windows")
@@ -107,12 +230,12 @@ impl AppServerSession {
     }
 
     pub(crate) fn preview_text(bytes: Vec<u8>) -> Result<String> {
-        let text = String::from_utf8(bytes).wrap_err("Not a UTF-8 text file")?;
+        let text = String::from_utf8(bytes).map_err(|_| PreviewUnavailable::InvalidUtf8)?;
         color_eyre::eyre::ensure!(
             !text
                 .chars()
                 .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r')),
-            "Not a text file"
+            PreviewUnavailable::Binary
         );
         Ok(text)
     }

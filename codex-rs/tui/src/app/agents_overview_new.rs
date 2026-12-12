@@ -20,7 +20,7 @@ impl Drop for PendingWorktree {
         if let Some(checkout) = &self.checkout {
             let result = dunce::canonicalize(&checkout.root)
                 .map_err(anyhow::Error::from)
-                .and_then(|root| self.manager.remove(&checkout.source_cwd, &root));
+                .and_then(|root| self.manager.remove(&checkout.source_root, &root));
             if let Err(error) = result {
                 tracing::error!(path = %checkout.root.display(), %error, "Could not remove unclaimed worktree");
             }
@@ -59,8 +59,9 @@ impl App {
                     StartupDraftSessionAction::NewWhileRunning,
                 ))
             });
+        draft.command_center = self.draft_command_center(tui, /*name*/ None);
         draft.apply_settings(
-            &crate::local_settings::LocalSettings::from(self.chat_widget.config_ref()),
+            &self.local_settings,
             cwd.as_deref()
                 .unwrap_or(&self.chat_widget.session_cwd().to_path_buf()),
         );
@@ -83,7 +84,11 @@ impl App {
             self.chat_widget.restore_startup_draft(draft.take_draft());
         } else {
             // Retain edits if setup fails so retrying `n` does not lose the draft.
+            if let Some(center) = &mut draft.command_center {
+                center.cancel_start();
+            }
             draft.flush_pending_events(tui).await?;
+            draft.command_center = None;
             self.agents_overview.new_session_draft = Some(draft);
         }
         tui.frame_requester().schedule_frame();
@@ -113,12 +118,9 @@ impl App {
         }
         self.cancel_cloud_inventory_refresh(app_server).await;
         // Keep folder consent and config loading off the session-start stack frame.
-        let Some((config, remote_cwd)) = Box::pin(self.agents_overview_session_config(
-            tui,
-            app_server,
-            cwd,
-            startup_draft.as_deref_mut(),
-        ))
+        let Some((config, local_settings, remote_cwd, choices)) = Box::pin(
+            self.agents_overview_session_config(tui, app_server, cwd, startup_draft.as_deref_mut()),
+        )
         .await
         else {
             if let Some((_, checkout)) = &managed_worktree {
@@ -132,7 +134,8 @@ impl App {
         };
         let selected_profile = self.chat_widget.thread_id().and_then(|thread_id| {
             if let Some(selection) = self
-                .agents_overview
+                .threads
+                .overview
                 .requested_permission_profiles
                 .get(&thread_id)
             {
@@ -141,7 +144,8 @@ impl App {
             let source = self.chat_widget.config_ref();
             let active = source.permissions.active_permission_profile()?;
             (self
-                .agents_overview
+                .threads
+                .overview
                 .selected_permission_profiles
                 .get(&thread_id)
                 == Some(&active.id))
@@ -152,24 +156,62 @@ impl App {
                 display_label: active.id,
             })
         });
-        let local_settings = self.local_settings.reloaded(&config);
-        if let Some(draft) = startup_draft.as_deref_mut() {
-            draft.apply_settings(&local_settings, config.cwd.as_path());
+        let saved_environment = StartupDraftPump::run_during_navigation(
+            startup_draft.as_deref_mut(),
+            tui,
+            self.preferred_cloud_environment(&local_settings, app_server),
+        )
+        .await;
+        // Destination consent can wait for input. Recheck the source just before thread/start.
+        if let Some((_, checkout)) = &managed_worktree {
+            let reason = match self
+                .worktree_source_is_untrusted(&checkout.source_cwd)
+                .await
+            {
+                Ok(false) => None,
+                Ok(true) => Some(
+                    "Cannot continue into the new worktree because source configuration changed."
+                        .to_string(),
+                ),
+                Err(error) => Some(format!("{error:#}")),
+            };
+            if let Some(reason) = reason {
+                self.agents_overview_retained_worktree_error(checkout, /*title*/ None, reason);
+                return Ok(AppRunControl::Continue);
+            }
         }
+        let cloud_start = match &saved_environment {
+            Some(environment) => {
+                crate::app_server_session::CloudThreadStart::Saved(environment.id.clone())
+            }
+            None => crate::app_server_session::CloudThreadStart::Project(
+                self.backend_preference_context.local_cwd.as_deref(),
+            ),
+        };
         let result = StartupDraftPump::run_with_optional_draft(
             startup_draft.as_deref_mut(),
             tui,
-            Box::pin(app_server.start_thread_with_session_start_source(
-                &local_settings,
-                &config,
+            Box::pin(app_server.start_thread_with_environment(
+                crate::session_start::SessionStartConfig {
+                    local_settings: &local_settings,
+                    config: &config,
+                },
+                crate::app_server_session::ThreadStartChoices::Launch(&choices),
                 /*session_start_source*/ None,
                 remote_cwd.as_deref(),
                 selected_profile.as_ref(),
-                self.backend_preference_context.local_cwd.as_deref(),
+                cloud_start,
             )),
         )
         .await;
-        let started = match result {
+        let result = match result {
+            Ok((started, thread)) => self
+                .accept_primary_session(app_server, Ok(started))
+                .await
+                .map(|started| (started, thread)),
+            Err(error) => Err(error),
+        };
+        let (started, thread) = match result {
             Ok(started) => started,
             Err(error) => {
                 let (title, message) = if matches!(
@@ -199,7 +241,8 @@ impl App {
         };
         let thread_id = started.session.thread_id;
         if let Some(selected) = selected_profile {
-            self.agents_overview
+            self.threads
+                .overview
                 .selected_permission_profiles
                 .insert(thread_id, selected.profile_id);
         }
@@ -220,9 +263,8 @@ impl App {
                 return Ok(AppRunControl::Continue);
             }
         }
-        self.backend_registry
-            .register_started(app_server.backend_id(), &started)?;
-        self.agents_overview
+        self.threads
+            .overview
             .blank_sessions
             .insert(thread_id, started.clone());
         // Use the dashboard's existing attachment path, which preserves running agents
@@ -231,12 +273,20 @@ impl App {
             tui,
             app_server,
             thread_id,
-            Some((config, started)),
+            Some(((config, local_settings), started)),
             startup_draft,
         ))
         .await?;
+        if self.current_displayed_thread_id() == Some(thread_id)
+            && let Some(environment) = saved_environment
+        {
+            self.threads
+                .overview
+                .draft_cloud_environments
+                .insert(thread_id, (app_server.backend_id(), environment));
+        }
         if self.current_displayed_thread_id() != Some(thread_id) {
-            self.agents_overview.blank_sessions.remove(&thread_id);
+            self.threads.overview.blank_sessions.remove(&thread_id);
             let _ = app_server.thread_unsubscribe(thread_id).await;
             if let Some((_, checkout)) = &managed_worktree {
                 self.agents_overview_retained_worktree_error(
@@ -247,7 +297,7 @@ impl App {
             }
         } else if self.agents_overview.workspace.is_open() {
             self.focus_workspace_composer(tui);
-            self.repaint_agents_overview();
+            self.show_started_task(thread_id, *thread);
         }
         Ok(control)
     }
@@ -273,7 +323,7 @@ impl App {
             );
             return;
         }
-        let Some((config, _)) = self
+        let Some((config, ..)) = self
             .agents_overview_session_config(
                 tui,
                 app_server,
@@ -325,7 +375,11 @@ impl App {
                     })
                     .map(|checkout| PendingWorktree {
                         manager,
-                        checkout: Some(checkout),
+                        // Recheck the same trust key as before Git canonicalized the source.
+                        checkout: Some(codex_worktree::ManagedWorktree {
+                            source_cwd: config.cwd.into_path_buf(),
+                            ..checkout
+                        }),
                     })
                     .map_err(|error| error.to_string())
             })

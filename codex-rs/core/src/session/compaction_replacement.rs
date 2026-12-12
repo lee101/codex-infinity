@@ -17,6 +17,7 @@ pub(crate) struct PrefixCompactionInstallation<'a> {
     pub(crate) prefix: CompactionPrefix,
     pub(crate) prefix_context: Vec<ResponseItem>,
     pub(crate) initial_context: Vec<ResponseItemEnvelope>,
+    pub(crate) window_prefix_ids: Vec<&'static str>,
     pub(crate) reset_world_state_sections: Vec<&'static str>,
     pub(crate) model_info: &'a ModelInfo,
     pub(crate) compaction_response_id: String,
@@ -49,13 +50,20 @@ impl<'a> PrefixCompactionInstallation<'a> {
             return None;
         }
         let current = state.history.annotated_items();
-        let (replaced, suffix) = current.split_at(self.prefix.len);
-        let mut initial_context = self.initial_context;
+        let suffix = &current[self.prefix.len..];
+        let initial_context = self.initial_context;
         // The unchanged suffix already contains updates through this baseline.
-        if let Some(previous) = state.history.world_state_baseline() {
+        let previous = state.history.world_state_baseline();
+        // A retained suffix may use short paths assigned by the old prefix. If the
+        // rebuilt prefix changed their meaning we cannot safely splice the two.
+        if self.window_prefix_ids.iter().any(|id| {
+            world_state_baseline.section(id) != previous.and_then(|baseline| baseline.section(id))
+        }) {
+            return None;
+        }
+        if let Some(previous) = previous {
             world_state_baseline = previous.clone();
         }
-        initial_context.extend(world_state_baseline.restore_input_context(replaced, &mut items));
         if suffix.iter().any(|envelope| {
             crate::compact_retained_tool_outputs::is_retained_tool_output(envelope)
                 || compact::is_real_user_or_agent_message(&envelope.item)

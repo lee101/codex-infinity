@@ -256,7 +256,7 @@ pub(super) async fn make_chatwidget_manual_with_auth(
     let model_catalog = test_model_catalog(&cfg);
     let common = ChatWidgetInit {
         requires_openai_auth: cfg.model_provider.requires_openai_auth,
-        local_settings: crate::local_settings::LocalSettings::from(&cfg),
+        local_settings: crate::test_support::client_settings(&cfg),
         config: cfg,
         frame_requester,
         app_event_tx,
@@ -331,6 +331,13 @@ pub(crate) fn set_chatgpt_auth(chat: &mut ChatWidget) {
     chat.has_chatgpt_account = true;
     chat.has_codex_backend_auth = true;
     chat.model_catalog = test_model_catalog(&chat.config);
+}
+
+pub(crate) fn enable_traditional_goals(chat: &mut ChatWidget) {
+    let model = get_available_model(chat, "gpt-5.5");
+    set_test_model_catalog(chat, vec![model]);
+    chat.sync_model_commands();
+    chat.set_feature_enabled(Feature::Goals, /*enabled*/ true);
 }
 
 pub(crate) fn set_test_model_catalog(chat: &mut ChatWidget, models: Vec<ModelPreset>) {
@@ -412,11 +419,11 @@ pub(crate) async fn make_chatwidget_manual_with_sender() -> (
     tokio::sync::mpsc::UnboundedReceiver<Op>,
 ) {
     let (widget, rx, op_rx) = boxed_future!(make_chatwidget_manual(/*model_override*/ None)).await;
-    let app_event_tx = AppEventSender::new(widget.app_event_tx.app_event_tx.clone());
+    let app_event_tx = AppEventSender::new(widget.app_event_tx.channel());
     (widget, app_event_tx, rx, op_rx)
 }
 
-pub(super) fn drain_insert_history(
+pub(in crate::chatwidget) fn drain_insert_history(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
 ) -> Vec<Vec<ratatui::text::Line<'static>>> {
     drain_insert_history_with(rx, |cell| cell.display_lines(/*width*/ 80))
@@ -1030,7 +1037,7 @@ pub(super) fn begin_exec_with_source(
     item
 }
 
-pub(super) fn begin_unified_exec_startup(
+pub(crate) fn begin_unified_exec_startup(
     chat: &mut ChatWidget,
     call_id: &str,
     process_id: &str,
@@ -1126,6 +1133,7 @@ pub(super) fn pending_steer(text: &str) -> PendingSteer {
     PendingSteer {
         client_id: "test-submission".to_string(),
         admitted_turn_id: None,
+        retry_on_interrupt: false,
         optimistically_rendered: false,
         user_message: UserMessage::from(text),
         history_record: UserMessageHistoryRecord::UserMessageText,
@@ -1177,6 +1185,7 @@ pub(super) fn app_server_turn(
 ) -> AppServerTurn {
     AppServerTurn {
         id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items_view: codex_app_server_protocol::TurnItemsView::Full,
         items: Vec::new(),
@@ -1242,7 +1251,7 @@ pub(super) fn handle_budget_limited_turn(chat: &mut ChatWidget, turn_id: &str) {
     handle_turn_interrupted(chat, turn_id);
 }
 
-pub(super) fn begin_exec(
+pub(crate) fn begin_exec(
     chat: &mut ChatWidget,
     call_id: &str,
     raw_cmd: &str,
@@ -1383,7 +1392,10 @@ pub(super) fn render_bottom_first_row(chat: &ChatWidget, width: u16) -> String {
 }
 
 pub(crate) fn render_bottom_popup(chat: &ChatWidget, width: u16) -> String {
-    let height = chat.desired_height(width);
+    render_bottom_popup_at_size(chat, width, chat.desired_height(width))
+}
+
+pub(super) fn render_bottom_popup_at_size(chat: &ChatWidget, width: u16, height: u16) -> String {
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
     chat.render(area, &mut buf);

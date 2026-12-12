@@ -57,7 +57,7 @@ async fn model_catalog_prefetch_and_refresh_use_server_discovery() -> color_eyre
         });
         let client = AppServerClient::Cloud(client);
         let mut session = AppServerSession::new(BackendId::new(), client, mode);
-        session.prefetch_model_list();
+        session.prefetch_model_list("openai");
         let initial = session
             .prefetched_model_list
             .take()
@@ -72,7 +72,12 @@ async fn model_catalog_prefetch_and_refresh_use_server_discovery() -> color_eyre
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let request_id = Uuid::new_v4();
-        session.fetch_models(request_id, Some("alternate"), AppEventSender::new(tx));
+        session.fetch_models(
+            request_id,
+            Some("alternate"),
+            /*timeout*/ None,
+            AppEventSender::new(tx),
+        );
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await?;
         let (loaded, result) = assert_matches!(
             event,
@@ -105,6 +110,7 @@ async fn legacy_servers_and_failed_discovery_keep_the_startup_catalog_unscoped()
             client.request_handle(),
             RequestId::Integer(1),
             version,
+            /*launch_provider*/ None,
         );
         let (catalog, ()) = tokio::join!(request, async {
             if let Some(code) = error {
@@ -141,6 +147,20 @@ async fn legacy_servers_and_failed_discovery_keep_the_startup_catalog_unscoped()
                 .unwrap();
         });
         assert_eq!(catalog.unwrap().provider, None);
+        if mode == ThreadParamsMode::Embedded {
+            drop(commands);
+            let catalog = startup_list(
+                mode,
+                client.request_handle(),
+                RequestId::Integer(0),
+                version,
+                Some("ollama".into()),
+            )
+            .await
+            .unwrap();
+            assert!(catalog.models.is_empty());
+            assert_eq!(catalog.provider, None);
+        }
     }
 }
 

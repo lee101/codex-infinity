@@ -71,7 +71,7 @@ fn builds_permissions_from_profile() {
         NetworkSandboxPolicy::Enabled,
     );
 
-    let instructions = PermissionsInstructions::from_permission_profile(
+    let (instructions, _) = PermissionsInstructions::with_and_without_approved_prefixes(
         &permission_profile,
         AskForApproval::UnlessTrusted,
         user_approval_context(),
@@ -88,6 +88,27 @@ fn builds_permissions_from_profile() {
     assert!(text.contains("Do not request escalation or additional permissions"));
     assert!(text.contains(&format!("path `{}`", denied_root.display())));
     assert!(text.contains(&format!("glob `{denied_glob}`")));
+}
+
+#[test]
+fn full_disk_write_keeps_never_warning_when_network_is_restricted() {
+    let profile = PermissionProfile::from_runtime_permissions(
+        &FileSystemSandboxPolicy::unrestricted(),
+        NetworkSandboxPolicy::Restricted,
+    );
+    let (instructions, _) = PermissionsInstructions::with_and_without_approved_prefixes(
+        &profile,
+        AskForApproval::Never,
+        user_approval_context(),
+        &Policy::empty(),
+        &test_path_buf("/workspace"),
+        /*paths*/ None,
+        /*exec_permission_approvals_enabled*/ false,
+        /*request_permissions_tool_enabled*/ false,
+    );
+    let text = instructions.body().expect_text();
+
+    assert!(text.contains("Do not provide the `sandbox_permissions`"));
 }
 
 #[test]
@@ -137,7 +158,7 @@ fn builds_permissions_from_profile_with_executor_denied_reads() {
         NetworkSandboxPolicy::Restricted,
     );
 
-    let instructions = PermissionsInstructions::from_permission_profile(
+    let (instructions, _) = PermissionsInstructions::with_and_without_approved_prefixes(
         &permission_profile,
         AskForApproval::OnRequest,
         ApprovalPromptContext::new(
@@ -989,6 +1010,56 @@ fn catalog_writable_roots_select_displayed_count_after_truncation() {
             .text
             .ends_with(&format!("{OMITTED_PERMISSION_PATHS}\n"))
     );
+}
+
+#[test]
+fn suppressed_writable_roots_leave_the_path_budget_for_denied_reads() {
+    let messages = PermissionMessages {
+        writable_roots: Some("".into()),
+        ..PermissionMessages::default()
+    };
+    let roots = ["r".repeat(16_000), "s".repeat(16_000)];
+    let denied = [format!("/private/{}", "d".repeat(1_000))];
+    let globs = ["/secret/**".to_string()];
+    let instructions = PermissionsInstructions::from_resolved(
+        PermissionsRenderContext {
+            writable_roots: &roots,
+            denied_read_paths: &denied,
+            denied_read_globs: &globs,
+            ..WORKSPACE_CONTEXT
+        },
+        ApprovalPromptContext {
+            permission_messages: ResolvedPermissionMessages::new(Some(&messages)),
+            ..user_approval_context()
+        },
+    );
+    assert!(instructions.text.contains(&denied[0]));
+    assert!(instructions.text.contains(&globs[0]));
+    assert!(!instructions.text.contains("writable root"));
+    assert!(!instructions.text.contains(OMITTED_PERMISSION_PATHS));
+}
+
+#[test]
+fn suppressed_oversized_root_does_not_report_omitted_paths() {
+    let messages = PermissionMessages {
+        writable_root: Some("".into()),
+        ..Default::default()
+    };
+    let roots = ["x".repeat(33_000)];
+    let denied = ["/private".to_string()];
+    let instructions = PermissionsInstructions::from_resolved(
+        PermissionsRenderContext {
+            writable_roots: &roots,
+            denied_read_paths: &denied,
+            ..WORKSPACE_CONTEXT
+        },
+        ApprovalPromptContext {
+            permission_messages: ResolvedPermissionMessages::new(Some(&messages)),
+            ..user_approval_context()
+        },
+    );
+    assert!(instructions.text.contains(&denied[0]));
+    assert!(!instructions.text.contains(OMITTED_PERMISSION_PATHS));
 }
 
 #[test]

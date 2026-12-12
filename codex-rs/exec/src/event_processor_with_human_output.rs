@@ -8,12 +8,14 @@ use codex_app_server_protocol::PatchApplyStatus;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadTokenUsage;
+use codex_app_server_protocol::TurnError;
 use codex_app_server_protocol::TurnStatus;
 use codex_core::config::Config;
 use codex_exec_server::BoundOutput;
 use codex_model_provider_info::WireApi;
 use codex_protocol::num_format::format_with_separators;
 use codex_protocol::protocol::SessionConfiguredEvent;
+use codex_utils_cli::sanitize_terminal_text;
 use codex_utils_path_uri::PathUri;
 use codex_utils_sandbox_summary::summarize_permission_profile;
 use owo_colors::OwoColorize;
@@ -21,9 +23,9 @@ use owo_colors::Style;
 
 use crate::event_processor::CodexStatus;
 use crate::event_processor::EventProcessor;
-use crate::event_processor::handle_last_message;
 
 pub(crate) struct EventProcessorWithHumanOutput {
+    output: crate::event_processor::ExecOutput,
     bold: Style,
     cyan: Style,
     dimmed: Style,
@@ -52,6 +54,7 @@ impl EventProcessorWithHumanOutput {
     ) -> Self {
         let style = |styled: Style, plain: Style| if with_ansi { styled } else { plain };
         Self {
+            output: Default::default(),
             bold: style(Style::new().bold(), Style::new()),
             cyan: style(Style::new().cyan(), Style::new()),
             dimmed: style(Style::new().dimmed(), Style::new()),
@@ -72,44 +75,62 @@ impl EventProcessorWithHumanOutput {
         }
     }
 
-    fn render_item_started(&self, item: &ThreadItemPayload) {
+    fn render_turn_error(&mut self, error: &TurnError) {
+        self.output.stderr(format_args!(
+            "{} {}",
+            "ERROR:".style(self.red).style(self.bold),
+            sanitize_terminal_text(error.message.as_str().into())
+        ));
+    }
+
+    fn render_item_started(&mut self, item: &ThreadItemPayload) {
         match item {
             ThreadItemPayload::CommandExecution { command, cwd, .. } => {
-                eprintln!(
+                self.output.stderr(format_args!(
                     "{}\n{} in {cwd}",
                     "exec".style(self.italic).style(self.magenta),
                     command.style(self.bold),
-                );
+                ));
             }
             ThreadItemPayload::McpToolCall { server, tool, .. } => {
-                eprintln!(
+                self.output.stderr(format_args!(
                     "{} {} {}",
                     "mcp:".style(self.bold),
                     format!("{server}/{tool}").style(self.cyan),
                     "started".style(self.dimmed)
-                );
+                ));
             }
             ThreadItemPayload::WebSearch(item) => {
-                eprintln!("{} {}", "web search:".style(self.bold), item.query);
+                self.output.stderr(format_args!(
+                    "{} {}",
+                    "web search:".style(self.bold),
+                    item.query
+                ));
             }
             ThreadItemPayload::FileChange { .. } => {
-                eprintln!("{}", "apply patch".style(self.bold));
+                self.output
+                    .stderr(format_args!("{}", "apply patch".style(self.bold)));
             }
             ThreadItemPayload::CollabAgentToolCall { tool, .. } => {
-                eprintln!("{} {:?}", "collab:".style(self.bold), tool);
+                self.output
+                    .stderr(format_args!("{} {:?}", "collab:".style(self.bold), tool));
             }
             _ => {}
         }
     }
 
+    fn render_agent_message(&mut self, text: &str) {
+        self.output.stderr(format_args!(
+            "{}\n{}",
+            "codex".style(self.italic).style(self.magenta),
+            text
+        ));
+    }
+
     fn render_item_completed(&mut self, item: ThreadItemPayload) {
         match item {
             ThreadItemPayload::AgentMessage { text, .. } => {
-                eprintln!(
-                    "{}\n{}",
-                    "codex".style(self.italic).style(self.magenta),
-                    text
-                );
+                self.render_agent_message(&text);
                 self.final_message = Some(text);
                 self.final_message_rendered = true;
             }
@@ -121,7 +142,8 @@ impl EventProcessorWithHumanOutput {
                         reasoning_text(&summary, &content, self.show_raw_agent_reasoning)
                     && !text.trim().is_empty()
                 {
-                    eprintln!("{}", text.style(self.dimmed));
+                    self.output
+                        .stderr(format_args!("{}", text.style(self.dimmed)));
                 }
             }
             ThreadItemPayload::CommandExecution {
@@ -137,36 +159,36 @@ impl EventProcessorWithHumanOutput {
                     .unwrap_or_default();
                 match status {
                     CommandExecutionStatus::Completed => {
-                        eprintln!(
+                        self.output.stderr(format_args!(
                             "{}",
                             format!(" succeeded{duration_suffix}:").style(self.green)
-                        );
+                        ));
                     }
                     CommandExecutionStatus::Failed => {
                         let exit_code = exit_code.unwrap_or(1);
-                        eprintln!(
+                        self.output.stderr(format_args!(
                             "{}",
                             format!(" exited {exit_code}{duration_suffix}:").style(self.red)
-                        );
+                        ));
                     }
                     CommandExecutionStatus::Declined => {
-                        eprintln!(
+                        self.output.stderr(format_args!(
                             "{}",
                             format!(" declined{duration_suffix}:").style(self.yellow)
-                        );
+                        ));
                     }
                     CommandExecutionStatus::InProgress => {
-                        eprintln!(
+                        self.output.stderr(format_args!(
                             "{}",
                             format!(" in progress{duration_suffix}:").style(self.dimmed)
-                        );
+                        ));
                     }
                 }
                 if let Some(output) = aggregated_output
                     && !output.trim().is_empty()
                     && !self.stream_command_output_directly
                 {
-                    eprintln!("{output}");
+                    self.output.stderr(format_args!("{output}"));
                 }
             }
             ThreadItemPayload::FileChange {
@@ -178,9 +200,14 @@ impl EventProcessorWithHumanOutput {
                     PatchApplyStatus::Declined => "declined",
                     PatchApplyStatus::InProgress => "in_progress",
                 };
-                eprintln!("{} {}", "patch:".style(self.bold), status_text);
+                self.output.stderr(format_args!(
+                    "{} {}",
+                    "patch:".style(self.bold),
+                    status_text
+                ));
                 for change in changes {
-                    eprintln!("{}", change.path.style(self.dimmed));
+                    self.output
+                        .stderr(format_args!("{}", change.path.style(self.dimmed)));
                 }
             }
             ThreadItemPayload::McpToolCall {
@@ -195,21 +222,27 @@ impl EventProcessorWithHumanOutput {
                     McpToolCallStatus::Failed => "failed".style(self.red),
                     McpToolCallStatus::InProgress => "in_progress".style(self.dimmed),
                 };
-                eprintln!(
+                self.output.stderr(format_args!(
                     "{} {} {}",
                     "mcp:".style(self.bold),
                     format!("{server}/{tool}").style(self.cyan),
                     format!("({status_text})").style(self.dimmed)
-                );
+                ));
                 if let Some(error) = error {
-                    eprintln!("{}", error.message.style(self.red));
+                    self.output
+                        .stderr(format_args!("{}", error.message.style(self.red)));
                 }
             }
             ThreadItemPayload::WebSearch(item) => {
-                eprintln!("{} {}", "web search:".style(self.bold), item.query);
+                self.output.stderr(format_args!(
+                    "{} {}",
+                    "web search:".style(self.bold),
+                    item.query
+                ));
             }
             ThreadItemPayload::ContextCompaction { .. } => {
-                eprintln!("{}", "context compacted".style(self.dimmed));
+                self.output
+                    .stderr(format_args!("{}", "context compacted".style(self.dimmed)));
             }
             _ => {}
         }
@@ -217,6 +250,10 @@ impl EventProcessorWithHumanOutput {
 }
 
 impl EventProcessor for EventProcessorWithHumanOutput {
+    fn output(&mut self) -> &mut crate::event_processor::ExecOutput {
+        &mut self.output
+    }
+
     fn print_config_summary(
         &mut self,
         config: &Config,
@@ -225,18 +262,24 @@ impl EventProcessor for EventProcessorWithHumanOutput {
         workspace_roots: &[PathUri],
     ) {
         const VERSION: &str = env!("CARGO_PKG_VERSION");
-        eprintln!("OpenAI Codex v{VERSION}\n--------");
+        self.output
+            .stderr(format_args!("OpenAI Codex v{VERSION}\n--------"));
         for (key, value) in
             config_summary_entries(config, session_configured_event, workspace_roots)
         {
-            eprintln!("{} {}", format!("{key}:").style(self.bold), value);
+            self.output.stderr(format_args!(
+                "{} {}",
+                format!("{key}:").style(self.bold),
+                value
+            ));
         }
-        eprintln!("--------");
-        eprintln!("{}\n{}", "user".style(self.cyan), prompt);
+        self.output.stderr(format_args!("--------"));
+        self.output
+            .stderr(format_args!("{}\n{}", "user".style(self.cyan), prompt));
     }
 
     fn print_thread_started(&mut self, thread_id: &str) {
-        eprintln!("thread id: {thread_id}");
+        self.output.stderr(format_args!("thread id: {thread_id}"));
     }
 
     fn process_server_notification(&mut self, notification: ServerNotification) -> CodexStatus {
@@ -246,57 +289,55 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                     .details
                     .map(|details| format!(" ({details})"))
                     .unwrap_or_default();
-                eprintln!(
+                self.output.stderr(format_args!(
                     "{} {}{}",
                     "warning:".style(self.yellow).style(self.bold),
                     notification.summary,
                     details
-                );
+                ));
                 CodexStatus::Running
             }
             ServerNotification::Warning(notification) => self.process_warning(notification.message),
             ServerNotification::AuthRecoveryStarted(notification) => {
-                eprintln!("{}", notification.message);
+                self.output.stderr(format_args!("{}", notification.message));
                 CodexStatus::Running
             }
             ServerNotification::AuthRecoveryCompleted(notification) => {
-                eprintln!("{}", notification.message.style(self.green));
+                self.output
+                    .stderr(format_args!("{}", notification.message.style(self.green)));
                 CodexStatus::Running
             }
             ServerNotification::Error(notification) => {
-                eprintln!(
-                    "{} {}",
-                    "ERROR:".style(self.red).style(self.bold),
-                    notification.error
-                );
+                self.render_turn_error(&notification.error);
                 CodexStatus::Running
             }
             ServerNotification::DeprecationNotice(notification) => {
-                eprintln!(
+                self.output.stderr(format_args!(
                     "{} {}",
                     "deprecated:".style(self.yellow).style(self.bold),
                     notification.summary
-                );
+                ));
                 if let Some(details) = notification.details {
-                    eprintln!("{}", details.style(self.dimmed));
+                    self.output
+                        .stderr(format_args!("{}", details.style(self.dimmed)));
                 }
                 CodexStatus::Running
             }
             ServerNotification::HookStarted(notification) => {
-                eprintln!(
+                self.output.stderr(format_args!(
                     "{} {}",
                     "hook:".style(self.bold),
                     format!("{:?}", notification.run.event_name).style(self.dimmed)
-                );
+                ));
                 CodexStatus::Running
             }
             ServerNotification::HookCompleted(notification) => {
-                eprintln!(
+                self.output.stderr(format_args!(
                     "{} {} {:?}",
                     "hook:".style(self.bold),
                     format!("{:?}", notification.run.event_name).style(self.dimmed),
                     notification.run.status
-                );
+                ));
                 CodexStatus::Running
             }
             ServerNotification::ItemStarted(notification) => {
@@ -315,12 +356,12 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                 CodexStatus::Running
             }
             ServerNotification::ModelRerouted(notification) => {
-                eprintln!(
+                self.output.stderr(format_args!(
                     "{} {} -> {}",
                     "model rerouted:".style(self.yellow).style(self.bold),
                     notification.from_model,
                     notification.to_model
-                );
+                ));
                 CodexStatus::Running
             }
             ServerNotification::ModelVerification(_) => CodexStatus::Running,
@@ -349,7 +390,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                     self.final_message_rendered = false;
                     self.emit_final_message_on_shutdown = false;
                     if let Some(error) = notification.turn.error {
-                        eprintln!("{} {}", "ERROR:".style(self.red).style(self.bold), error);
+                        self.render_turn_error(&error);
                     }
                     CodexStatus::InitiateShutdown
                 }
@@ -357,7 +398,8 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                     self.final_message = None;
                     self.final_message_rendered = false;
                     self.emit_final_message_on_shutdown = false;
-                    eprintln!("{}", "turn interrupted".style(self.dimmed));
+                    self.output
+                        .stderr(format_args!("{}", "turn interrupted".style(self.dimmed)));
                     CodexStatus::InitiateShutdown
                 }
                 TurnStatus::InProgress => CodexStatus::Running,
@@ -365,7 +407,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
             ServerNotification::TurnDiffUpdated(notification) => {
                 if notification.diff != self.last_turn_diff && !notification.diff.trim().is_empty()
                 {
-                    eprintln!("{}", notification.diff);
+                    self.output.stderr(format_args!("{}", notification.diff));
                 }
                 // Remember empty updates too, so a restored diff is rendered again.
                 self.last_turn_diff = notification.diff;
@@ -373,28 +415,44 @@ impl EventProcessor for EventProcessorWithHumanOutput {
             }
             ServerNotification::TurnPlanUpdated(notification) => {
                 if let Some(explanation) = notification.explanation {
-                    eprintln!("{}", explanation.style(self.italic));
+                    self.output
+                        .stderr(format_args!("{}", explanation.style(self.italic)));
                 }
                 for step in notification.plan {
                     match step.status {
                         codex_app_server_protocol::TurnPlanStepStatus::Completed => {
-                            eprintln!("  {} {}", "✓".style(self.green), step.step);
+                            self.output.stderr(format_args!(
+                                "  {} {}",
+                                "✓".style(self.green),
+                                step.step
+                            ));
                         }
                         codex_app_server_protocol::TurnPlanStepStatus::InProgress => {
-                            eprintln!("  {} {}", "→".style(self.cyan), step.step);
+                            self.output.stderr(format_args!(
+                                "  {} {}",
+                                "→".style(self.cyan),
+                                step.step
+                            ));
                         }
                         codex_app_server_protocol::TurnPlanStepStatus::Pending => {
-                            eprintln!(
+                            self.output.stderr(format_args!(
                                 "  {} {}",
                                 "•".style(self.dimmed),
                                 step.step.style(self.dimmed)
-                            );
+                            ));
                         }
                     }
                 }
                 CodexStatus::Running
             }
             ServerNotification::TurnStarted(_) => {
+                // A continuation skips shutdown, where recovered messages normally print.
+                if let Some(message) = self.final_message.take()
+                    && !self.final_message_rendered
+                {
+                    self.render_agent_message(&message);
+                }
+                self.final_message_rendered = false;
                 self.last_turn_diff.clear();
                 CodexStatus::Running
             }
@@ -403,10 +461,10 @@ impl EventProcessor for EventProcessorWithHumanOutput {
     }
 
     fn process_warning(&mut self, message: String) -> CodexStatus {
-        eprintln!(
+        self.output.stderr(format_args!(
             "{} {message}",
             "warning:".style(self.yellow).style(self.bold)
-        );
+        ));
         CodexStatus::Running
     }
 
@@ -422,22 +480,22 @@ impl EventProcessor for EventProcessorWithHumanOutput {
             && let (Some(path), Some(file)) = (self.last_message_path.as_deref(), output)
             && !(print_to_stdout && file.is_stdout())
         {
-            handle_last_message(self.final_message.as_deref(), path, file)
+            self.output
+                .handle_last_message(self.final_message.as_deref(), path, file)
         } else {
             Ok(())
         };
 
         if let Some(usage) = &self.last_total_token_usage {
-            eprintln!(
+            self.output.stderr(format_args!(
                 "{}\n{}",
                 "tokens used".style(self.dimmed),
                 format_with_separators(blended_total(usage))
-            );
+            ));
         }
 
-        #[allow(clippy::print_stdout)]
         if print_to_stdout && let Some(message) = self.final_message.as_deref() {
-            println!("{message}");
+            self.output.stdout(message.to_owned());
         } else if should_print_final_message_to_tty(
             self.emit_final_message_on_shutdown
                 .then_some(self.final_message.as_deref())
@@ -447,11 +505,11 @@ impl EventProcessor for EventProcessorWithHumanOutput {
             std::io::stderr().is_terminal(),
         ) && let Some(message) = self.final_message.as_deref()
         {
-            eprintln!(
+            self.output.stderr(format_args!(
                 "{}\n{}",
                 "codex".style(self.italic).style(self.magenta),
                 message
-            );
+            ));
         }
         output_result
     }
@@ -488,8 +546,8 @@ fn config_summary_entries(
     if config.model_provider.wire_api == WireApi::Responses {
         entries.push((
             "reasoning effort",
-            config
-                .model_reasoning_effort
+            session_configured_event
+                .reasoning_effort
                 .as_ref()
                 .map(std::string::ToString::to_string)
                 .unwrap_or_else(|| "none".to_string()),

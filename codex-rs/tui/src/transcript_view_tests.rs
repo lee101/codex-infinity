@@ -926,7 +926,7 @@ fn wheel_scrolling_pauses_selection_autoscroll_until_the_next_drag() {
 #[test]
 fn only_visible_history_is_laid_out_and_repeated_frames_reuse_it() {
     let renders = Arc::new(AtomicUsize::new(/*v*/ 0));
-    let cells = (0..10_000)
+    let mut cells = (0..10_000)
         .map(|index| {
             Arc::new(TestCell {
                 text: format!("message {index}"),
@@ -948,6 +948,23 @@ fn only_visible_history_is_laid_out_and_repeated_frames_reuse_it() {
         render(&mut view, &cells, /*width*/ 40, /*height*/ 20);
         assert_eq!(renders.load(Ordering::Relaxed), initial);
     }
+
+    // With older pages available, the app measures the preceding screenful after painting.
+    view.history = TranscriptHistoryState::Partial;
+    cells.extend((0..100).map(|_| {
+        Arc::new(crate::history_cell::ReasoningSummaryCell::new(
+            String::new(),
+            "hidden detail".into(),
+            std::path::Path::new("."),
+            /*transcript_only*/ true,
+        )) as Arc<dyn HistoryCell>
+    }));
+    render(&mut view, &cells, /*width*/ 40, /*height*/ 88);
+    assert!(!view.needs_history(&cells));
+    let warmed = renders.load(Ordering::Relaxed);
+    render(&mut view, &cells, /*width*/ 40, /*height*/ 88);
+    assert!(!view.needs_history(&cells));
+    assert_eq!(renders.load(Ordering::Relaxed), warmed);
 }
 
 #[test]
@@ -994,6 +1011,7 @@ fn resize_keeps_the_logical_reading_anchor() {
     assert!(!view.is_following());
     assert!(!view.unseen_activity);
     cells.push(cell("new output"));
+    assert!(parked_screen(&mut view, &cells, /*active*/ None).contains("new output"));
     render(&mut view, &cells, /*width*/ 20, /*height*/ 2);
     assert!(view.unseen_activity);
 }
@@ -1377,15 +1395,32 @@ fn user_prompt_has_a_background_without_a_terminal_palette() {
 }
 
 #[test]
-fn spoken_prompt_selection_keeps_its_fallback_contrast() {
+fn spoken_prompt_selection_keeps_its_surface_contrast() {
     use crate::history_cell::new_spoken_user_prompt;
     use crate::terminal_palette::rgb_color;
     use ratatui::style::Color;
     use ratatui::style::Modifier;
 
-    crate::terminal_palette::with_test_default_colors(
-        /*colors*/ None::<crate::terminal_probe::DefaultColors>,
-        || {
+    for (colors, foreground, background) in [
+        (None, (238, 238, 238), (68, 68, 68)),
+        (
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (30, 30, 30),
+                bg: (255, 255, 255),
+            }),
+            (30, 30, 30),
+            (249, 249, 249),
+        ),
+        (
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (238, 238, 238),
+                bg: (16, 16, 16),
+            }),
+            (238, 238, 238),
+            (54, 54, 54),
+        ),
+    ] {
+        crate::terminal_palette::with_test_default_colors(colors, || {
             let cells: Vec<Arc<dyn HistoryCell>> =
                 vec![Arc::new(new_spoken_user_prompt("one\nnext".into()))];
             for detailed in [false, true] {
@@ -1418,14 +1453,14 @@ fn spoken_prompt_selection_keeps_its_fallback_contrast() {
                     (
                         Some("one\n"),
                         Color::Red,
-                        rgb_color((238, 238, 238)),
-                        rgb_color((68, 68, 68)),
+                        rgb_color(foreground),
+                        rgb_color(background),
                         true
                     )
                 );
             }
-        },
-    );
+        });
+    }
 }
 
 fn parked_screen(
@@ -1437,14 +1472,15 @@ fn parked_screen(
         /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 8,
     );
     let mut buf = Buffer::empty(area);
-    view.render_parked(
-        area,
-        &mut buf,
-        cells,
+    let summary = view.sync_live_tool_summary(cells, /*enabled*/ true, active);
+    view.sync_tool_tail(
+        area.width,
+        /*key*/ None,
+        summary,
         active,
-        &[],
-        /*collapse_turn_details*/ true,
+        |_| Vec::new(),
     );
+    view.render_passive(area, &mut buf, cells);
     text(&buf).trim_end().to_owned()
 }
 

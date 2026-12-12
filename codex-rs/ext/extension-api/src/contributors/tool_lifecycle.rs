@@ -60,11 +60,26 @@ pub enum McpToolSource {
     Other,
 }
 
+/// In-memory attribution for the inputs that prompted a tool call. `Voice`
+/// identifies the media attachment attested by the embedding host, not the
+/// thread's currently active connection or a client-selected logical session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NativeRealtimeOrigin {
+    Typed,
+    Voice {
+        media_call_id: String,
+    },
+    #[default]
+    Ambiguous,
+}
+
 /// Read-only metadata and provenance captured from the MCP call that will execute.
 #[derive(Clone, Debug)]
 pub struct McpToolContext {
     tool: crate::McpToolInfo,
     source: McpToolSource,
+    server_origin: Option<String>,
+    native_realtime_origin: Option<(String, NativeRealtimeOrigin)>,
     /// Package ID of the plugin that registered this call's MCP server.
     pub plugin_id: Option<String>,
 }
@@ -105,13 +120,37 @@ impl McpToolContext {
         Self {
             tool,
             source,
+            server_origin: call.server_origin().map(str::to_owned),
+            native_realtime_origin: None,
             plugin_id: call.plugin_id().map(str::to_owned),
         }
+    }
+
+    /// Supplies the host's snapshot for the model step that issued the call.
+    pub fn with_native_realtime_origin(
+        mut self,
+        call_id: &str,
+        origin: NativeRealtimeOrigin,
+    ) -> Self {
+        self.native_realtime_origin = Some((call_id.to_owned(), origin));
+        self
+    }
+
+    /// Returns the invocation ID and input origin, as captured by the execution host.
+    pub fn native_realtime_origin(&self) -> Option<(&str, &NativeRealtimeOrigin)> {
+        self.native_realtime_origin
+            .as_ref()
+            .map(|(call_id, origin)| (call_id.as_str(), origin))
     }
 
     /// Returns frozen metadata for the exact model-visible MCP tool being executed.
     pub fn tool_info(&self) -> &crate::McpToolInfo {
         &self.tool
+    }
+
+    /// Returns the origin of the executable call's server connection.
+    pub fn server_origin(&self) -> Option<&str> {
+        self.server_origin.as_deref()
     }
 
     /// Returns the registration source captured with the executable call.

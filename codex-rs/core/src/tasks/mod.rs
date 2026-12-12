@@ -46,6 +46,7 @@ use crate::state::RunningTask;
 use crate::state::TaskKind;
 use crate::state::TurnState;
 use crate::turn_diff_tracker::TurnDiffTracker;
+use crate::turn_milestones::TurnMilestoneWatches;
 use codex_analytics::IncompleteReason;
 use codex_analytics::TurnProfileFact;
 use codex_analytics::TurnTokenUsageFact;
@@ -110,7 +111,7 @@ impl InterruptedTurnHistoryMarker {
         if !config.agent_interrupt_message_enabled {
             return Self::Disabled;
         }
-        if multi_agent_version == MultiAgentVersion::V2 {
+        if multi_agent_version.uses_v2_runtime() {
             Self::Developer
         } else {
             Self::ContextualUser
@@ -309,16 +310,39 @@ impl Session {
         self.start_task(turn_context, input, task).await
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "register the turn and its pending input atomically with the suspension fence"
-    )]
     pub(crate) async fn start_task<T: SessionTask>(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         input: Vec<TurnInput>,
         task: T,
     ) -> TurnInputSubmission {
+        self.register_task(turn_context, input, task, /*reservation*/ None)
+            .await
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "register the turn and its pending input atomically with the suspension fence"
+    )]
+    pub(crate) async fn register_task<T: SessionTask>(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        input: Vec<TurnInput>,
+        task: T,
+        reservation: Option<&Arc<Mutex<TurnState>>>,
+    ) -> TurnInputSubmission {
+        let superseded = |active: Option<&ActiveTurn>| {
+            reservation.is_some_and(|state| {
+                active.is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, state))
+            })
+        };
+        // Context construction can outlive the wake. Don't apply its plugin selection
+        // to a replacement turn. Setup can also yield, so check again at registration.
+        if reservation.is_some() && superseded(self.active_turn.lock().await.as_ref()) {
+            return TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded,
+            };
+        }
         self.activate_plugin_selection(&turn_context).await;
         // Inherited or recovered roots are applied before task start. Otherwise this
         // task owns its turn, including background work. Later mail cannot change it.
@@ -338,6 +362,7 @@ impl Session {
             .turn_timing_state
             .mark_turn_started(started_at)
             .await;
+        self.capture_persistent_clock_start(&turn_context);
         turn_context
             .turn_metadata_state
             .set_turn_started_at_unix_ms(turn_started_at_unix_ms);
@@ -351,6 +376,11 @@ impl Session {
             if self.turn_starts_closed() {
                 return TurnInputSubmission::NotSubmitted {
                     reason: NotSubmittedReason::ServerDraining,
+                };
+            }
+            if superseded(active.as_ref()) {
+                return TurnInputSubmission::NotSubmitted {
+                    reason: NotSubmittedReason::Superseded,
                 };
             }
             let turn = active.get_or_insert_with(ActiveTurn::default);
@@ -384,7 +414,7 @@ impl Session {
             .as_ref()
             .filter(|reporting| {
                 reporting.reporter.is_some()
-                    || turn_context.multi_agent_version == MultiAgentVersion::V2
+                    || turn_context.multi_agent_version.uses_v2_runtime()
                         && (!turn_context.session_source.is_non_root_agent()
                             || turn_context.session_source.get_agent_path().is_some())
             })
@@ -400,10 +430,19 @@ impl Session {
         debug_assert!(turn.task.is_none());
         // Keep mail in its queue until a task owns it. Suspension can save it if it wins this lock.
         let (pending_items, _) = self.input_queue.drain_mailbox_input_items().await;
+        // A follow-up can carry injections from a previous turn. Claim their IDs before admission.
+        for input in &pending_items {
+            if let TurnInput::ResponseItem(item) = input
+                && let Some(id) = item.item.id()
+            {
+                turn.injected_mail_ids.insert(id.clone());
+            }
+        }
         self.input_queue
             .extend_pending_input_for_turn_state(&turn_state, pending_items)
             .await;
         // Record lineage only when the task starts: settings changes can invalidate a reservation.
+        crate::cyber_access_program::record_prediction_source(self, &turn_context);
         self.record_started_turn(
             &turn_context.sub_id,
             (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
@@ -411,6 +450,13 @@ impl Session {
         .await;
         self.bind_realtime_handoffs_to_turn(&input, &turn_context.sub_id)
             .await;
+        if task_kind == TaskKind::Regular
+            && let Some(watches) = turn_context.extension_data.get::<TurnMilestoneWatches>()
+        {
+            turn_context
+                .turn_timing_state
+                .bind_milestone_watches(&watches);
+        }
         let host_admission = self.host_turn_admission();
         let (agent_execution_guard, task_input) = match &host_admission {
             Some(_) => {
@@ -432,6 +478,7 @@ impl Session {
         let ctx = Arc::clone(&turn_context);
         let task_for_run = Arc::clone(&task);
         let task_cancellation_token = cancellation_token.child_token();
+        self.bind_input_transcription(&turn_context, &task_cancellation_token);
         // Task-owned turn spans keep a core-owned span open for the
         // full task lifecycle after the submission dispatch span ends.
         let reasoning_effort = turn_context.effective_reasoning_effort_for_tracing();
@@ -451,6 +498,7 @@ impl Session {
             codex.turn.token_usage.total_tokens = field::Empty,
         );
         let storage_originator = AuthStorageOriginator::from_client_name(&turn_context.originator);
+        let span_link = codex_otel::SpanLink::capture(&task_span);
         let task_future = async move {
             let ctx_for_finish = Arc::clone(&ctx);
             let mut _tool_result_capture = None;
@@ -535,6 +583,7 @@ impl Session {
             .start_timer(TURN_E2E_DURATION_METRIC, &[])
             .ok();
         let running_task = RunningTask {
+            span_link,
             done,
             handle: AbortOnDropHandle::new(handle),
             kind: task_kind,
@@ -547,6 +596,7 @@ impl Session {
             cancellation_token,
             turn_context: Arc::clone(&turn_context),
             _agent_execution_guard: agent_execution_guard,
+            slot_released: self.track_worker_slot(),
             outcome_handoff,
             _diagnostics_guard: ACTIVE_TURNS.track(),
             _timer: timer,
@@ -610,6 +660,7 @@ impl Session {
         let triggered = wake_options.is_some();
         let start_options = wake_options.unwrap_or(previous_options);
         let options = NewTurnContextOptions {
+            client_turn_id: None,
             direct_only_tool_namespaces: start_options.direct_only_tool_namespaces,
             final_output_json_schema: start_options.final_output_json_schema,
             prompt_cache_ttl: start_options.prompt_cache_ttl,
@@ -644,19 +695,13 @@ impl Session {
             );
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
-        // Context construction can outlive an interrupt or replacement. Do not let
-        // start_task recreate a turn whose reservation is no longer ours.
-        if self
-            .active_turn
-            .lock()
-            .await
-            .as_ref()
-            .is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, &turn_state))
-        {
-            return;
-        }
-        self.start_task(turn_context, Vec::new(), RegularTask::new())
-            .await;
+        self.register_task(
+            turn_context,
+            Vec::new(),
+            RegularTask::new(),
+            Some(&turn_state),
+        )
+        .await;
     }
 
     pub(crate) fn interrupt_task(
@@ -697,8 +742,9 @@ impl Session {
                 self.handle_task_abort(
                     task,
                     reason.clone(),
-                    &active_turn.turn_state,
+                    &active_turn,
                     /*error*/ None,
+                    /*record_interrupted_turn_marker*/ true,
                     std::future::ready(()),
                 )
                 .await;
@@ -743,8 +789,14 @@ impl Session {
             return false;
         };
 
-        self.finish_turn_abort(active_turn, reason, error, publication)
-            .await;
+        self.finish_turn_abort(
+            active_turn,
+            reason,
+            error,
+            /*record_interrupted_turn_marker*/ true,
+            publication,
+        )
+        .await;
         true
     }
 
@@ -772,6 +824,7 @@ impl Session {
         mut active_turn: ActiveTurn,
         reason: TurnAbortReason,
         error: Option<ErrorEvent>,
+        record_interrupted_turn_marker: bool,
         publication: impl Future<Output = ()>,
     ) {
         let task = active_turn.task.take();
@@ -779,8 +832,9 @@ impl Session {
             self.handle_task_abort(
                 task,
                 reason.clone(),
-                &active_turn.turn_state,
+                &active_turn,
                 error,
+                record_interrupted_turn_marker,
                 publication,
             )
             .await;
@@ -791,6 +845,9 @@ impl Session {
         // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
         self.input_queue.clear_pending(&active_turn).await;
 
+        if active_turn.finishing.is_some() {
+            self.clear_taskless_turn(&active_turn.turn_state).await;
+        }
         if reason == TurnAbortReason::Interrupted {
             self.maybe_start_turn_for_pending_work().await;
         }
@@ -823,7 +880,14 @@ impl Session {
             && !self.work_budget().is_exhausted();
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
-        let (turn_state, unadmitted_task, initial_input, outcome_handoff, sampling_interrupted) = {
+        let (
+            turn_state,
+            unadmitted_task,
+            initial_input,
+            outcome_handoff,
+            slot_released,
+            sampling_interrupted,
+        ) = {
             let mut active = self.active_turn.lock().await;
             let active_turn = active.as_mut()?;
             if !Arc::ptr_eq(&active_turn.task.as_ref()?.turn_context, &turn_context) {
@@ -851,6 +915,7 @@ impl Session {
                     .then_some(task.task),
                 initial_input,
                 task.outcome_handoff,
+                task.slot_released,
                 sampling_interrupted,
             )
         };
@@ -921,6 +986,7 @@ impl Session {
         if sampling_interrupted || stop_cause.is_some() {
             self.record_interrupted_turn_history(&turn_context, stop_cause.as_ref())
                 .await;
+            self.flush_rollout_before_terminal_event().await;
         }
         drop(finish_recording);
         // A retry on the first error must start a new turn with the denied turn's input in history.
@@ -1073,6 +1139,7 @@ impl Session {
             EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: Some(turn_context.root_turn_id()),
                 turn_id: Some(turn_context.sub_id.clone()),
+                client_turn_id: turn_context.client_turn_id.clone(),
                 reason,
                 error,
                 started_at,
@@ -1090,6 +1157,7 @@ impl Session {
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: Some(turn_context.root_turn_id()),
                 turn_id: turn_context.sub_id.clone(),
+                client_turn_id: turn_context.client_turn_id.clone(),
                 last_agent_message,
                 error,
                 started_at,
@@ -1105,18 +1173,8 @@ impl Session {
             self.send_event(turn_context.as_ref(), event.clone()).await;
         }
 
-        let cleared_active_turn = {
-            let mut active = self.active_turn.lock().await;
-            if let Some(active_turn) = active.as_ref()
-                && active_turn.task.is_none()
-                && Arc::ptr_eq(&active_turn.turn_state, &turn_state)
-            {
-                *active = None;
-                true
-            } else {
-                false
-            }
-        };
+        let cleared_active_turn = self.clear_taskless_turn(&turn_state).await;
+        drop(slot_released);
         if saved_guardian_completion {
             // The parent can request another review as soon as it receives this event.
             self.send_event(turn_context.as_ref(), event).await;
@@ -1142,7 +1200,16 @@ impl Session {
         let (EventMsg::TurnComplete(_), Some(tracker)) = (terminal_event, tracker) else {
             return;
         };
-        let unified_diff = tracker.lock().await.get_unified_diff();
+        let (edits, unified_diff) = {
+            let tracker = tracker.lock().await;
+            (tracker.file_edits(), tracker.get_unified_diff())
+        };
+        if let Some(edits) = edits
+            && let Some(thread) = &self.services.live_thread
+            && let Some(send) = thread.file_edit_subscriber()
+        {
+            send(&turn.sub_id, edits);
+        }
         if let Some(unified_diff) = unified_diff {
             self.send_event(turn, EventMsg::TurnDiff(TurnDiffEvent { unified_diff }))
                 .await;
@@ -1172,7 +1239,7 @@ impl Session {
     pub(crate) async fn close_unified_exec_processes(&self) {
         self.services
             .unified_exec_manager
-            .terminate_all_processes()
+            .terminate_all_processes(/*graceful*/ true)
             .await;
     }
 
@@ -1206,22 +1273,68 @@ impl Session {
             )
             .await;
         }
+    }
+
+    async fn flush_rollout_before_terminal_event(&self) {
         // Clients may re-read the rollout as soon as they receive the terminal event.
         if let Err(err) = self.flush_rollout().await {
-            warn!("failed to flush interrupted-turn history before terminal event: {err}");
+            warn!("failed to flush rollout before terminal event: {err}");
         }
+    }
+
+    /// Injection acknowledges queueing. After the task stops, save its mail
+    /// before interruption or suspension discards the remaining input.
+    pub(crate) async fn record_pending_agent_mail(&self, context: &TurnContext, turn: &ActiveTurn) {
+        let model_info = context.capture_current_model_info();
+        let mut remaining_input = Vec::new();
+        for entry in self
+            .input_queue
+            .take_pending_input_for_turn_state(&turn.turn_state)
+            .await
+        {
+            match entry {
+                InputQueueEntry {
+                    input: TurnInput::ResponseItem(item),
+                    additional_context,
+                } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
+                    if let Some(additional_context) = additional_context {
+                        record_delivered_additional_context(
+                            self,
+                            context,
+                            &model_info,
+                            &additional_context,
+                        )
+                        .await;
+                    }
+                    self.record_annotated_conversation_items(context, &model_info, vec![item])
+                        .await;
+                }
+                entry => remaining_input.push(entry),
+            }
+        }
+        // Existing cleanup requeues native terminal results from this input.
+        self.input_queue
+            .extend_pending_input_for_turn_state(&turn.turn_state, remaining_input)
+            .await;
     }
 
     async fn handle_task_abort(
         self: &Arc<Self>,
         task: RunningTask,
         reason: TurnAbortReason,
-        turn_state: &Mutex<TurnState>,
+        active_turn: &ActiveTurn,
         error: Option<ErrorEvent>,
+        record_interrupted_turn_marker: bool,
         publication: impl Future<Output = ()>,
     ) {
+        let turn_state = active_turn.turn_state.as_ref();
+        let finish_recording = active_turn
+            .finishing
+            .clone()
+            .map(CancellationToken::drop_guard);
         let sub_id = task.turn_context.sub_id.clone();
         if task.cancellation_token.is_cancelled() {
+            drop(finish_recording);
             publication.await;
             self.emit_turn_abort_lifecycle(reason, task.turn_context.extension_data.as_ref())
                 .await;
@@ -1292,50 +1405,19 @@ impl Session {
             .await;
 
         if reason == TurnAbortReason::Interrupted {
-            // Injection acknowledges queueing. Preserve accepted agent mail before
-            // teardown discards pending input and the host observes TurnAborted.
-            let model_info = task.turn_context.capture_current_model_info();
-            let mut remaining_input = Vec::new();
-            for input in self
-                .input_queue
-                .take_pending_input_for_turn_state(turn_state)
-                .await
-            {
-                match input {
-                    InputQueueEntry {
-                        input: TurnInput::ResponseItem(item),
-                        additional_context,
-                    } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
-                        if let Some(context) = additional_context {
-                            record_delivered_additional_context(
-                                self,
-                                &task.turn_context,
-                                &model_info,
-                                &context,
-                            )
-                            .await;
-                        }
-                        self.record_annotated_conversation_items(
-                            &task.turn_context,
-                            &model_info,
-                            vec![item],
-                        )
-                        .await;
-                    }
-                    input => remaining_input.push(input),
-                }
-            }
-            // Existing cleanup requeues native terminal results from this input.
-            self.input_queue
-                .extend_pending_input_for_turn_state(turn_state, remaining_input)
+            self.record_pending_agent_mail(&task.turn_context, active_turn)
                 .await;
-            self.record_interrupted_turn_history(
-                &task.turn_context,
-                error
-                    .as_ref()
-                    .and_then(|error| error.codex_error_info.as_ref()),
-            )
-            .await;
+            if record_interrupted_turn_marker {
+                self.record_interrupted_turn_history(
+                    &task.turn_context,
+                    error
+                        .as_ref()
+                        .and_then(|error| error.codex_error_info.as_ref()),
+                )
+                .await;
+            }
+            self.flush_rollout_before_terminal_event().await;
+            drop(finish_recording);
             run_turn_interrupt_hooks(self, &task.turn_context, turn_state).await;
         }
 
@@ -1365,6 +1447,7 @@ impl Session {
         let event = EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: Some(task.turn_context.root_turn_id()),
             turn_id: Some(task.turn_context.sub_id.clone()),
+            client_turn_id: task.turn_context.client_turn_id.clone(),
             reason,
             error,
             started_at,

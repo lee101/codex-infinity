@@ -733,7 +733,7 @@ async fn account_read_refresh_token_is_noop_in_external_mode() -> Result<()> {
     Ok(())
 }
 
-async fn respond_to_refresh_request(
+pub(super) async fn respond_to_refresh_request(
     mcp: &mut TestAppServer,
     access_token: &str,
     chatgpt_account_id: &str,
@@ -1453,6 +1453,8 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
         }
     );
 
+    workspace_switching::assert_single_login_only(&mut mcp, codex_home.path()).await?;
+
     if managed_access_keys {
         let mut expected_logout_config = expected_config;
         let expected_logout_config_root = expected_logout_config
@@ -1524,24 +1526,10 @@ async fn login_amazon_bedrock_rejects_non_bedrock_provider_override_without_chan
     assert_eq!(load_file_auth(codex_home.path())?, expected_auth);
     assert_eq!(read_config_toml(codex_home.path())?, expected_config);
 
-    let maybe_completed = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/login/completed"),
-    )
-    .await;
-    assert!(
-        maybe_completed.is_err(),
-        "account/login/completed should not be emitted when the provider is overridden"
-    );
-    let maybe_updated = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/updated"),
-    )
-    .await;
-    assert!(
-        maybe_updated.is_err(),
-        "account/updated should not be emitted when the provider is overridden"
-    );
+    mcp.assert_no_notification("account/login/completed", Duration::from_millis(500))
+        .await?;
+    mcp.assert_no_notification("account/updated", Duration::from_millis(500))
+        .await?;
 
     Ok(())
 }
@@ -1931,7 +1919,7 @@ async fn logout_managed_bedrock_preserves_changed_provider_without_experimental_
 }
 
 #[tokio::test]
-async fn managed_bedrock_login_requires_experimental_api() -> Result<()> {
+async fn experimental_login_and_saved_accounts_require_experimental_api() -> Result<()> {
     let codex_home = TempDir::new()?;
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
     let mut mcp = TestAppServer::builder()
@@ -1966,6 +1954,41 @@ async fn managed_bedrock_login_requires_experimental_api() -> Result<()> {
         error.error.message,
         "account/login/start.amazonBedrock requires experimentalApi capability"
     );
+    assert_eq!(load_file_auth(codex_home.path())?, None);
+
+    // The same non-experimental client can still sign in and log out normally.
+    let login_id = mcp
+        .send_login_account_api_key_request("test-api-key")
+        .await?;
+    assert_eq!(
+        mcp.read_response::<LoginAccountResponse>(login_id).await?,
+        LoginAccountResponse::ApiKey {}
+    );
+    let signed_in = load_file_auth(codex_home.path())?;
+    assert!(signed_in.is_some());
+    for (method, params) in [
+        (
+            "accountSession/list",
+            json!({"refreshWorkspaceMetadata": true}),
+        ),
+        ("accountSession/add", json!({"switchToAddedAccount": false})),
+        (
+            "accountSession/switch",
+            json!({"sessionId": "login-a", "accountId": "workspace-a", "allowBrowserLogin": false}),
+        ),
+    ] {
+        let id = mcp.send_request(method, Some(params)).await?;
+        let error = mcp
+            .read_stream_until_error_message(RequestId::Integer(id))
+            .await?;
+        assert_eq!(
+            error.error.message,
+            format!("{method} requires experimentalApi capability")
+        );
+        assert_eq!(load_file_auth(codex_home.path())?, signed_in);
+    }
+    let logout_id = mcp.send_request("account/logout", /*params*/ None).await?;
+    let _: LogoutAccountResponse = mcp.read_response(logout_id).await?;
     assert_eq!(load_file_auth(codex_home.path())?, None);
     Ok(())
 }
@@ -2271,15 +2294,8 @@ async fn login_account_chatgpt_device_code_returns_error_when_disabled() -> Resu
         err.error.message
     );
 
-    let maybe_completed = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/login/completed"),
-    )
-    .await;
-    assert!(
-        maybe_completed.is_err(),
-        "account/login/completed should not be emitted when device code start fails"
-    );
+    mcp.assert_no_notification("account/login/completed", Duration::from_millis(500))
+        .await?;
     assert!(
         !codex_home.path().join("auth.json").exists(),
         "auth.json should not be created when device code start fails"
@@ -2723,15 +2739,8 @@ async fn login_account_chatgpt_device_code_failure_notifies_without_account_upda
         payload.error
     );
 
-    let maybe_updated = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/updated"),
-    )
-    .await;
-    assert!(
-        maybe_updated.is_err(),
-        "account/updated should not be emitted when device code login fails"
-    );
+    mcp.assert_no_notification("account/updated", Duration::from_millis(500))
+        .await?;
     assert!(
         !codex_home.path().join("auth.json").exists(),
         "auth.json should not be created when device code login fails"
@@ -2800,15 +2809,8 @@ async fn login_account_chatgpt_device_code_can_be_cancelled() -> Result<()> {
         "expected a non-empty error on device code cancel"
     );
 
-    let maybe_updated = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/updated"),
-    )
-    .await;
-    assert!(
-        maybe_updated.is_err(),
-        "account/updated should not be emitted when device code login is cancelled"
-    );
+    mcp.assert_no_notification("account/updated", Duration::from_millis(500))
+        .await?;
     assert!(
         !codex_home.path().join("auth.json").exists(),
         "auth.json should not be created when device code login is cancelled"
@@ -2865,15 +2867,8 @@ async fn login_account_chatgpt_start_can_be_cancelled() -> Result<()> {
         "expected a non-empty error on cancel"
     );
 
-    let maybe_updated = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/updated"),
-    )
-    .await;
-    assert!(
-        maybe_updated.is_err(),
-        "account/updated should not be emitted when login is cancelled"
-    );
+    mcp.assert_no_notification("account/updated", Duration::from_millis(500))
+        .await?;
     Ok(())
 }
 

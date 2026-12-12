@@ -1,10 +1,14 @@
-//! Read and persist pasted images on the TUI host. Text reads run on the clipboard worker.
+//! Read and persist pasted images on the TUI host. A pending paste owns its temporary
+//! files until the originating composer accepts them into the session's image registry.
 
+pub(crate) mod image_job;
 #[cfg(target_os = "macos")]
 mod macos;
 pub(crate) mod text;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+mod wsl_image;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,29 +20,71 @@ pub(crate) const MAX_PASTED_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Hold unsent copies for the TUI session, including drafts restored by path.
 #[derive(Debug, Default)]
-pub(crate) struct PastedImages(Mutex<HashMap<PathBuf, tempfile::TempPath>>);
+pub(crate) struct PastedImages(Mutex<HashMap<PathBuf, (tempfile::TempPath, std::ffi::OsString)>>);
 
 impl PastedImages {
     pub(crate) fn copy(
         &self,
         source: impl std::io::Read,
-        suffix: &str,
+        source_path: &Path,
     ) -> std::io::Result<PathBuf> {
-        let mut tmp = Builder::new()
+        let suffix = source_path
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy()))
+            .unwrap_or_default();
+        Ok(self.register(Self::stage(source, &suffix, Ok)?, source_path))
+    }
+
+    // Hand off the cleanup guard before the possibly long write. A cancelled job drops it immediately.
+    fn stage<T>(
+        source: impl std::io::Read,
+        suffix: &str,
+        own: impl FnOnce(tempfile::TempPath) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let (mut tmp, path) = Builder::new()
             .prefix("codex-clipboard-")
             .suffix(suffix)
-            .tempfile()?;
+            .tempfile()?
+            .into_parts();
+        let owned = own(path)?;
         if std::io::copy(&mut source.take(MAX_PASTED_IMAGE_BYTES + 1), &mut tmp)?
             > MAX_PASTED_IMAGE_BYTES
         {
             return Err(std::io::Error::other("image exceeds the 1 GiB input limit"));
         }
-        let path = tmp.path().to_path_buf();
+        Ok(owned)
+    }
+
+    pub(crate) fn register_clipboard(&self, files: Vec<tempfile::TempPath>) -> Vec<PathBuf> {
+        files
+            .into_iter()
+            .map(|file| self.register(file, Path::new("image.png")))
+            .collect()
+    }
+
+    fn register(&self, tmp: tempfile::TempPath, source_path: &Path) -> PathBuf {
+        let path = tmp.to_path_buf();
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(path.clone(), tmp.into_temp_path());
-        Ok(path)
+            .insert(
+                path.clone(),
+                (tmp, source_path.file_name().unwrap_or_default().to_owned()),
+            );
+        path
+    }
+
+    /// Only publish the original basename. The staged path stays private and identifies the bytes.
+    pub(crate) fn filename(&self, path: &Path) -> Option<String> {
+        let images = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = match images.get(path) {
+            Some((_, name)) => name.as_os_str(),
+            None => path.file_name()?,
+        };
+        name.to_str().map(str::to_owned)
     }
 
     pub(crate) fn clear(&self) {
@@ -55,7 +101,7 @@ impl PastedImages {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(path);
-        if let Some(copy) = copy
+        if let Some((copy, _)) = copy
             && let Err(mut err) = copy.keep()
         {
             err.path.disable_cleanup(/*disable_cleanup*/ true);
@@ -71,6 +117,9 @@ pub enum PasteImageError {
     ImageReadFailed(String),
     EncodeFailed(String),
     IoError(String),
+    TimedOut,
+    #[cfg(target_os = "linux")]
+    Cancelled,
 }
 
 impl PasteImageError {
@@ -87,10 +136,19 @@ impl std::fmt::Display for PasteImageError {
             PasteImageError::ImageReadFailed(msg) => write!(f, "could not read image: {msg}"),
             PasteImageError::EncodeFailed(msg) => write!(f, "could not encode image: {msg}"),
             PasteImageError::IoError(msg) => write!(f, "io error: {msg}"),
+            PasteImageError::TimedOut => write!(f, "clipboard image read timed out"),
+            #[cfg(target_os = "linux")]
+            PasteImageError::Cancelled => write!(f, "clipboard image paste cancelled"),
         }
     }
 }
 impl std::error::Error for PasteImageError {}
+
+impl From<std::io::Error> for PasteImageError {
+    fn from(error: std::io::Error) -> Self {
+        Self::IoError(error.to_string())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodedImageFormat {
@@ -109,54 +167,76 @@ impl EncodedImageFormat {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PastedImageInfo {
-    pub width: u32,
-    pub height: u32,
-    pub encoded_format: EncodedImageFormat, // Always PNG for now.
-}
-
-/// Read the first clipboard image and encode it as a PNG attachment.
+/// Recognize the first image before checking model support so text pastes still fall back.
 #[cfg(not(target_os = "android"))]
-pub fn paste_image_as_png() -> Result<(Vec<u8>, PastedImageInfo), PasteImageError> {
-    let _span = tracing::debug_span!("paste_image_as_png").entered();
-    tracing::debug!("attempting clipboard image read");
+pub(crate) fn read_clipboard_images(
+    keep_reading: impl Fn() -> bool + Copy,
+) -> Result<impl Iterator<Item = image::DynamicImage>, PasteImageError> {
+    let _span = tracing::debug_span!("read_clipboard_images").entered();
     let mut clipboard = arboard::Clipboard::new()
         .map_err(|e| PasteImageError::ClipboardUnavailable(e.to_string()))?;
-    let image = read_clipboard_image(&mut clipboard)?;
+    let files = clipboard.get().file_list().unwrap_or_default();
+    let files = files.into_iter().take_while(move |_| keep_reading());
+    clipboard_images(files, move || {
+        if !keep_reading() {
+            return Err(PasteImageError::TimedOut);
+        }
+        read_clipboard_bitmap(&mut clipboard)
+    })
+}
 
-    let span = tracing::debug_span!("encode_image", byte_length = tracing::field::Empty).entered();
-    let mut png = std::io::Cursor::new(Vec::new());
-    image
-        .write_to(&mut png, image::ImageFormat::Png)
-        .map_err(|e| PasteImageError::EncodeFailed(e.to_string()))?;
-    span.record("byte_length", png.get_ref().len());
-    let info = PastedImageInfo {
-        width: image.width(),
-        height: image.height(),
-        encoded_format: EncodedImageFormat::Png,
+/// Stage one PNG at a time. The caller owns each path before the write starts and
+/// must discard the whole batch on error.
+pub(crate) fn stage_images(
+    images: impl IntoIterator<Item = image::DynamicImage>,
+    mut own: impl FnMut(tempfile::TempPath) -> std::io::Result<()>,
+) -> Result<(), PasteImageError> {
+    let mut remaining = MAX_PASTED_IMAGE_BYTES;
+    for image in images {
+        let span = tracing::debug_span!(
+            "encode_image",
+            width = image.width(),
+            height = image.height(),
+            byte_length = tracing::field::Empty
+        )
+        .entered();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|e| PasteImageError::EncodeFailed(e.to_string()))?;
+        span.record("byte_length", png.get_ref().len());
+        remaining = remaining
+            .checked_sub(png.get_ref().len() as u64)
+            .ok_or_else(|| std::io::Error::other("pasted images exceed the 1 GiB input limit"))?;
+        PastedImages::stage(png.get_ref().as_slice(), ".png", &mut own)?;
+    }
+    Ok(())
+}
+
+/// A clipboard bitmap may be a preview of the copied files. Use it only if none decode.
+#[cfg(not(target_os = "android"))]
+fn clipboard_images(
+    files: impl IntoIterator<Item = PathBuf>,
+    bitmap: impl FnOnce() -> Result<image::DynamicImage, PasteImageError>,
+) -> Result<impl Iterator<Item = image::DynamicImage>, PasteImageError> {
+    let mut images = files.into_iter().filter_map(|path| {
+        if !path.is_file() {
+            return None;
+        }
+        let reader = image::ImageReader::open(path).ok()?;
+        crate::image_decode::decode_oriented(reader, image::Limits::default()).ok()
+    });
+    let first = match images.next() {
+        Some(image) => image,
+        None => bitmap()?,
     };
-    Ok((png.into_inner(), info))
+    Ok(std::iter::once(first).chain(images))
 }
 
 #[cfg(not(target_os = "android"))]
-fn read_clipboard_image(
+fn read_clipboard_bitmap(
     clipboard: &mut arboard::Clipboard,
 ) -> Result<image::DynamicImage, PasteImageError> {
-    // A copied file takes precedence over its clipboard preview.
-    let files = clipboard.get().file_list().unwrap_or_default();
-    if let Some(image) = files.into_iter().find_map(|path| {
-        let reader = image::ImageReader::open(path).ok()?;
-        crate::image_decode::decode_oriented(reader, image::Limits::default()).ok()
-    }) {
-        tracing::debug!(
-            "clipboard image opened from file: {}x{}",
-            image.width(),
-            image.height()
-        );
-        return Ok(image);
-    }
-
     #[cfg(target_os = "macos")]
     if let Some(image) = macos::clipboard_image() {
         return Ok(image);
@@ -196,7 +276,9 @@ fn read_clipboard_image(
 
 /// Android/Termux does not support arboard; return a clear error.
 #[cfg(target_os = "android")]
-pub fn paste_image_as_png() -> Result<(Vec<u8>, PastedImageInfo), PasteImageError> {
+pub(crate) fn read_clipboard_images(
+    _keep_reading: impl Fn() -> bool,
+) -> Result<std::iter::Empty<image::DynamicImage>, PasteImageError> {
     Err(PasteImageError::ClipboardUnavailable(
         "clipboard image paste is unsupported on Android".into(),
     ))
@@ -204,9 +286,11 @@ pub fn paste_image_as_png() -> Result<(Vec<u8>, PastedImageInfo), PasteImageErro
 
 /// WSL can read the Windows clipboard even when arboard cannot.
 #[cfg(target_os = "linux")]
-pub(crate) fn try_wsl_clipboard_fallback(
+fn try_wsl_clipboard_fallback(
     error: PasteImageError,
-) -> Result<(Vec<u8>, PastedImageInfo), PasteImageError> {
+    deadline: std::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<u8>, PasteImageError> {
     use PasteImageError::ClipboardUnavailable;
     use PasteImageError::NoImage;
 
@@ -220,31 +304,73 @@ pub(crate) fn try_wsl_clipboard_fallback(
     }
 
     tracing::debug!("attempting Windows PowerShell clipboard fallback");
+    // WinForms can read bitmaps in both Windows PowerShell 5.1 and PowerShell 7.
     // Return bytes so no Windows temp files are needed, even for a rejected paste.
-    let script = r#"$img = Get-Clipboard -Format Image; if ($null -eq $img) { exit 1 }; $png = New-Object System.IO.MemoryStream; $img.Save($png, [System.Drawing.Imaging.ImageFormat]::Png); if ($png.Length -gt 1GB) { exit 1 }; $png.WriteTo([Console]::OpenStandardOutput())"#;
-    for cmd in ["powershell.exe", "pwsh", "powershell"] {
-        let Ok(output) = std::process::Command::new(cmd)
-            .args(["-NoProfile", "-Command", script])
-            .output()
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$img = [System.Windows.Forms.Clipboard]::GetImage()
+if ($null -eq $img) { exit 1 }
+$png = New-Object System.IO.MemoryStream
+$img.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+if ($png.Length -gt 1GB) { exit 1 }
+$png.WriteTo([Console]::OpenStandardOutput())
+"#;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let on_path = ["powershell.exe", "pwsh", "powershell", "pwsh.exe"]
+        .into_iter()
+        .map(|name| crate::command_output::wsl_command(Path::new(name)));
+    // With Windows PATH import disabled, resolve the installed engines in the child
+    // so even drive translation and executable lookup share the paste deadline.
+    let installed = [
+        "Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "Program Files/PowerShell/7/pwsh.exe",
+    ]
+    .into_iter()
+    .map(|location| {
+        let mut command = crate::command_output::wsl_command(Path::new("/bin/sh"));
+        command.args([
+            "-c",
+            r#"
+if [ -x /bin/wslpath ]; then
+    drive=$(/bin/wslpath -u 'C:\') || exit 1
+else
+    /usr/bin/mountpoint -q /mnt/c || exit 1
+    drive=/mnt/c
+fi
+case "$drive" in /*) ;; *) exit 1 ;; esac
+exe="${drive%/}/$1"
+shift
+[ "$exe" -ef "$(command -v "${exe##*/}")" ] && exit 1
+exec "$exe" "$@"
+"#,
+            "codex-wsl-image",
+            location,
+        ]);
+        command
+    });
+    for mut command in on_path.chain(installed) {
+        // Avoid workspace-relative assembly loads and excessively long WSL working directories.
+        command
+            .current_dir("/")
+            .args(["-NoProfile", "-Command", script]);
+        let Some(output) = runtime.block_on(wsl_image::read_command(
+            command,
+            deadline,
+            cancel,
+            MAX_PASTED_IMAGE_BYTES,
+        ))?
         else {
             continue;
         };
-        if !output.status.success() {
-            continue;
-        }
-        let reader = image::ImageReader::with_format(
-            std::io::Cursor::new(&output.stdout),
-            image::ImageFormat::Png,
-        );
-        if let Ok((width, height)) = reader.into_dimensions() {
-            return Ok((
-                output.stdout,
-                PastedImageInfo {
-                    width,
-                    height,
-                    encoded_format: EncodedImageFormat::Png,
-                },
-            ));
+        let reader =
+            image::ImageReader::with_format(std::io::Cursor::new(&output), image::ImageFormat::Png);
+        if reader.into_dimensions().is_ok() {
+            return Ok(output);
         }
     }
     Err(error)
@@ -262,6 +388,7 @@ pub(crate) fn normalize_pasted_search_query(pasted: &str) -> Option<String> {
 /// - `file://` URLs (converted to local paths)
 /// - Windows/UNC paths
 /// - shell-escaped single paths (via `shlex`)
+/// - literal paths when shell quoting is invalid (for example, `O'Brien.png`)
 pub fn normalize_pasted_path(pasted: &str) -> Option<PathBuf> {
     let pasted = pasted.trim();
     let unquoted = pasted
@@ -285,11 +412,18 @@ pub fn normalize_pasted_path(pasted: &str) -> Option<PathBuf> {
         unquoted.to_owned()
     } else {
         let mut parts = shlex::Shlex::new(pasted);
-        let part = parts.next()?;
-        if parts.next().is_some() {
+        let part = parts.next();
+        // Exhaust the iterator: an unmatched quote may follow multiple complete words.
+        let has_more_parts = parts.by_ref().count() > 0;
+        // A filename can contain an unmatched quote. Keep the exact pasted spelling on a
+        // parse error: a partial shell result could identify a different file.
+        if parts.had_error {
+            pasted.to_owned()
+        } else if has_more_parts {
             return None;
+        } else {
+            part?
         }
-        part
     };
 
     #[cfg(target_os = "linux")]
@@ -411,6 +545,10 @@ pub fn pasted_image_format(path: &Path) -> EncodedImageFormat {
         _ => EncodedImageFormat::Other,
     }
 }
+
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "clipboard_paste_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 mod pasted_search_query_tests {

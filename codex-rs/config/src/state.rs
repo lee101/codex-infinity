@@ -2,6 +2,7 @@ use crate::CONFIG_TOML_FILE;
 use crate::config_requirements::ConfigRequirements;
 use crate::config_requirements::ConfigRequirementsToml;
 use crate::format_config_layer_source;
+use crate::mcp_header_helper::validate_http_headers_helper_grants;
 
 use super::fingerprint::record_origins;
 use super::fingerprint::version_for_toml;
@@ -252,6 +253,9 @@ impl ConfigLayerEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigLayerStack {
+    /// Host reload generation captured before reading the user layer. An MCP-only
+    /// refresh retains this value along with the previous user settings.
+    pub user_config_generation: u64,
     /// Runtime-only EMA authority; it does not change the configuration's contents.
     cloud_config_binding: Option<crate::CloudConfigBundleBinding>,
     /// Runtime-only cancellation inherited by config snapshots and pending EMA startups.
@@ -262,12 +266,17 @@ pub struct ConfigLayerStack {
     /// Construction validates provider definitions and reports serialization errors,
     /// so `effective_config()` can replace complete entries without a fallible conversion.
     model_provider_requirements: Option<TomlValue>,
+    /// Pin in effect when the session loaded its catalog, cleared if Guardian revokes it.
+    loaded_model_catalog_pin: Option<AbsolutePathBuf>,
     /// Layers are listed from lowest precedence (base) to highest (top), so
     /// later entries override earlier ones. Snapshots share immutable entries;
     /// changing a layer replaces only that entry in the snapshot's own list.
     layers: Vec<Arc<ConfigLayerEntry>>,
     /// Guardian's fallback layers apart from the retained user and session layers.
     guardian_config: Option<Arc<[GuardianFallbackLayer]>>,
+    /// Source of the active fallback. User reloads can change layers before Guardian
+    /// publishes new policy text.
+    managed_guardian_fallback: bool,
     /// Runtime source validity for the independently published Guardian snapshot.
     guardian_binding: Option<crate::CloudConfigBundleBinding>,
 
@@ -279,6 +288,9 @@ pub struct ConfigLayerStack {
     /// sources. This preserves the original allow-lists so they can be
     /// surfaced via APIs. Keep it off the stack of futures that carry a config.
     requirements_toml: Box<ConfigRequirementsToml>,
+
+    /// Host constraint on merged app preferences. Never read from user configuration.
+    app_tool_preapproval_disabled: bool,
 
     /// Whether execpolicy should skip `.rules` files from user and project config-layer folders.
     ignore_user_and_project_exec_policy_rules: bool,
@@ -296,15 +308,19 @@ pub struct ConfigLayerStack {
 impl PartialEq for ConfigLayerStack {
     fn eq(&self, other: &Self) -> bool {
         let Self {
+            user_config_generation: _,
             cloud_config_binding: _,
             mcp_ema_cancellation: _,
             applied_config_server,
             model_provider_requirements,
+            loaded_model_catalog_pin,
             layers,
             guardian_config,
+            managed_guardian_fallback,
             guardian_binding: _,
             requirements,
             requirements_toml,
+            app_tool_preapproval_disabled,
             ignore_user_and_project_exec_policy_rules,
             startup_warnings,
             is_projectless,
@@ -312,10 +328,13 @@ impl PartialEq for ConfigLayerStack {
         } = self;
         applied_config_server == &other.applied_config_server
             && model_provider_requirements == &other.model_provider_requirements
+            && loaded_model_catalog_pin == &other.loaded_model_catalog_pin
             && guardian_config == &other.guardian_config
+            && *managed_guardian_fallback == other.managed_guardian_fallback
             && layers == &other.layers
             && requirements == &other.requirements
             && requirements_toml == &other.requirements_toml
+            && *app_tool_preapproval_disabled == other.app_tool_preapproval_disabled
             && *ignore_user_and_project_exec_policy_rules
                 == other.ignore_user_and_project_exec_policy_rules
             && startup_warnings == &other.startup_warnings
@@ -351,21 +370,29 @@ impl ConfigLayerStack {
         let model_provider_requirements = Some(crate::model_provider_requirements::to_config(
             &requirements_toml,
         )?);
-        let stack = Self {
+        let mut stack = Self {
+            user_config_generation: 0,
             cloud_config_binding: None,
             mcp_ema_cancellation: crate::McpEmaCancellation::default(),
             applied_config_server: None,
             model_provider_requirements,
+            loaded_model_catalog_pin: requirements
+                .model_catalog_json
+                .as_ref()
+                .map(|pin| pin.value.clone()),
             guardian_config: None,
+            managed_guardian_fallback: false,
             guardian_binding: None,
             layers: layers.into_iter().map(Arc::new).collect(),
             requirements,
             requirements_toml: Box::new(requirements_toml),
+            app_tool_preapproval_disabled: false,
             ignore_user_and_project_exec_policy_rules: false,
             startup_warnings: None,
             is_projectless: false,
             project_trust: None,
         };
+        stack.managed_guardian_fallback = stack.resolve_managed_guardian_fallback();
         stack.validate_project_mitm_profiles()?;
         Ok(stack)
     }
@@ -390,6 +417,17 @@ impl ConfigLayerStack {
                     )
                 }),
         )
+    }
+
+    /// When disabled, explicit app tool preapprovals use normal approval checks.
+    /// Managed requirements retain their own precedence.
+    pub fn with_app_tool_preapproval_disabled(mut self, disabled: bool) -> Self {
+        self.app_tool_preapproval_disabled = disabled;
+        self
+    }
+
+    pub fn app_tool_preapproval_disabled(&self) -> bool {
+        self.app_tool_preapproval_disabled
     }
 
     pub fn with_user_and_project_exec_policy_rules_ignored(
@@ -450,6 +488,10 @@ impl ConfigLayerStack {
 
     /// Replaces only Guardian requirements, managed fallbacks, and source validity.
     pub fn apply_guardian_policy(&mut self, snapshot: &crate::GuardianPolicySnapshot) {
+        // A policy refresh can revoke trust in the loaded catalog, but cannot load a new one.
+        if self.loaded_model_catalog_pin != snapshot.policy.requirements_toml.model_catalog_json {
+            self.loaded_model_catalog_pin = None;
+        }
         copy_guardian_requirements(
             &mut self.requirements,
             &mut self.requirements_toml,
@@ -473,6 +515,7 @@ impl ConfigLayerStack {
         };
         fallbacks.extend_from_slice(&snapshot.managed_config);
         self.guardian_config = Some(fallbacks.into());
+        self.managed_guardian_fallback = self.resolve_managed_guardian_fallback();
         self.guardian_binding = snapshot.binding.clone();
     }
 
@@ -500,26 +543,56 @@ impl ConfigLayerStack {
                 .filter_map(GuardianFallbackLayer::project)
                 .collect()
         }));
+        self.retain_guardian_threshold_inputs_from(current);
         self.guardian_binding = current.guardian_policy_binding().cloned();
+    }
+
+    /// MCP reloads retain the loaded catalog and the active Guardian policy text.
+    pub fn retain_guardian_threshold_inputs_from(&mut self, current: &Self) {
+        self.managed_guardian_fallback = current.managed_guardian_fallback;
+        self.loaded_model_catalog_pin
+            .clone_from(&current.loaded_model_catalog_pin);
+    }
+
+    /// A newly required path cannot vouch for a catalog loaded before the requirement.
+    pub fn loaded_model_catalog_is_pinned(&self) -> bool {
+        self.loaded_model_catalog_pin.is_some()
+            && self.loaded_model_catalog_pin == self.requirements_toml.model_catalog_json
+    }
+
+    fn guardian_fallback_layers(&self) -> Vec<GuardianFallbackLayer> {
+        let mut layers = self.guardian_config.as_deref().unwrap_or_default().to_vec();
+        layers.extend(
+            self.layers_low_to_high()
+                .filter(|layer| {
+                    self.guardian_config.is_none() || is_user_or_session_layer(&layer.name)
+                })
+                .filter_map(GuardianFallbackLayer::project),
+        );
+        layers.sort_by_key(|layer| layer.source.precedence());
+        layers
+    }
+
+    /// Whether the effective fallback policy comes from a managed layer.
+    pub fn has_managed_guardian_fallback(&self) -> bool {
+        self.managed_guardian_fallback
+    }
+
+    fn resolve_managed_guardian_fallback(&self) -> bool {
+        self.guardian_fallback_layers()
+            .iter()
+            .rev()
+            .find_map(|layer| {
+                let policy = layer.value.get("policy")?.as_str()?;
+                Some(is_managed_guardian_layer(&layer.source) && !policy.trim().is_empty())
+            })
+            .unwrap_or(false)
     }
 
     /// Resolves policy text after merging refreshed and retained layers in precedence order.
     pub fn guardian_config(&self) -> std::io::Result<crate::config_toml::AutoReviewToml> {
-        let local = self
-            .layers_low_to_high()
-            .filter(|layer| self.guardian_config.is_none() || is_user_or_session_layer(&layer.name))
-            .filter_map(GuardianFallbackLayer::project)
-            .collect::<Vec<_>>();
-        let mut layers = self
-            .guardian_config
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .chain(&local)
-            .collect::<Vec<_>>();
-        layers.sort_by_key(|layer| layer.source.precedence());
         let mut fallback = TomlValue::Table(Default::default());
-        for layer in layers {
+        for layer in self.guardian_fallback_layers() {
             merge_toml_values(&mut fallback, &layer.value);
         }
         fallback
@@ -648,7 +721,8 @@ impl ConfigLayerStack {
         );
         validate_enabled_config_layers(std::slice::from_ref(&user_layer))?;
 
-        let mut layers = self.layers.clone();
+        let mut stack = self.clone();
+        let layers = &mut stack.layers;
         if let Some(index) = layers.iter().position(|layer| {
             matches!(
                 &layer.name,
@@ -664,22 +738,7 @@ impl ConfigLayerStack {
             Some(index) => layers.insert(index, Arc::new(user_layer)),
             None => layers.push(Arc::new(user_layer)),
         }
-        Ok(Self {
-            layers,
-            cloud_config_binding: self.cloud_config_binding.clone(),
-            mcp_ema_cancellation: self.mcp_ema_cancellation.clone(),
-            applied_config_server: self.applied_config_server.clone(),
-            model_provider_requirements: self.model_provider_requirements.clone(),
-            guardian_config: self.guardian_config.clone(),
-            guardian_binding: self.guardian_binding.clone(),
-            requirements: self.requirements.clone(),
-            requirements_toml: self.requirements_toml.clone(),
-            ignore_user_and_project_exec_policy_rules: self
-                .ignore_user_and_project_exec_policy_rules,
-            startup_warnings: self.startup_warnings.clone(),
-            is_projectless: self.is_projectless,
-            project_trust: self.project_trust.clone(),
-        })
+        Ok(stack)
     }
 
     /// Adds local session configuration while retaining independently owned runtime snapshots.
@@ -749,18 +808,15 @@ impl ConfigLayerStack {
     /// Returns a new stack with the user layer copied from `other`, preserving
     /// every non-user layer already present in this stack.
     pub fn with_user_layer_from(&self, other: &Self) -> Self {
+        let mut stack = self.clone();
+        stack.user_config_generation = other.user_config_generation;
+        let layers = &mut stack.layers;
+        layers.retain(|layer| !matches!(layer.name, ConfigLayerSource::User { .. }));
         let user_layers = other
             .layers
             .iter()
             .filter(|layer| matches!(layer.name, ConfigLayerSource::User { .. }))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut layers = self
-            .layers
-            .iter()
-            .filter(|layer| !matches!(layer.name, ConfigLayerSource::User { .. }))
-            .cloned()
-            .collect::<Vec<_>>();
+            .cloned();
         for user_layer in user_layers {
             match layers
                 .iter()
@@ -770,22 +826,7 @@ impl ConfigLayerStack {
                 None => layers.push(user_layer),
             }
         }
-        Self {
-            layers,
-            cloud_config_binding: self.cloud_config_binding.clone(),
-            mcp_ema_cancellation: self.mcp_ema_cancellation.clone(),
-            applied_config_server: self.applied_config_server.clone(),
-            model_provider_requirements: self.model_provider_requirements.clone(),
-            guardian_config: self.guardian_config.clone(),
-            guardian_binding: self.guardian_binding.clone(),
-            requirements: self.requirements.clone(),
-            requirements_toml: self.requirements_toml.clone(),
-            ignore_user_and_project_exec_policy_rules: self
-                .ignore_user_and_project_exec_policy_rules,
-            startup_warnings: self.startup_warnings.clone(),
-            is_projectless: self.is_projectless,
-            project_trust: self.project_trust.clone(),
-        }
+        stack
     }
 
     /// Returns the merged config-layer view.
@@ -797,8 +838,12 @@ impl ConfigLayerStack {
         for layer in self.layers_low_to_high() {
             merge_toml_values(&mut merged, &layer.name.effective_values(&layer.config));
         }
-        if let Some(requirements) = &self.model_provider_requirements {
-            crate::model_provider_requirements::apply(&mut merged, requirements);
+        if let Some(definitions) = &self.model_provider_requirements {
+            crate::model_provider_requirements::apply(
+                &mut merged,
+                &self.requirements_toml,
+                definitions,
+            );
         }
         merged
     }
@@ -905,6 +950,7 @@ pub(crate) fn validate_enabled_config_layers<'a>(
     layers: impl IntoIterator<Item = &'a ConfigLayerEntry>,
 ) -> std::io::Result<()> {
     for layer in layers.into_iter().filter(|layer| !layer.is_disabled()) {
+        validate_http_headers_helper_grants(layer)?;
         validate_shell_environment_policy_filter_config(&layer.config).map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

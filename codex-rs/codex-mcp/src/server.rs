@@ -42,8 +42,10 @@ pub(crate) enum McpCredentialPolicy {
 /// MCP server after runtime additions have been applied.
 #[derive(Debug, Clone)]
 pub struct EffectiveMcpServer {
+    pub(crate) parent_socket: Option<codex_rmcp_client::ParentSocket>,
     config: McpServerConfig,
     request_auth_provider: Option<McpRequestAuthSession>,
+    request_hook: Option<crate::McpRequestHookProvider>,
     credential_policy: McpCredentialPolicy,
     agent_plugin: bool,
     requires_read_only_mcp_tools: bool,
@@ -62,7 +64,9 @@ impl EffectiveMcpServer {
         Self {
             config,
             request_auth_provider: None,
+            request_hook: None,
             credential_policy,
+            parent_socket: None,
             agent_plugin: false,
             requires_read_only_mcp_tools: false,
         }
@@ -72,6 +76,10 @@ impl EffectiveMcpServer {
         self.credential_policy
     }
 
+    pub(crate) fn with_request_hook(mut self, hook: Option<crate::McpRequestHookProvider>) -> Self {
+        self.request_hook = hook;
+        self
+    }
     pub(crate) fn with_request_auth_provider(
         mut self,
         request_auth_provider: Option<McpRequestAuthProvider>,
@@ -80,6 +88,9 @@ impl EffectiveMcpServer {
         self
     }
 
+    pub(crate) fn request_hook(&self) -> Option<&crate::McpRequestHookProvider> {
+        self.request_hook.as_ref()
+    }
     pub(crate) fn request_auth_provider(&self) -> Option<&McpRequestAuthSession> {
         self.request_auth_provider.as_ref()
     }
@@ -129,6 +140,14 @@ impl EffectiveMcpServer {
             .as_ref()
             .and_then(|env| env.get("CODEX_MCP_PROTOCOL_VERSION"));
         mode.stdio_mode(version.map(OsStr::new)).ok()
+    }
+
+    pub(crate) fn with_parent_socket(
+        mut self,
+        socket: Option<codex_rmcp_client::ParentSocket>,
+    ) -> Self {
+        self.parent_socket = socket;
+        self
     }
 
     pub fn enabled(&self) -> bool {
@@ -185,6 +204,7 @@ pub(crate) struct McpServerConnectionIdentity {
     transport: McpServerTransportConfig,
     environment_id: String,
     host_plugin_root: Option<PathUri>,
+    parent_socket: Option<codex_rmcp_client::ParentSocket>,
     oauth_store: Option<(OAuthCredentialsStoreMode, AuthKeyringBackendKind)>,
     oauth_refresh_mode: Option<McpOAuthRefreshMode>,
     oauth_config: Option<McpServerOAuthConfig>,
@@ -196,6 +216,7 @@ pub(crate) struct McpServerConnectionIdentity {
     runtime_auth: Option<CodexAuth>,
     runtime_auth_token: Option<String>,
     request_auth_provider: Option<McpRequestAuthSession>,
+    request_hook: Option<crate::McpRequestHookProvider>,
     runtime_auth_mode: Option<codex_features::RuntimeAuthMode>,
     codex_apps_cache_identity: Option<(PathBuf, ConnectorRuntimeContextKey)>,
     client_elicitation_capability: ElicitationCapability,
@@ -239,7 +260,7 @@ impl McpServerConnectionIdentity {
                     bearer_token_env_var: None,
                     http_headers,
                     env_http_headers,
-                    http_headers_helper: _,
+                    ..
                 } if !http_headers.as_ref().is_some_and(|headers| {
                     headers.iter().any(|(name, value)| {
                         name.eq_ignore_ascii_case("authorization") && valid_http_header_value(value)
@@ -319,6 +340,7 @@ impl McpServerConnectionIdentity {
             transport: config.transport.clone(),
             environment_id: config.environment_id.clone(),
             host_plugin_root: host_plugin_root.cloned(),
+            parent_socket: server.parent_socket.clone(),
             oauth_store: stored_oauth_url
                 .is_some()
                 .then_some((store_mode, keyring_backend_kind)),
@@ -332,6 +354,7 @@ impl McpServerConnectionIdentity {
             runtime_auth,
             runtime_auth_token,
             request_auth_provider: server.request_auth_provider().cloned(),
+            request_hook: server.request_hook().cloned(),
             runtime_auth_mode,
             codex_apps_cache_identity,
             client_elicitation_capability,
@@ -366,6 +389,7 @@ impl McpServerConnectionIdentity {
             && self.transport == other.transport
             && self.environment_id == other.environment_id
             && self.host_plugin_root == other.host_plugin_root
+            && self.parent_socket == other.parent_socket
             && self.oauth_store == other.oauth_store
             && self.oauth_refresh_mode == other.oauth_refresh_mode
             // Callback settings only affect a future login, not the live connection.
@@ -379,6 +403,7 @@ impl McpServerConnectionIdentity {
             && same_runtime_auth
             && self.runtime_auth_token == other.runtime_auth_token
             && self.request_auth_provider == other.request_auth_provider
+ && self.request_hook == other.request_hook
             && self.runtime_auth_mode == other.runtime_auth_mode
             && self.codex_apps_cache_identity == other.codex_apps_cache_identity
             && self.client_elicitation_capability == other.client_elicitation_capability
@@ -389,7 +414,8 @@ impl McpServerConnectionIdentity {
 
     /// Credentials can change independently of the registration.
     pub(crate) fn has_fixed_status_credentials(&self) -> bool {
-        if self.request_auth_provider.is_some()
+        if self.request_hook.is_some()
+            || self.request_auth_provider.is_some()
             || self.runtime_auth.is_some()
             || self.oauth_store.is_some()
             || matches!(self.auth, McpServerAuth::EmaAuth)

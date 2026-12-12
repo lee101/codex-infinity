@@ -56,6 +56,7 @@ mod apply_patch_serialization;
 mod apply_patch_system_aliases;
 #[cfg(not(target_os = "windows"))]
 mod approvals;
+mod apps_catalog_persistence;
 mod audio_duration_store;
 mod audio_truncation;
 mod auth_recovery_policy;
@@ -171,6 +172,8 @@ mod models_etag_responses;
 mod multi_agent_mode;
 mod multi_agent_resume;
 mod multi_agent_tool_descriptions;
+#[path = "multi_agent_v1_ownership_tests.rs"]
+mod multi_agent_v1_ownership;
 #[cfg(unix)]
 mod multi_exec_server_sandbox;
 mod network_approval;

@@ -36,9 +36,9 @@ async fn thread_start_preserves_foreign_workspace_and_writable_roots() -> Result
         "sandbox": { "type": "workspaceWrite", "writableRoots": [writable] }
     }))?;
     let path_uri = |text: &str| PathUri::try_from(LegacyAppPathString::from_string(text));
-    let started = started_thread_from_start_response(
+    let (started, _) = started_thread_from_start_response(
         response,
-        &LocalSettings::from(&config),
+        &crate::test_support::client_settings(&config),
         &config,
         ThreadParamsMode::Remote,
         path_uri(cwd)?,
@@ -126,7 +126,7 @@ stream_max_retries = 0
                     })
                     .build()
                     .await?;
-                let local_settings = LocalSettings::from(&client_config);
+                let local_settings = crate::test_support::client_settings(&client_config);
                 let expected_roots = vec![remote_cwd.clone(), extra_root.clone()];
                 let expected_uris: Vec<PathUri> =
                     expected_roots.iter().map(PathUri::from_abs_path).collect();
@@ -158,7 +158,6 @@ stream_max_retries = 0
                         /*approval_policy*/ None,
                         /*approvals_reviewer*/ None,
                         TurnPermissionsOverride::Preserve,
-                        /*workspace_roots*/ &[],
                         "gpt-5.2".to_string(),
                         /*effort*/ None,
                         /*summary*/ None,
@@ -243,6 +242,34 @@ stream_max_retries = 0
                     started.session.runtime_workspace_roots,
                     vec![default_cwd.into()]
                 );
+                // A local New with an explicit server profile carries only --add-dir.
+                app_server.thread_params_mode = ThreadParamsMode::Embedded;
+                let mut choices = StartupLaunchChoices::default();
+                let added = client_config.cwd.join(if cfg!(unix) { "shared\tfiles" } else { "shared files" });
+                std::fs::create_dir(added.as_path())?;
+                choices.additional_dirs = vec![added.to_path_buf()];
+                let (selected, _) = app_server.start_thread_with_environment(
+                    crate::session_start::SessionStartConfig {
+                        local_settings: &local_settings,
+                        config: &server_config,
+                    },
+                    crate::app_server_session::ThreadStartChoices::Launch(&choices),
+                    /*session_start_source*/ None,
+                    /*remote_cwd_override*/ None,
+                    Some(&PermissionProfileSelection {
+                        profile_id: ":read-only".into(),
+                        approval_policy: None,
+                        approvals_reviewer: None,
+                        display_label: "Read Only".into(),
+                    }),
+                    CloudThreadStart::Project(None),
+                ).await?;
+                assert_eq!(selected.session.permission_profile, PermissionProfile::read_only());
+                assert_eq!(selected.session.runtime_workspace_roots,
+                    vec![server_config.cwd.clone().into(), added.into()]);
+                let missing = confirm_added_directories(&selected.session, &[extra_root.to_path_buf()])
+                    .unwrap_err().to_string().replace(&extra_root.display().to_string(), "<DIR>");
+                insta::assert_snapshot!(missing, @"The app server did not confirm --add-dir <DIR>.");
                 app_server.shutdown().await?;
                 Ok(())
             })
@@ -252,10 +279,30 @@ stream_max_retries = 0
 }
 
 #[tokio::test]
-async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Result<()> {
+async fn embedded_lifecycle_requests_preserve_constrained_profile_and_workspace_roots() -> Result<()>
+{
     let home = tempfile::tempdir()?;
+    let requirements = home.path().join("requirements.toml");
+    std::fs::write(
+        &requirements,
+        r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
+    )?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"
+default_permissions = "dev"
+approval_policy = "on-request"
+[permissions.dev.filesystem]
+":root" = "write"
+":workspace_roots" = "deny"
+"#,
+    )?;
     let config = ConfigBuilder::default()
         .codex_home(home.path().to_path_buf())
+        .loader_overrides(codex_config::LoaderOverrides {
+            system_requirements_path: Some(requirements),
+            ..codex_config::LoaderOverrides::without_managed_config_for_tests()
+        })
         .harness_overrides(ConfigOverrides {
             additional_writable_roots: vec![home.path().to_path_buf()],
             ..Default::default()
@@ -263,14 +310,23 @@ async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Resu
         .build()
         .await?;
     let expected = Some(LegacyAppPathString::from_abs_paths(&config.workspace_roots));
+    assert_eq!(config.permissions.active_permission_profile(), None);
     let thread_id = ThreadId::new();
     let start = thread_start_params_from_config(
+        crate::app_server_session::LaunchOverrides::for_session(
+            &config,
+            ThreadParamsMode::Embedded,
+        ),
         &config,
         ThreadParamsMode::Embedded,
         /*remote_cwd_override*/ None,
         /*session_start_source*/ None,
     );
     let resume = thread_resume_params_from_config(
+        crate::app_server_session::LaunchOverrides::for_session(
+            &config,
+            ThreadParamsMode::Embedded,
+        ),
         config.clone(),
         thread_id,
         ThreadParamsMode::Embedded,
@@ -279,11 +335,22 @@ async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Resu
         crate::resume_permissions::ResumePermissions::CURRENT_CONFIG,
     );
     let fork = thread_fork_params_from_config(
+        crate::app_server_session::LaunchOverrides::for_session(
+            &config,
+            ThreadParamsMode::Embedded,
+        ),
         config,
         thread_id,
         ThreadParamsMode::Embedded,
         /*remote_cwd_override*/ None,
     );
+    for (sandbox, permissions) in [
+        (start.sandbox, start.permissions),
+        (resume.sandbox, resume.permissions),
+        (fork.sandbox, fork.permissions),
+    ] {
+        assert_eq!((sandbox, permissions.as_deref()), (None, Some("dev")));
+    }
     assert_eq!(
         [
             start.runtime_workspace_roots,

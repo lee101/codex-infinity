@@ -47,6 +47,63 @@ MACOS_WEBRTC_RUSTC_LINK_FLAGS = select({
     "//conditions:default": [],
 })
 
+# The app-server login_port lock is process-local. Route every case taking
+# it to the same shard so a sibling cannot cancel the active login on 1455.
+# Change only the hash input, never the libtest names or filters.
+_LOGIN_CASES = [
+    "browser_login_bootstraps_through_system_proxy",
+    "login_account_chatgpt_includes_forced_workspace_allowlist_query_param",
+    "login_account_chatgpt_includes_forced_workspace_query_param",
+    "login_account_chatgpt_redirects_to_hosted_success_page",
+    "login_account_chatgpt_start_can_be_cancelled",
+    "login_account_chatgpt_uses_oauth_overrides",
+    "saved_logins_sharing_a_workspace_remain_distinct",
+    "set_auth_token_cancels_active_chatgpt_login",
+    "sso_sign_in_and_cancel",
+]
+_LOGIN_PATTERN = "^(.*::)?(" + "|".join(_LOGIN_CASES) + ")$"
+_LOGIN_KEY = "suite::v2::account::login_account_chatgpt_uses_oauth_overrides"
+_LOGIN_SHARD_KEY = '        if (name ~ /%s/) name = "%s"\n' % (_LOGIN_PATTERN, _LOGIN_KEY)
+_WINDOWS_LOGIN_KEY = "($test -creplace '%s', '%s')" % (_LOGIN_PATTERN, _LOGIN_KEY)
+
+# Small suites retain their existing launcher bytes and cached results.
+# Large suites hash all names at once instead of forking a shell per case.
+# Both paths share the same partition validation, skip filters and execution.
+_BATCH_SHARD_FILTER = r"""  if [[ "${has_shards}" == "1" ]]; then
+    # Hash after validating the partition and before the existing skip filters.
+    test_list="$(LC_ALL=C awk -v total="${TOTAL_SHARDS}" -v shard="${SHARD_INDEX}" '
+      BEGIN {
+        if (total !~ /^[1-9][0-9]*$/ || shard !~ /^(0|[1-9][0-9]*)$/ || shard + 0 >= total + 0) {
+          print "Invalid libtest shard index or count" > "/dev/stderr"
+          exit 1
+        }
+        # Portable awk has no bitwise operations. Tabulate XOR of
+        # nibbles, building each entry from the shorter bit strings.
+        for (x = 0; x < 16; x++)
+          for (y = 0; y < 16; y++)
+            xors[x * 16 + y] = 2 * xors[int(x / 2) * 16 + int(y / 2)] + (x + y) % 2
+        for (x = 1; x < 256; x++) ord[sprintf("%c", x)] = x
+      }
+      function shard_index(name,    hash, i, byte, low, mixed) {
+__SHARD_KEY__        hash = 2166136261
+        for (i = 1; i <= length(name); i++) {
+          byte = ord[substr(name, i, 1)]
+          low = hash % 256
+          mixed = 16 * xors[int(low / 16) * 16 + int(byte / 16)] + xors[(low % 16) * 16 + byte % 16]
+          # FNV-1a: multiply by 2^24 + 403 modulo 2^32. Only
+          # the low byte contributes to the shifted term. Splitting
+          # the product keeps it exact in double precision.
+          hash = ((hash - low + mixed) * 403 + mixed * 16777216) % 4294967296
+        }
+        return hash % total
+      }
+      length($0) && shard_index($0) == shard { print }
+    ' <<< "${test_list}")"
+    has_shards=0
+  fi
+
+"""
+
 def _workspace_root_test_impl(ctx):
     is_windows = ctx.target_platform_has_constraint(ctx.attr._windows_constraint[platform_common.ConstraintValueInfo])
     launcher = ctx.actions.declare_file(ctx.label.name + ".bat" if is_windows else ctx.label.name)
@@ -55,6 +112,16 @@ def _workspace_root_test_impl(ctx):
     launcher_template = ctx.file._windows_launcher_template if is_windows else ctx.file._bash_launcher_template
     runfile_env_exports = _windows_runfile_env_exports(ctx) if is_windows else _bash_runfile_env_exports(ctx)
     workspace_root_setup = _windows_workspace_root_setup(ctx) if is_windows else _bash_workspace_root_setup(ctx)
+
+    # Suites that launch the stamped CLI already get a new key each revision.
+    # Keep the launcher byte-identical for suites that can reuse cached results.
+    login_suite = ctx.label.package == "codex-rs/app-server" and ctx.label.name in [
+        "app-server-all-test",
+        "app-server-all-wine-exec-test",
+        "app-server-all-test-windows-cross",
+    ]
+    batch = not is_windows and (login_suite or (ctx.attr.shard_count >= 8 and "CARGO_BIN_EXE_codex" in ctx.attr.runfile_env.values()))
+    shard_key = _LOGIN_SHARD_KEY if login_suite else ""
     ctx.actions.expand_template(
         template = launcher_template,
         output = launcher,
@@ -62,6 +129,9 @@ def _workspace_root_test_impl(ctx):
         substitutions = {
             "__RUNFILE_ENV_EXPORTS__": runfile_env_exports,
             "__TEST_BIN__": test_bin.short_path,
+            "__WINDOWS_SHARD_KEY__": _WINDOWS_LOGIN_KEY if login_suite else "$test",
+            "__LIST_FILTER__": "sed -n 's/: test$//p' | LC_ALL=C sort" if batch else "grep ': test$' | sed 's/: test$//' | LC_ALL=C sort || true",
+            "__BATCH_SHARD_FILTER__": _BATCH_SHARD_FILTER.replace("__SHARD_KEY__", shard_key) if batch else "",
             "__WORKSPACE_ROOT_SETUP__": workspace_root_setup,
             "__WORKSPACE_ROOT_MARKER__": workspace_root_marker.short_path,
         },
@@ -96,6 +166,11 @@ def _workspace_root_test_impl(ctx):
     if ctx.attr.test_threads:
         env["RUST_TEST_THREADS"] = str(ctx.attr.test_threads)
 
+    # Keep Windows PR exclusions out of unrelated test action cache keys.
+    inherited_env = ctx.attr.env_inherit
+    if is_windows and ctx.label.name in ("core-all-test", "tui-unit-tests"):
+        inherited_env = inherited_env + ["CODEX_BAZEL_TEST_SKIP_FILTERS"]
+
     return [
         DefaultInfo(
             executable = launcher,
@@ -104,7 +179,7 @@ def _workspace_root_test_impl(ctx):
         ),
         RunEnvironmentInfo(
             environment = env,
-            inherited_environment = ctx.attr.env_inherit,
+            inherited_environment = inherited_env,
         ),
     ]
 
@@ -153,12 +228,50 @@ def _bash_workspace_root_setup(ctx):
     setup = 'export INSTA_WORKSPACE_ROOT="${workspace_root}"'
     if ctx.attr.chdir_workspace_root:
         setup += '\ncd "${workspace_root}"'
+
+    # Only the dedicated macOS launchers split each original bucket.
+    # Leave Linux and other suites' generated launcher bytes unchanged.
+    if ctx.label.name in ("core-all-test", "app-server-all-test") and ctx.target_platform_has_constraint(ctx.attr._macos_constraint[platform_common.ConstraintValueInfo]):
+        setup += r"""
+if [[ -n "${CODEX_MACOS_TEST_PART+x}" ]]; then
+  [[ "${CODEX_MACOS_TEST_PART}" =~ ^([12])/2$ ]] || exit 1
+  part=${BASH_REMATCH[1]}
+  [[ ${TEST_TOTAL_SHARDS:-} == 16 ]] || exit 1
+  [[ ${TEST_SHARD_INDEX:-} =~ ^([0-9]|1[0-5])$ ]] || exit 1
+  # Both halves map back to the original bucket modulo 16.
+  RULES_RUST_TEST_SHARD_INDEX=$((TEST_SHARD_INDEX + (part - 1) * 16))
+  RULES_RUST_TEST_TOTAL_SHARDS=32
+  unset CODEX_MACOS_TEST_PART
+fi
+"""
     return setup
 
 def _windows_workspace_root_setup(ctx):
     setup = 'set "INSTA_WORKSPACE_ROOT=%workspace_root%"'
     if ctx.attr.chdir_workspace_root:
         setup += '\ncd /d "%workspace_root%" || exit /b 1'
+
+    # Windows CI spreads each large suite over several workers. Restore
+    # the original 16 libtest IDs before listing, filtering and batching.
+    if ctx.label.name in ("core-all-test", "app-server-all-test"):
+        workers = 4 if ctx.label.name == "app-server-all-test" else 2
+        setup += """
+if defined CODEX_WINDOWS_SUITE_GROUP (
+  if not "{count}"=="16" exit /b 1
+  if not "!TEST_TOTAL_SHARDS!"=="{partitions}" exit /b 1
+  set "valid_shard_index="
+  for /L %%i in (0,1,{last}) do if "!TEST_SHARD_INDEX!"=="%%i" set "valid_shard_index=1"
+  if not defined valid_shard_index exit /b 1
+  set "valid_shard_index="
+  if defined RULES_RUST_TEST_SHARD_INDEX exit /b 1
+  if defined RULES_RUST_TEST_TOTAL_SHARDS exit /b 1
+  if not "!CODEX_WINDOWS_SUITE_GROUP!"=="0" if not "!CODEX_WINDOWS_SUITE_GROUP!"=="1" if not "!CODEX_WINDOWS_SUITE_GROUP!"=="2" if not "!CODEX_WINDOWS_SUITE_GROUP!"=="3" exit /b 1
+  if !CODEX_WINDOWS_SUITE_GROUP! GEQ {workers} exit /b 1
+  set /a "TEST_SHARD_INDEX={workers}*TEST_SHARD_INDEX+CODEX_WINDOWS_SUITE_GROUP"
+  set "TEST_TOTAL_SHARDS=16"
+  set "CODEX_WINDOWS_SUITE_GROUP="
+)
+""".format(count = ctx.attr.shard_count, partitions = 16 // workers, last = 16 // workers - 1, workers = workers)
     return setup
 
 workspace_root_test = rule(
@@ -189,6 +302,10 @@ workspace_root_test = rule(
         "workspace_root_marker": attr.label(
             allow_single_file = True,
             mandatory = True,
+        ),
+        "_macos_constraint": attr.label(
+            default = "@platforms//os:macos",
+            providers = [platform_common.ConstraintValueInfo],
         ),
         "_windows_constraint": attr.label(
             default = "@platforms//os:windows",
@@ -242,7 +359,8 @@ def codex_rust_crate(
         extra_binaries_non_windows = [],
         run_tests_with_wine_exec = False,
         integration_test_tags = {},
-        local_linux_cases = {}):
+        local_linux_cases = {},
+        exclusive_linux_cases = {}):
     """Defines a Rust crate with library, binaries, and tests wired for Bazel + Cargo parity.
 
     The macro mirrors Cargo conventions: it builds a library when `src/` exists,
@@ -301,6 +419,9 @@ def codex_rust_crate(
         linux_python_tests: Unit and integration test names that run python3 on Linux.
         local_linux_cases: Exact libtest names keyed by test launcher. On Linux,
             run these cases in a companion launcher with no-remote-exec.
+        exclusive_linux_cases: Exact libtest names keyed by native integration
+            test launcher. On Linux, run these cases serially after other Bazel
+            builds and tests, without changing their behavioral deadlines.
         test_tags: Tags applied to unit + integration test targets.
             Typically used to disable the sandbox, but see https://bazel.build/reference/be/common-definitions#common.tags
         integration_test_tags: Extra execution tags keyed by native integration
@@ -605,7 +726,7 @@ def codex_rust_crate(
 
         integration_test_binary = test_name + "-bin"
         execution_tags = integration_test_tags.get(test_name, [])
-        use_test_launcher = test_shard_count or execution_tags or test_name in linux_python_tests or test_name in local_linux_cases
+        use_test_launcher = test_shard_count or execution_tags or test_name in linux_python_tests or test_name in local_linux_cases or test_name in exclusive_linux_cases
 
         # There are four generated integration-test shapes:
         #
@@ -652,6 +773,7 @@ def codex_rust_crate(
             _partitioned_workspace_test(
                 name = test_name,
                 local_cases = local_linux_cases.get(test_name, []),
+                exclusive_cases = exclusive_linux_cases.get(test_name, []),
                 # Unsharded rust_test binaries can embed paths relative to
                 # Bazel's runfiles workspace. Preserve that working directory.
                 chdir_workspace_root = bool(test_shard_count),
@@ -783,13 +905,15 @@ def codex_rust_crate(
             **windows_cross_test_kwargs
         )
 
-def _partitioned_workspace_test(name, local_cases, env, tags, **kwargs):
+def _partitioned_workspace_test(name, local_cases, env, tags, exclusive_cases = [], **kwargs):
     """Share one binary between complementary Linux test launchers."""
-    if not local_cases:
+    if not local_cases and not exclusive_cases:
         workspace_root_test(name = name, env = env, tags = tags, **kwargs)
         return
 
-    cases = ",".join(local_cases)
+    if any([case in local_cases for case in exclusive_cases]):
+        fail("{} has overlapping local and exclusive test cases".format(name))
+    cases = ",".join(local_cases + exclusive_cases)
     workspace_root_test(
         name = name,
         env = select({
@@ -809,12 +933,24 @@ def _partitioned_workspace_test(name, local_cases, env, tags, **kwargs):
     else:
         compatible = ["@platforms//os:linux"]
     local_kwargs["target_compatible_with"] = compatible
-    workspace_root_test(
-        name = name + "-linux-local",
-        env = env | {"CODEX_BAZEL_INCLUDE_CASES": cases},
-        tags = tags + ["no-remote-exec"],
-        **local_kwargs
-    )
+    if local_cases:
+        workspace_root_test(
+            name = name + "-linux-local",
+            env = env | {"CODEX_BAZEL_INCLUDE_CASES": ",".join(local_cases)},
+            tags = tags + ["no-remote-exec"],
+            **local_kwargs
+        )
+    if exclusive_cases:
+        # These cases must meet their original deadlines on the first run.
+        exclusive_kwargs = dict(local_kwargs)
+        exclusive_kwargs.pop("flaky", None)
+        exclusive_kwargs["test_threads"] = 1
+        workspace_root_test(
+            name = name + "-linux-exclusive",
+            env = env | {"CODEX_BAZEL_INCLUDE_CASES": ",".join(exclusive_cases)},
+            tags = tags + ["exclusive"],
+            **exclusive_kwargs
+        )
 
 def _test_python_runtime(linux_python_tests, test_name):
     if test_name not in linux_python_tests:

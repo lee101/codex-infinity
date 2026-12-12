@@ -518,6 +518,7 @@ fn delivered_assistant_rollout_survives_an_earlier_read_and_rewrite() -> Result<
 /// Keeps harness metadata beside, rather than inside, response-item payloads.
 fn response_item_envelope_stores_metadata_beside_rollout_payload() -> Result<()> {
     let response_item = response_message("developer");
+    let handoff = GuardianMcpHandoff { recipient: None };
     let line = RolloutLine {
         timestamp: "2025-01-03T12:00:00.000Z".to_string(),
         ordinal: Some(7),
@@ -526,6 +527,9 @@ fn response_item_envelope_stores_metadata_beside_rollout_payload() -> Result<()>
             metadata: Some(CodexHarnessMetadata {
                 history_sequence: Some(9),
                 sampled_through_sequence: Some(7),
+                file_audio_transcripts: [("file-audio".to_owned(), "recorded speech".into())]
+                    .into(),
+                guardian_mcp_handoff: Some(handoff.clone()),
                 client_authored: true,
                 history_truncation_token_limit: Some(20_000),
                 inherited_user_message: true,
@@ -545,6 +549,10 @@ fn response_item_envelope_stores_metadata_beside_rollout_payload() -> Result<()>
             "metadata": {
                 "history_sequence": 9,
                 "sampled_through_sequence": 7,
+                "file_audio_transcripts": {
+                    "file-audio": "recorded speech",
+                },
+                "guardian_mcp_handoff": {},
                 "client_authored": true,
                 "fallback_token_limit_override": 20_000,
                 "inherited_user_message": true,
@@ -562,6 +570,8 @@ fn response_item_envelope_stores_metadata_beside_rollout_payload() -> Result<()>
         Some(CodexHarnessMetadata {
             history_sequence: Some(9),
             sampled_through_sequence: Some(7),
+            file_audio_transcripts: [("file-audio".to_owned(), "recorded speech".into())].into(),
+            guardian_mcp_handoff: Some(handoff),
             client_authored: true,
             history_truncation_token_limit: Some(20_000),
             inherited_user_message: true,
@@ -759,6 +769,7 @@ fn compacted_resume_metadata_presence_round_trips_empty_values() -> Result<()> {
     let resume_metadata = CompactionResumeMetadata {
         next_item_ordinal: None,
         rejected_audio_file_ids: Default::default(),
+        spawn_environment_grant: None,
         dynamic_tools: None,
         observation_clock_floor_ms: None,
         multi_agent_version: None,
@@ -874,6 +885,7 @@ fn compacted_metadata_remains_compatible_with_legacy_response_item_readers() -> 
         resume_metadata: Some(CompactionResumeMetadata {
             next_item_ordinal: None,
             rejected_audio_file_ids: Default::default(),
+            spawn_environment_grant: None,
             dynamic_tools: None,
             observation_clock_floor_ms: None,
             multi_agent_version: Some(MultiAgentVersion::V2),
@@ -1450,6 +1462,7 @@ fn dynamic_tools_updates_survive_replay_and_explicit_clear() -> Result<()> {
             name: "check_release".into(),
             description: "Check the release.".into(),
             input_schema: json!({"type": "object", "properties": {}}),
+            output_schema: None,
             defer_loading: false,
         },
     );

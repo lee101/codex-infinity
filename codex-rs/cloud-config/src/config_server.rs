@@ -52,6 +52,113 @@ pub async fn config_server_bundle_loader(
     }
 }
 
+pub async fn ensure_config_server_login(
+    auth: codex_login::AuthConfig,
+    requirements: &codex_config::ConfigRequirementsToml,
+    select_method: impl AsyncFnOnce(bool) -> crate::ConfigServerLoginMethod,
+) -> std::io::Result<Option<ConfigServerResolution>> {
+    let Some(config) = &requirements.config_server else {
+        return Ok(None);
+    };
+    let (service, resolution) = create_config_server_service(
+        config,
+        &auth.codex_home,
+        &auth.auth_route_config,
+        /*previous*/ None,
+    )
+    .await
+    .map_err(std::io::Error::other)?;
+    service.ensure_login(select_method).await?;
+    Ok(Some(resolution))
+}
+
+/// Replace credentials only after the caller applies policy for the new grant.
+pub async fn login_to_config_server<T>(
+    auth: codex_login::AuthConfig,
+    config: &ConfigServer,
+    method: crate::ConfigServerLoginMethod,
+    before_fetch: impl AsyncFnOnce(&ConfigServerResolution) -> std::io::Result<()>,
+    apply_policy: impl AsyncFnOnce(CloudConfigBundleLoader) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let (service, resolution) = create_config_server_service(
+        config,
+        &auth.codex_home,
+        &auth.auth_route_config,
+        /*previous*/ None,
+    )
+    .await
+    .map_err(std::io::Error::other)?;
+    let before_fetch_resolution = resolution.clone();
+    service
+        .login(
+            method,
+            async || before_fetch(&before_fetch_resolution).await,
+            async |loader: CloudConfigBundleLoader| {
+                apply_policy(loader.with_config_server_resolution(resolution)).await
+            },
+        )
+        .await
+}
+
+impl CloudConfigBundleService<ConfigServerSource> {
+    async fn ensure_login(
+        mut self,
+        select_method: impl AsyncFnOnce(bool) -> crate::ConfigServerLoginMethod,
+    ) -> std::io::Result<()> {
+        let Some(manager) = self.source.auth.take() else {
+            return Ok(());
+        };
+        let method = || select_method(manager.config().device_authorization_url.is_some());
+        if let Some(attempt) = manager.start_login_if_missing().await? {
+            return crate::bundle_loader::sign_in(&manager, attempt, method().await).await;
+        }
+        let Some(attempt) = manager.start_reauth_if_required().await? else {
+            return Ok(());
+        };
+        self.login_with_attempt(attempt, method().await, async || Ok(()), async |_| Ok(()))
+            .await
+    }
+
+    async fn login<T>(
+        mut self,
+        method: crate::ConfigServerLoginMethod,
+        before_fetch: impl AsyncFnOnce() -> std::io::Result<()>,
+        apply_policy: impl AsyncFnOnce(CloudConfigBundleLoader) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let Some(manager) = self.source.auth.take() else {
+            before_fetch().await?;
+            return apply_policy(managed_config_bundle_loader_for_service(self).0).await;
+        };
+        self.login_with_attempt(
+            manager.try_start_login()?,
+            method,
+            before_fetch,
+            apply_policy,
+        )
+        .await
+    }
+
+    async fn login_with_attempt<T>(
+        mut self,
+        mut attempt: codex_login::OAuthLoginAttempt<'_>,
+        method: crate::ConfigServerLoginMethod,
+        before_fetch: impl AsyncFnOnce() -> std::io::Result<()>,
+        apply_policy: impl AsyncFnOnce(CloudConfigBundleLoader) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let (config, publish_cache) = attempt
+            .replace_login(async |candidate, attempt| {
+                crate::bundle_loader::sign_in(candidate, attempt, method).await?;
+                before_fetch().await?;
+                self.source.auth = Some(candidate.clone());
+                let (loader, publish_cache) = Box::pin(self.load_for_login()).await?;
+                Ok((apply_policy(loader).await?, publish_cache))
+            })
+            .await?;
+        publish_cache.await;
+        Ok(config)
+    }
+}
+
 /// Git must apply the same policy as Codex without opening the OS keyring.
 /// Use the checked resolution directly so a second discovery cannot select OAuth.
 pub async fn anonymous_config_server_bundle_loader(
@@ -143,7 +250,7 @@ fn config_server_loader_after_failure(
                 None => {
                     initialized
                         .get_or_try_init(|| async move {
-                            let (mut service, _) = create_config_server_service(
+                            let (mut service, resolution) = create_config_server_service(
                                 &config,
                                 &codex_home,
                                 &routes,
@@ -152,7 +259,7 @@ fn config_server_loader_after_failure(
                             .await?;
                             service.policy = policy;
                             let (loader, _) = managed_config_bundle_loader_for_service(service);
-                            Ok(loader)
+                            Ok(loader.with_config_server_resolution(resolution))
                         })
                         .await
                 }
@@ -186,7 +293,7 @@ pub async fn config_server_auth_manager(
     let resolution = resolve_config_server(service_config, routes, previous).await?;
     let factory = config_server_http_client_factory(&resolution.resolved, routes);
     let manager =
-        oauth_session_manager(resolution.resolved.oauth.as_deref(), codex_home, &factory)?;
+        oauth_session_manager(resolution.resolved.explicit_oauth(), codex_home, &factory)?;
     Ok((resolution, manager))
 }
 
@@ -201,11 +308,14 @@ fn config_server_http_client_factory(
     let endpoints = endpoint
         .as_deref()
         .into_iter()
-        .chain(config.oauth.as_ref().map(|oauth| oauth.token_url.as_str()))
         .chain(
             config
-                .oauth
-                .as_ref()
+                .explicit_oauth()
+                .map(|oauth| oauth.token_url.as_str()),
+        )
+        .chain(
+            config
+                .explicit_oauth()
                 .and_then(|oauth| oauth.device_authorization_url.as_deref()),
         )
         .filter_map(|endpoint| endpoint.parse().ok());
@@ -251,7 +361,7 @@ impl ConfigServerSource {
         })?;
         Self::new(
             base_url,
-            config.oauth.map(|oauth| *oauth),
+            config.explicit_oauth().cloned(),
             codex_home,
             factory,
         )

@@ -7,6 +7,7 @@ use crate::EvidenceId;
 use crate::EvidenceSnapshot;
 use crate::GUARDIAN_BOARD_NAMESPACE;
 use crate::delivery::evidence_batch;
+use crate::housekeeper::BatchInterruption;
 use anyhow::ensure;
 use codex_guardian_reviewer::ReviewDeadline;
 use codex_guardian_reviewer::run_before_review_deadline;
@@ -119,7 +120,7 @@ impl LiveDelivery {
         let mut published =
             run_before_review_deadline(deadline, Some(cancellation), self.posting.write())
                 .await
-                .map_err(|reason| anyhow::anyhow!("waiting to append evidence: {reason:?}"))?;
+                .map_err(BatchInterruption::during("waiting to append evidence"))?;
         crate::housekeeper::check_active(deadline, cancellation)?;
         // Finish the accepted write and delivery even during shutdown.
         let post = board.append(self.root, request).await?;
@@ -213,17 +214,25 @@ impl ActorInbox {
         }
     }
 
+    /// Capture subscriptions and the end of the append-only post list together.
+    pub(super) fn subscriptions_and_len(&self) -> CodexResult<(BTreeSet<String>, usize)> {
+        let state = self.state();
+        let state = state.as_ref().ok_or(CodexErr::ThreadNotFound(self.actor))?;
+        Ok((state.channels.clone(), state.posts.len()))
+    }
+
     pub(super) fn subscribed_channels(&self, page: &PageRequest) -> CodexResult<Page<String>> {
         let state = self.state();
         let state = state.as_ref().ok_or(CodexErr::ThreadNotFound(self.actor))?;
         codex_message_board::paginate(page, state.channels.iter().cloned())
     }
 
+    /// Returns whether this call started delivery for a new channel.
     pub(super) async fn set_subscription(
         self: &Arc<Self>,
         channel: String,
         change: SubscriptionChange,
-    ) -> CodexResult<()> {
+    ) -> CodexResult<bool> {
         if change == SubscriptionChange::Subscribe {
             codex_message_board::validate_channel(&channel)?;
         }
@@ -233,18 +242,21 @@ impl ActorInbox {
         let mut subscribers = self.delivery.subscribers();
         match change {
             SubscriptionChange::Subscribe => {
-                state.channels.insert(channel.clone());
+                if !state.channels.insert(channel.clone()) {
+                    return Ok(false);
+                }
                 subscribers
                     .entry(channel)
                     .or_default()
                     .insert(self.id, Arc::downgrade(self));
+                Ok(true)
             }
             SubscriptionChange::Unsubscribe => {
                 state.channels.remove(&channel);
                 unsubscribe(&mut subscribers, &channel, self.id);
+                Ok(false)
             }
         }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -305,11 +317,10 @@ impl ActorInbox {
                 "board returned an incomplete evidence page"
             );
             while *delivered < end {
-                let pending = positions
-                    .iter()
-                    .zip(&texts)
-                    .skip(*delivered - start)
-                    .map(|((ordinal, _), text)| (*ordinal, text.as_str()));
+                let pending =
+                    positions.iter().zip(&texts).skip(*delivered - start).map(
+                        |((ordinal, message_id), text)| (*ordinal, *message_id, text.as_str()),
+                    );
                 let (item, count) = evidence_batch(pending, policy)?;
                 admit(vec![item]).await?;
                 *delivered += count;

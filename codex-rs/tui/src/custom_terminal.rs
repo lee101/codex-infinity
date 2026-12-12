@@ -274,6 +274,11 @@ where
         terminal
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_screen_size_for_test(&mut self, size: Size) {
+        self.screen_size_override = Some(size);
+    }
+
     /// Get a Frame object which provides a consistent view into the terminal state for rendering.
     pub fn get_frame(&mut self) -> Frame<'_> {
         Frame {
@@ -549,6 +554,10 @@ where
 
         Backend::flush(&mut self.backend)?;
 
+        #[cfg(test)]
+        let _ =
+            test_support::RENDERED_FRAMES.try_with(|tx| tx.send(self.previous_buffer().clone()));
+
         Ok(())
     }
 
@@ -710,6 +719,12 @@ enum DrawCommand {
     ClearToEnd { x: u16, y: u16 },
 }
 
+#[allow(deprecated)]
+fn is_skip(cell: &Cell) -> bool {
+    cell.diff_option == CellDiffOption::Skip
+        || (cell.skip && cell.diff_option == CellDiffOption::None)
+}
+
 fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
     let next_buffer = &b.content;
 
@@ -768,23 +783,48 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
         last_nonblank_columns[y as usize] = last_nonblank_column as u16;
     }
 
-    // Preserve Ratatui's native Skip, AlwaysUpdate, and multi-width diff semantics.
-    let mut cell_updates = a.diff_iter(b).collect::<Vec<_>>();
-    // Ratatui's ForcedWidth path skips trailing-cell invalidation when a styled wide cell shrinks.
     let visible_on_blank = Modifier::REVERSED
         .union(Modifier::UNDERLINED)
         .union(Modifier::SLOW_BLINK)
         .union(Modifier::RAPID_BLINK)
         .union(Modifier::CROSSED_OUT);
+    let has_visible_style =
+        |cell: &Cell| cell.bg != Color::Reset || cell.modifier.intersects(visible_on_blank);
+
+    // Preserve Ratatui's native Skip, AlwaysUpdate, and multi-width diff semantics.
+    let mut cell_updates = Vec::new();
+    for (x, y, cell) in a.diff_iter(b) {
+        cell_updates.push((x, y, cell));
+        let width = cell.cell_width();
+        let end = x.saturating_add(width);
+        if width < 2 || end >= b.area.right() {
+            continue;
+        }
+        // When a wide glyph overwrites another's leader, Foot can clear the
+        // exposed columns even if both buffers store the same styled blanks.
+        let previous_end = (x..end)
+            .map(|col| col.saturating_add(a[(col, y)].cell_width()))
+            .max()
+            .unwrap_or(end)
+            .min(b.area.right());
+        let mut col = end;
+        while col < previous_end {
+            let exposed = &b[(col, y)];
+            if exposed.symbol() == " " && has_visible_style(exposed) && !is_skip(exposed) {
+                cell_updates.push((col, y, exposed));
+            }
+            // Never repaint a continuation inside another new glyph.
+            col = col.saturating_add(exposed.cell_width().max(1));
+        }
+    }
+    // Ratatui's ForcedWidth path skips trailing-cell invalidation when a styled wide cell shrinks.
     for (i, (current, previous)) in next_buffer.iter().zip(a.content.iter()).enumerate() {
         let CellDiffOption::ForcedWidth(current_width) = current.diff_option else {
             continue;
         };
         let current_width = usize::from(current_width.get());
         let previous_width = usize::from(previous.cell_width());
-        if previous_width <= current_width
-            || (previous.bg == Color::Reset && !previous.modifier.intersects(visible_on_blank))
-        {
+        if previous_width <= current_width || !has_visible_style(previous) {
             continue;
         }
 
@@ -794,10 +834,7 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
             .skip(i + current_width)
             .take(previous_width - current_width)
         {
-            #[allow(deprecated)]
-            let is_skip = cell.diff_option == CellDiffOption::Skip
-                || (cell.skip && cell.diff_option == CellDiffOption::None);
-            if !is_skip {
+            if !is_skip(cell) {
                 let (x, y) = a.pos_of(index);
                 cell_updates.push((x, y, cell));
             }
@@ -808,7 +845,7 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
 
     for (x, y, cell) in cell_updates {
         let row = usize::from(y - a.area.y);
-        if x <= last_nonblank_columns[row] {
+        if x - a.area.x <= last_nonblank_columns[row] {
             updates.push(DrawCommand::Put {
                 x,
                 y,
@@ -1036,15 +1073,15 @@ mod tests {
             (crate::pets::ImageProtocol::KittyLocalFile, None),
             (crate::pets::ImageProtocol::Kitty, Some(0x80_0100)),
         ] {
-            let image = std::sync::Arc::new(
-                crate::transcript_image::TranscriptImage::load(
-                    &path,
-                    /*width*/ 40,
-                    protocol,
-                    crate::transcript_image::PreviewKind::Inspected,
-                )
-                .unwrap(),
-            );
+            let image = crate::transcript_image::PreparedImage::load_for_cells(
+                &crate::transcript_image::local::ImageFile::at(&path).unwrap(),
+                /*columns*/ 38,
+                protocol,
+                crate::transcript_image::PreviewKind::Inspected,
+                /*cell_size*/ None,
+            )
+            .unwrap()
+            .image;
             let mut terminal =
                 Terminal::with_options(CaptureBackend::new(/*width*/ 40, /*height*/ 12)).unwrap();
             terminal.virtual_image_base = tmux_base;
@@ -1125,6 +1162,7 @@ mod tests {
         terminal.set_viewport_area(size.into());
         let raster = Arc::new(TranscriptImage {
             protocol: ImageProtocol::Kitty,
+            survives_history_insertion: ImageProtocol::Kitty.survives_history_insertion(),
             columns: 2,
             rows: 2,
             pixels: image::RgbaImage::from_pixel(16, 32, image::Rgba([10, 110, 200, 255])),

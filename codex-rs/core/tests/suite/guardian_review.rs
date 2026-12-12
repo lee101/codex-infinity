@@ -11,11 +11,13 @@ use chrono::Utc;
 use codex_config::types::McpServerConfig;
 use codex_config::types::OtelExporterKind;
 use codex_core::SleepFuture;
+use codex_core::SleepRequest;
 use codex_core::TimeProvider;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::config::Constrained;
 use codex_core::config::CurrentTimeReminderConfig;
+use codex_core::guardian_review::RecordedReviewMode;
 use codex_core::sandboxing::SandboxPermissions;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_extension_api::ExtensionRegistryBuilder;
@@ -35,6 +37,7 @@ use codex_otel::MetricsConfig;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::PermissionProfileSnapshot;
@@ -52,6 +55,7 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfig;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
@@ -59,6 +63,7 @@ use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::user_input::UserInput;
+use codex_thread_store::LoadThreadHistoryParams;
 use core_test_support::fs_wait;
 use core_test_support::responses::assert_parent_turn;
 use core_test_support::responses::assert_root_turn;
@@ -140,7 +145,7 @@ impl TimeProvider for RecordingTimeProvider {
             .expect("test timestamp should be valid"))
     }
 
-    fn sleep(&self, _thread_id: ThreadId, _duration: Duration) -> SleepFuture<'_> {
+    fn sleep(&self, _: SleepRequest) -> SleepFuture<'_> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -627,13 +632,20 @@ for (const phase of ["before", "after"]) {
     Ok(())
 }
 
-#[test_case(false, &[], true; "without parent checkpoint")]
-#[test_case(false, &[], false; "without native agent review")]
-#[test_case(true, &[], false; "reuse parent checkpoint and newer authorization")]
-#[test_case(false, &["rate_limit_exceeded", "rate_limit_exceeded"], false; "failed compaction preserves pending evidence")]
+enum ReviewHistory {
+    ParentWindow,
+    ParentCheckpoint,
+    IndependentTranscript,
+}
+
+#[test_case(ReviewHistory::ParentWindow, &[], true; "without parent checkpoint")]
+#[test_case(ReviewHistory::ParentWindow, &[], false; "without native agent review")]
+#[test_case(ReviewHistory::ParentCheckpoint, &[], false; "reuse parent checkpoint and newer authorization")]
+#[test_case(ReviewHistory::IndependentTranscript, &[], false; "reviewer omits its own transcript")]
+#[test_case(ReviewHistory::ParentWindow, &["rate_limit_exceeded", "rate_limit_exceeded"], false; "failed compaction preserves pending evidence")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guardian_review_recovers_after_compaction(
-    with_parent_checkpoint: bool,
+    history: ReviewHistory,
     compaction_errors: &[&str],
     review_agent_calls: bool,
 ) -> Result<()> {
@@ -645,6 +657,7 @@ async fn guardian_review_recovers_after_compaction(
 
     let server = start_mock_server().await;
     let summary = "Guardian retained the user's standing authorization.";
+    let with_parent_checkpoint = matches!(history, ReviewHistory::ParentCheckpoint);
     let with_child_reply = !with_parent_checkpoint && compaction_errors.is_empty();
     let store = Arc::new(codex_thread_store::InMemoryThreadStore::default());
     let mut builder = test_codex()
@@ -668,6 +681,12 @@ async fn guardian_review_recovers_after_compaction(
             });
         })
         .with_config(move |config| {
+            if matches!(history, ReviewHistory::IndependentTranscript) {
+                config
+                    .features
+                    .disable(Feature::GuardianReuseParentCompaction)
+                    .expect("use independent review history");
+            }
             if with_child_reply {
                 config.update_plan_enabled = true;
                 config
@@ -829,7 +848,7 @@ async fn guardian_review_recovers_after_compaction(
         "type": "json_schema",
         "name": "codex_output_schema",
         "strict": false,
-        "schema": codex_guardian_reviewer::guardian_output_schema(),
+        "schema": codex_guardian_reviewer::guardian_output_schema(/*deny_threshold_basis_points*/ None),
     });
     assert_eq!(
         guardian_requests
@@ -894,6 +913,27 @@ async fn guardian_review_recovers_after_compaction(
         assert_eq!(replies(guardian_requests[2]), retained);
     }
     if let Some(compact_request) = compact_requests.first() {
+        let reviewer = test
+            .thread_store
+            .load_latest_model_context(LoadThreadHistoryParams {
+                thread_id: serde_json::from_value(
+                    compact_request.body_json()["client_metadata"]["thread_id"].clone(),
+                )?,
+                include_archived: false,
+            })
+            .await?;
+        let checkpoint = reviewer
+            .items
+            .iter()
+            .find_map(|item| match item {
+                RolloutItem::Compacted(checkpoint) => Some(checkpoint),
+                _ => None,
+            })
+            .context("expected a persisted reviewer compaction")?;
+        assert_eq!(checkpoint.guardian_history, None);
+        assert!(checkpoint.replacement_history.iter().flatten().any(|entry| {
+            matches!(&entry.item, ResponseItem::Compaction { encrypted_content, .. } if encrypted_content == summary)
+        }));
         assert!(
             compact_request
                 .message_input_texts("user")
@@ -1178,6 +1218,7 @@ async fn guardian_session_prewarms_and_is_reused_for_first_review(
         .with_auth(auth)
         .with_config(move |config| {
             config.model_provider.base_url = Some(backend_base_url);
+            config.guardian_sync_elastic_budget = None;
             let rules_dir = config.codex_home.join("rules");
             fs::create_dir_all(&rules_dir).expect("create execution policy directory");
             let policy_justification = format!(
@@ -1469,6 +1510,7 @@ async fn guardian_node_repl_policy_follows_production_approval_path(
                 .as_mut()
                 .expect("reviewer model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: node_repl_policy.map(Into::into),
@@ -1484,6 +1526,7 @@ async fn guardian_node_repl_policy_follows_production_approval_path(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: Some("Acting-model REPL policy.".into()),
@@ -1997,6 +2040,7 @@ async fn guardian_reviews_delayed_and_new_actions_after_catalog_refresh() -> Res
         .as_mut()
         .unwrap()
         .auto_review = Some(AutoReviewMessages {
+        deny_threshold_basis_points: None,
         policy: Some("refreshed policy".into()),
         policy_template: Some("refreshed template: {{ tenant_policy_config }}".into()),
         node_repl_policy: None,
@@ -2617,6 +2661,7 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                 .as_mut()
                 .expect("reviewer model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
@@ -2631,6 +2676,7 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
@@ -2676,11 +2722,15 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
         "sandbox_permissions": SandboxPermissions::RequireEscalated,
         "justification": "Exercise Guardian denial routing.",
     });
+    // This message exceeds the per-entry cap but fits in the transcript once shortened.
+    let prior_sentence = "Earlier investigation. ";
+    let prior_message = prior_sentence.repeat(2_000);
     let responses = mount_sse_sequence(
         &server,
         vec![
             sse(vec![
                 ev_response_created("resp-parent-tool-denied"),
+                ev_assistant_message("parent-investigation", &prior_message),
                 ev_function_call(
                     "exec-call-denied",
                     "exec_command",
@@ -2734,7 +2784,11 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
             }),
         )
         .await?;
+    let mut review_id = None;
     wait_for_event(&test.codex, |event| {
+        if let EventMsg::GuardianAssessment(assessment) = event {
+            review_id = Some(assessment.id.clone());
+        }
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
@@ -2808,10 +2862,22 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                     if Some(text.as_str()) == record["decision"].as_str())
             }))
         }));
+        assert_eq!(record.get("reviewer_request_id"), Some(&Value::Null));
+        let transcript = guardian_request.message_input_texts("user").concat();
+        let (_, delivered) = transcript
+            .lines()
+            .filter_map(|line| line.split_once("] assistant: "))
+            .find(|(_, body)| body.starts_with(prior_sentence))
+            .expect("Guardian should receive the earlier assistant message");
+        assert!(delivered.len() < prior_message.len());
+        let removed = prior_message.len() - delivered.len();
         assert_eq!(
             json!({
+                "review_id": record["review_id"],
                 "reviewed_thread_id": record["reviewed_thread_id"],
                 "reviewer_thread_id": record["reviewer_thread_id"],
+                "reviewer_response_id": record["reviewer_response_id"],
+                "truncated": record["truncated"],
                 "status": record["status"],
                 "decision": serde_json::from_str::<serde_json::Value>(
                     record["decision"].as_str().expect("raw Guardian decision"),
@@ -2819,8 +2885,11 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                 "context_omitted": record["context_omitted"],
             }),
             json!({
+                "review_id": review_id.expect("Guardian assessment"),
                 "reviewed_thread_id": test.session_configured.thread_id,
                 "reviewer_thread_id": guardian_request.body_json()["client_metadata"]["thread_id"],
+                "reviewer_response_id": "resp-guardian-denied",
+                "truncated": {"per_item": {"transcript_messages": removed}, "holistic": {}},
                 "status": "denied",
                 "decision": {
                     "risk_level": "high",
@@ -2959,6 +3028,7 @@ async fn guardian_timeout_rejects_tool_call_with_acting_model_instructions(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
@@ -3680,5 +3750,103 @@ text(await tools.exec_command({
     assert!(samples["gpt-5.4"] > 0.0);
     assert!(samples["gpt-5.2"] > 0.0);
     streaming.shutdown().await;
+    Ok(())
+}
+
+const SEND_MESSAGE_ARGS: &str = r#"{"target":"/root/missing","message":"Confirm receipt."}"#;
+
+#[test_case(MultiAgentVersion::V2, "send_message", SEND_MESSAGE_ARGS, true; "v2 send enabled")]
+#[test_case(MultiAgentVersion::V2, "send_message", SEND_MESSAGE_ARGS, false; "v2 send disabled")]
+#[test_case(MultiAgentVersion::V3, "stop_agent", r#"{"target":"/root/missing"}"#, true; "v3 stop enabled")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_native_agent_review_requires_live_registration(
+    version: MultiAgentVersion,
+    name: &str,
+    arguments: &str,
+    enabled: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let recorder = Arc::new(RecordingToolLifecycleContributor::default());
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.tool_lifecycle_contributor(recorder.clone());
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_model_info_override("gpt-5.5", move |model| {
+            model.multi_agent_version = Some(version);
+        })
+        .with_config(move |config| {
+            for feature in [Feature::Collab, Feature::MultiAgentV2] {
+                config
+                    .features
+                    .enable(feature)
+                    .expect("enable multi-agent tools");
+            }
+            config
+                .features
+                .set_enabled(Feature::GuardianNativeMultiAgentHistory, enabled)
+                .expect("set the native agent review flag");
+            config.multi_agent_v2.tool_namespace = Some("collaboration".to_owned());
+            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let verdict = r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"Requested action."}"#;
+    let mock = core_test_support::responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("assessment", verdict),
+            ev_completed("review"),
+        ]),
+    )
+    .await;
+    let call = json!({
+        "type": "function_call",
+        "namespace": "collaboration",
+        "name": name,
+        "call_id": "recorded-call",
+        "arguments": arguments,
+        "encrypted_function_args": [],
+    });
+    let result = test
+        .codex
+        .review_recorded_call(
+            &serde_json::from_value(call.clone())?,
+            RecordedReviewMode::Transcript {
+                root_evidence: None,
+            },
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    if enabled {
+        let result = result?;
+        assert_eq!(result.call_id, "recorded-call");
+        assert_eq!(result.assessment.rationale, "Requested action.");
+        let calls = mock.single_request().inputs_of_type("function_call");
+        let [reviewed] = calls.as_slice() else {
+            panic!("expected one reviewed function call, got {calls:?}");
+        };
+        for (field, expected) in call
+            .as_object()
+            .expect("recorded call must be a JSON object")
+        {
+            assert_eq!(&reviewed[field.as_str()], expected, "{field}");
+        }
+    } else {
+        let error = result.expect_err("disabled native review must reject the call");
+        assert!(matches!(
+            error.details(),
+            CodexErrorDetails::InvalidRequest(message) if message == "unsupported tool for direct review"
+        ));
+        assert!(mock.requests().is_empty());
+    }
+    assert!(
+        recorder
+            .call_ids
+            .lock()
+            .expect("tool start recorder lock should not be poisoned")
+            .is_empty()
+    );
     Ok(())
 }

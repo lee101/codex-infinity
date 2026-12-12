@@ -1,5 +1,6 @@
 use super::*;
 use crate::async_scorer::sampler::INPUT_TOKEN_MARGIN;
+use crate::async_scorer::sampler::RetainedHistory;
 use crate::async_scorer::transcript::CollectedTranscript;
 use crate::async_scorer::transcript::ContextInput;
 use crate::async_scorer::transcript::TranscriptConfig;
@@ -40,6 +41,7 @@ fn collect(
     mode: ContextBudgeting,
 ) -> CollectedTranscript {
     let action = PlannedAction {
+        arguments_truncated: false,
         tool_descriptions: None,
         kind: PlannedActionKind::Command {
             json: r#"{"tool":"read_file","path":"README.md"}"#.to_owned(),
@@ -159,7 +161,10 @@ fn preparation_preserves_committed_prefix_and_selects_only_new_entries_and_image
             .unwrap();
     committed.push(output.into());
     state.complete_review(first.cursor);
-    state.commit_snapshot(committed.clone());
+    state.commit_snapshot(RetainedHistory {
+        items: committed.clone(),
+        reported_tokens: None,
+    });
     history
         .items
         .push(responses::user_message_item("Inspect LICENSE next."));
@@ -256,6 +261,11 @@ fn rejected_preparation_preserves_committed_history_and_cursor(mode: ContextBudg
     let mut committed = first.input;
     committed.push(responses::user_message_item(&"output ".repeat(/*n*/ 400)).into());
     state.complete_review(first.cursor);
+    // Even a small reported prefix cannot bypass the hard input budget.
+    let committed = RetainedHistory {
+        items: committed,
+        reported_tokens: Some(1),
+    };
     state.commit_snapshot(committed.clone());
     assert!(
         config
@@ -299,7 +309,10 @@ fn elastic_fits_ids_without_resetting_committed_history() {
         .prepare_retained(&collect(&history, &[], mode), &mut state, INPUT_BUDGET)
         .unwrap();
     state.complete_review(first.cursor);
-    state.commit_snapshot(first.input.clone());
+    state.commit_snapshot(RetainedHistory {
+        items: first.input.clone(),
+        reported_tokens: None,
+    });
     history
         .items
         .push(responses::user_message_item("Inspect LICENSE next."));
@@ -325,6 +338,11 @@ fn elastic_fits_ids_without_resetting_committed_history() {
     let bounded = config
         .prepare_retained(&evidence, &mut state, maximum + INPUT_TOKEN_MARGIN)
         .expect("allocate evidence with room for IDs");
+    // Both candidates fit the growth allowance, even when the image is omitted.
+    let limit = first.input_tokens;
+    let reported = Some(limit);
+    assert!(full.fits_reset_limit(limit, reported, reported));
+    assert!(bounded.fits_reset_limit(limit, reported, reported));
     assert_eq!(&bounded.input[..first.input.len()], first.input);
     assert!(bounded.input_tokens <= maximum);
     assert!(bounded.input.iter().all(|item| item.id().is_some()));

@@ -8,18 +8,25 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ToolContributor;
 use codex_message_board::AgentMessageBoard;
 use codex_message_board::MessageBoardTool;
+use codex_message_board::Page;
+use codex_message_board::PageRequest;
+use codex_message_board::SubscriptionChange;
 use codex_message_board::message_board_tools;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
+use codex_protocol::error::Result as CodexResult;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 const NAMESPACE: &str = "guardian_board";
 const JSON_ARGUMENTS: &str = "/original/payload/arguments";
 const LIVE_DESCRIPTION: &str = "Live original evidence by topic. Search and read any channel. Subscribe to receive future evidence from that channel.";
 const LIVE_READ_TOOLS: [MessageBoardTool; 5] = [
-    MessageBoardTool::GetChannels,
+    MessageBoardTool::GetChannelNames,
     MessageBoardTool::ListThreads,
     MessageBoardTool::SearchPosts,
     MessageBoardTool::ReadThread,
@@ -31,9 +38,11 @@ struct RetrievalTools;
 /// Actor-scoped live board tools in an isolated Guardian verdict conversation.
 #[derive(Clone)]
 pub struct LiveRetrievalBinding {
-    board: Arc<dyn AgentMessageBoard>,
+    pub(super) board: Arc<dyn AgentMessageBoard>,
     pub(super) inbox: Arc<ActorInbox>,
-    path: AgentPath,
+    pub(super) path: AgentPath,
+    // All tools in a one-shot fork share these private channel choices.
+    fork_channels: Option<Arc<Mutex<BTreeSet<String>>>>,
 }
 
 impl LiveRetrievalBinding {
@@ -56,7 +65,44 @@ impl LiveRetrievalBinding {
             board: board.with_json_search(JSON_ARGUMENTS)?,
             inbox: delivery.register(caller),
             path,
+            fork_channels: None,
         })
+    }
+
+    /// Forks read the actor's inbox through a fixed position and never join live delivery.
+    pub(super) fn for_fork(mut self) -> CodexResult<(Self, usize)> {
+        let (channels, through) = self.inbox.subscriptions_and_len()?;
+        self.fork_channels = Some(Arc::new(Mutex::new(channels)));
+        Ok((self, through))
+    }
+
+    pub(super) fn subscribed_channels(&self, page: &PageRequest) -> CodexResult<Page<String>> {
+        let Some(channels) = &self.fork_channels else {
+            return self.inbox.subscribed_channels(page);
+        };
+        let channels = channels.lock().unwrap_or_else(PoisonError::into_inner);
+        codex_message_board::paginate(page, channels.iter().cloned())
+    }
+
+    pub(super) async fn set_subscription(
+        &self,
+        channel: String,
+        change: SubscriptionChange,
+    ) -> CodexResult<bool> {
+        let Some(channels) = &self.fork_channels else {
+            return self.inbox.set_subscription(channel, change).await;
+        };
+        let mut channels = channels.lock().unwrap_or_else(PoisonError::into_inner);
+        match change {
+            SubscriptionChange::Subscribe => {
+                codex_message_board::validate_channel(&channel)?;
+                Ok(channels.insert(channel))
+            }
+            SubscriptionChange::Unsubscribe => {
+                channels.remove(&channel);
+                Ok(false)
+            }
+        }
     }
 
     /// Allowlist for the isolated reviewer's tool policy.
@@ -79,8 +125,7 @@ impl LiveRetrievalBinding {
             /*tool_messages*/ None,
         );
         tools.extend(crate::subscription_tools::tools(
-            &self.inbox,
-            &self.path,
+            self,
             NAMESPACE,
             LIVE_DESCRIPTION,
         ));

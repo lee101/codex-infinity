@@ -41,7 +41,7 @@ pub(super) fn choices(command: SlashCommand) -> &'static [&'static str] {
         SlashCommand::Usage => &["daily", "weekly", "cumulative"],
         SlashCommand::Voice => &["settings", "mute", "stop"],
         SlashCommand::Keymap => &["debug"],
-        SlashCommand::Goal => &["clear", "edit", "pause", "resume"],
+        SlashCommand::Goal => crate::bottom_pane::slash_commands::GOAL_CONTROLS,
         SlashCommand::Mcp => &["verbose", "login"],
         SlashCommand::Pets => &["off"],
         _ => &[],
@@ -67,7 +67,7 @@ impl ArgumentPopup {
         let matches: Vec<_> = target
             .choices
             .iter()
-            .filter(|value| value.starts_with(&prefix))
+            .filter(|value| value.to_ascii_lowercase().starts_with(&prefix))
             .cloned()
             .collect();
         if matches.is_empty() {
@@ -134,6 +134,9 @@ impl ChatComposer {
         let SlashCommandItem::Builtin(command) = self.slash_input().command(name)? else {
             return None;
         };
+        if command == SlashCommand::Goal && !self.goal_command_enabled {
+            return None;
+        }
         if !builtins_for_input(self.builtin_command_flags())
             .iter()
             .any(|(_, visible)| *visible == command)
@@ -151,7 +154,7 @@ impl ChatComposer {
                     .collect(),
             )
         } else {
-            named::target(text, cursor, start, command)?
+            named::target(text, cursor, start, command, &self.model_speeds)?
         };
         if self
             .draft
@@ -162,7 +165,11 @@ impl ChatComposer {
             return None;
         }
         match self.popups.restricted_input_mode {
-            Some(RestrictedInputMode::Disconnected | RestrictedInputMode::DraftHandoff) => {
+            Some(
+                RestrictedInputMode::Disconnected
+                | RestrictedInputMode::DraftHandoff
+                | RestrictedInputMode::CloudHandoff,
+            ) => {
                 return None;
             }
             Some(RestrictedInputMode::UnavailableThread)
@@ -180,8 +187,11 @@ impl ChatComposer {
             {
                 return true;
             }
+            let Ok(value) = shlex::try_quote(value) else {
+                return false;
+            };
             let mut completed = text.to_owned();
-            completed.replace_range(range.clone(), value);
+            completed.replace_range(range.clone(), &value);
             parse_slash_name(&completed)
                 .is_some_and(|(_, args, _)| parent_owned_command_is_allowed(command, args))
         });
@@ -228,7 +238,7 @@ impl ChatComposer {
     }
 
     pub(super) fn handle_slash_argument_key(&mut self, key: KeyEvent) -> (InputResult, bool) {
-        if self.submit_keys.is_pressed(key) {
+        if self.keymap.composer.submit.is_pressed(key) {
             return self.handle_key_event_without_popup(key);
         }
         let ActivePopup::Argument(popup) = &mut self.popups.active else {
@@ -262,7 +272,8 @@ impl ChatComposer {
                             && target.identity == identity
                             && target.prefix == prefix
                             && target.choices.contains(&value)
-                    }) {
+                    }) && let Ok(value) = shlex::try_quote(&value)
+                    {
                         self.draft.textarea.replace_range(range.clone(), &value);
                         self.draft.textarea.set_cursor(range.start + value.len());
                         self.popups.dismissed_argument_token =

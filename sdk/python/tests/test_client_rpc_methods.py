@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import get_type_hints
 
 import pytest
-from pydantic import ValidationError
 from openai_codex._runtime_requirements import CheckoutCapabilities
 from openai_codex.client import CodexClient, _params_dict
 from openai_codex.errors import CodexError
@@ -40,6 +39,7 @@ from openai_codex.generated.v2_all import (
 )
 from openai_codex.models import InitializeResponse, JsonObject, Notification, UnknownNotification
 from openai_codex.types import ThreadSource
+from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
 

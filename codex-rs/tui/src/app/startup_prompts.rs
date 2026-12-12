@@ -229,6 +229,7 @@ pub(super) fn apply_accepted_model_migration(
         to_model: target_model.clone(),
     });
 
+    launch_choices.accepted_model_migration = true;
     launch_choices.model = Some(target_model.clone());
     launch_choices.effort = Some(serde_json::json!(target_default_effort));
     config.model = Some(target_model.clone());
@@ -386,15 +387,7 @@ pub(super) async fn handle_model_migration_prompt_if_needed(
                 });
             }
             ModelMigrationOutcome::Exit => {
-                return Ok(Some(AppExitInfo {
-                    token_usage: TokenUsage::default(),
-                    thread_id: None,
-                    resume_hint: None,
-                    archive_warnings: Vec::new(),
-                    disconnect_info: None,
-                    update_action: None,
-                    exit_reason: ExitReason::UserRequested,
-                }));
+                return Ok(Some(AppExitInfo::default()));
             }
         }
     }

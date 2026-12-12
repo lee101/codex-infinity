@@ -3,9 +3,11 @@ use std::sync::Arc;
 use crate::function_tool::FunctionCallError;
 use crate::maybe_emit_implicit_skill_invocation;
 use crate::session::session::Session;
+use crate::tools::context::AbortedToolOutput;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
+use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::ToolEnvironmentArgs;
@@ -27,18 +29,22 @@ use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::generate_chunk_id;
 use crate::unified_exec::output::CapturedStream;
+use codex_code_mode::CodeModeToolResult;
 use codex_features::Feature;
 use codex_otel::EXEC_COMMAND_INITIAL_OUTPUT_COLLECTION_COUNT_METRIC;
 use codex_otel::EXEC_COMMAND_INITIAL_OUTPUT_COLLECTION_TOTAL_METRIC;
 use codex_otel::SessionTelemetry;
 use codex_otel::TOOL_CALL_UNIFIED_EXEC_METRIC;
+use codex_protocol::models::ResponseInputItem;
 use codex_tools::JsonSchema;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_chars;
+use serde_json::Value;
 
+use super::super::shell_spec::ShellToolContext;
 use super::super::shell_spec::create_exec_command_tool;
 use super::ExecCommandArgs;
 use super::ExecCommandWorkdirArgs;
@@ -53,7 +59,7 @@ const EXEC_COMMAND_REJECTION_MAX_BYTES: usize = 900;
 pub(crate) struct ExecCommandHandlerOptions {
     pub(crate) allow_tty: bool,
     pub(crate) exec_permission_approvals_enabled: bool,
-    pub(crate) include_environment_id: bool,
+    pub(crate) environment_id_description: Option<&'static str>,
     pub(crate) include_windows_shell_guidance: bool,
     pub(crate) has_powershell: bool,
 }
@@ -61,6 +67,49 @@ pub(crate) struct ExecCommandHandlerOptions {
 pub struct ExecCommandHandler {
     options: ExecCommandHandlerOptions,
     lifetime: ExecCommandLifetime,
+}
+
+struct InterceptedApplyPatchOutput {
+    output: ExecCommandToolOutput,
+    hook_use_id: String,
+}
+
+impl ToolOutput for InterceptedApplyPatchOutput {
+    fn log_output(&self) -> String {
+        self.output.log_output()
+    }
+
+    fn success_for_logging(&self) -> bool {
+        self.output.success_for_logging()
+    }
+
+    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
+        self.output.to_response_item(call_id, payload)
+    }
+
+    fn code_mode_result(&self, payload: &ToolPayload) -> CodeModeToolResult {
+        self.output.code_mode_result(payload)
+    }
+
+    fn committed_tool_name(&self) -> Option<&str> {
+        Some("apply_patch")
+    }
+
+    fn post_tool_use_id(&self, _call_id: &str) -> String {
+        self.hook_use_id.clone()
+    }
+
+    fn post_tool_use_cwd(&self) -> Option<PathUri> {
+        self.output.post_tool_use_cwd()
+    }
+
+    fn post_tool_use_input(&self, payload: &ToolPayload) -> Option<Value> {
+        self.output.post_tool_use_input(payload)
+    }
+
+    fn post_tool_use_response(&self, _call_id: &str, _payload: &ToolPayload) -> Option<Value> {
+        Some(Value::String(self.output.raw_output.text.clone()))
+    }
 }
 
 impl Default for ExecCommandHandler {
@@ -92,15 +141,9 @@ impl ExecCommandHandler {
             lifetime: ExecCommandLifetime::OneShot,
         }
     }
-}
 
-impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
-    fn tool_name(&self) -> ToolName {
-        ToolName::plain("exec_command")
-    }
-
-    fn spec(&self) -> ToolSpec {
-        let spec = create_exec_command_tool(self.options);
+    fn spec_for(&self, context: ShellToolContext) -> ToolSpec {
+        let spec = create_exec_command_tool(self.options, context);
         let mut spec = match self.lifetime {
             ExecCommandLifetime::Interactive => spec,
             ExecCommandLifetime::OneShot => one_shot_exec_command_spec(spec),
@@ -114,6 +157,16 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
                 .remove("tty");
         }
         spec
+    }
+}
+
+impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
+    fn tool_name(&self) -> ToolName {
+        ToolName::plain("exec_command")
+    }
+
+    fn spec(&self) -> ToolSpec {
+        self.spec_for(ShellToolContext::Direct)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -130,6 +183,7 @@ impl ExecCommandHandler {
         &self,
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
+        let started = std::time::Instant::now();
         let ToolInvocation {
             environments,
             session,
@@ -172,10 +226,14 @@ impl ExecCommandHandler {
         let prepared = parsed.prepare(self.lifetime)?;
         let max_output_tokens = prepared.max_output_tokens;
         let fs = prepared.turn_environment.environment().get_filesystem();
+        let aborted = || {
+            boxed_tool_output(AbortedToolOutput::exec_command(
+                started.elapsed().as_secs_f32().max(0.1),
+            ))
+        };
         let intercepted_patch = intercept_apply_patch(
             &prepared.resolved.command,
             &prepared.cwd,
-            fs.as_ref(),
             &prepared.turn_environment,
             context.session.clone(),
             Arc::clone(&context.step_context),
@@ -185,22 +243,31 @@ impl ExecCommandHandler {
             "exec_command",
         )
         .await;
-        if let Some(output) = intercepted_patch? {
-            return Ok(boxed_tool_output(ExecCommandToolOutput {
-                event_call_id: String::new(),
-                chunk_id: String::new(),
-                wall_time: std::time::Duration::ZERO,
-                raw_output: CapturedStream {
-                    text: output.into_text(),
-                    omitted_bytes: 0,
+        let intercepted_patch = match intercepted_patch {
+            Err(FunctionCallError::Blocked(_)) if context.cancellation_token.is_cancelled() => {
+                return Ok(aborted());
+            }
+            result => result?,
+        };
+        if let Some(output) = intercepted_patch {
+            return Ok(boxed_tool_output(InterceptedApplyPatchOutput {
+                hook_use_id: output.hook_use_id,
+                output: ExecCommandToolOutput {
+                    event_call_id: String::new(),
+                    chunk_id: String::new(),
+                    wall_time: std::time::Duration::ZERO,
+                    raw_output: CapturedStream {
+                        text: output.content,
+                        omitted_bytes: 0,
+                    },
+                    truncation_policy: step_context.settings.model_info.truncation_policy.into(),
+                    max_output_tokens,
+                    process_id: None,
+                    exit_code: None,
+                    original_token_count: None,
+                    hook_command: Some(output.patch),
+                    tool_cwd: Some(output.cwd),
                 },
-                truncation_policy: step_context.settings.model_info.truncation_policy.into(),
-                max_output_tokens,
-                process_id: None,
-                exit_code: None,
-                original_token_count: None,
-                hook_command: None,
-                tool_cwd: None,
             }));
         }
 
@@ -215,14 +282,21 @@ impl ExecCommandHandler {
         )
         .await;
         // Preparation can be cancelled. Reserve a process only once it is done.
+        if prepared.completion_timeout.is_none() && context.cancellation_token.is_cancelled() {
+            return Ok(aborted());
+        }
         let process_id = manager.allocate_process_id().await;
         let hook_command = prepared.hook_command.clone();
         let tool_cwd =
             (!prepared.turn_environment.environment().is_remote()).then(|| prepared.cwd.clone());
         let request = ExecCommandRequest {
+            network: context
+                .step_context
+                .turn
+                .network_for(prepared.turn_environment.permission_profile())
+                .cloned(),
             prepared,
             process_id,
-            network: context.step_context.turn.network.clone(),
         };
         let result = match request.prepared.completion_timeout {
             Some(timeout) => {
@@ -246,6 +320,7 @@ impl ExecCommandHandler {
                 );
                 Ok(boxed_tool_output(response))
             }
+            Err(UnifiedExecError::Cancelled) => Ok(aborted()),
             Err(UnifiedExecError::SandboxDenied {
                 output,
                 original_token_count,
@@ -317,6 +392,10 @@ fn one_shot_exec_command_spec(spec: ToolSpec) -> ToolSpec {
 }
 
 impl CoreToolRuntime for ExecCommandHandler {
+    fn code_mode_spec(&self) -> Option<ToolSpec> {
+        Some(self.spec_for(ShellToolContext::CodeMode))
+    }
+
     fn telemetry_tags(&self, invocation: &ToolInvocation) -> ToolTelemetryTags {
         let (key, mode) = shell_snapshot_mode_tag(&invocation.session);
         vec![(key, mode.to_string())]
@@ -366,23 +445,22 @@ impl CoreToolRuntime for ExecCommandHandler {
 
     fn with_updated_hook_input(
         &self,
-        mut invocation: ToolInvocation,
+        invocation: &ToolInvocation,
         updated_input: serde_json::Value,
-    ) -> Result<ToolInvocation, FunctionCallError> {
-        let ToolPayload::Function { arguments } = invocation.payload else {
+    ) -> Result<ToolPayload, FunctionCallError> {
+        let ToolPayload::Function { arguments } = &invocation.payload else {
             return Err(FunctionCallError::RespondToModel(
                 "hook input rewrite received unsupported exec_command payload".to_string(),
             ));
         };
-        invocation.payload = ToolPayload::Function {
+        Ok(ToolPayload::Function {
             arguments: rewrite_function_string_argument(
-                &arguments,
+                arguments,
                 "exec_command",
                 "cmd",
                 updated_hook_command(&updated_input)?,
             )?,
-        };
-        Ok(invocation)
+        })
     }
 
     fn post_tool_use_payload(

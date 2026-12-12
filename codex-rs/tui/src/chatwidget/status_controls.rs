@@ -2,7 +2,7 @@
 //!
 //! Rendering details live in `status_surfaces`; this module owns the mutable
 //! widget entrypoints that apply status state, open setup views, and update the
-//! history-facing `/status` surface.
+//! open `/status` report.
 
 use super::*;
 use crate::bottom_pane::StatusLine;
@@ -201,31 +201,31 @@ impl ChatWidget {
     /// Stores async Git summary lookup results for the current status-line cwd.
     pub(crate) fn set_status_line_git_summary(
         &mut self,
-        cwd: PathBuf,
+        task: tokio::task::Id,
         summary: StatusLineGitSummary,
     ) {
-        if self.status_line_git_summary_cwd.as_ref() != Some(&cwd) {
-            self.status_line_git_summary_pending = false;
+        if self
+            .status_line_git_summary_pending
+            .as_ref()
+            .map(|pending| pending.abort_handle().id())
+            != Some(task)
+        {
             return;
         }
         self.status_line_git_summary = Some(summary);
-        self.status_line_git_summary_pending = false;
+        self.status_line_git_summary_pending = None;
         self.status_line_git_summary_lookup_complete = true;
         self.refresh_status_surfaces();
     }
 
-    pub(crate) fn add_status_output(
-        &mut self,
-        refreshing_rate_limits: bool,
-        request_id: Option<u64>,
-    ) {
+    pub(crate) fn show_status(&mut self, quota_request: Option<uuid::Uuid>) {
         let default_usage = TokenUsage::default();
         let token_info = self.token_info.as_ref();
         let total_usage = token_info
             .map(|ti| &ti.total_token_usage)
             .unwrap_or(&default_usage);
         let collaboration_mode = self.collaboration_mode_label();
-        let model = self.selected_model().to_string();
+        let model = self.accepted_model();
         let model_default_reasoning_effort =
             self.model_catalog
                 .try_list_models()
@@ -242,7 +242,7 @@ impl ChatWidget {
             None
         };
         let reasoning_effort_override = Some(
-            self.status_reasoning_effort()
+            self.accepted_reasoning_effort()
                 .or(configured_reasoning_effort)
                 .or(model_default_reasoning_effort),
         );
@@ -253,10 +253,11 @@ impl ChatWidget {
             .collect();
         let agents_summary =
             crate::status::compose_agents_summary(&self.config, &self.instruction_source_paths);
-        let (cell, handle) = crate::status::new_status_output_with_rate_limits_handle(
+        let report = Arc::new(StatusReport::new(
             &self.config,
+            model.to_owned(),
             self.confirmed_permissions.as_deref(),
-            self.requires_openai_auth,
+            self.requires_openai_auth && self.quota_source() == Some(RateLimitSource::Account),
             self.thread_id
                 .map(|_| self.config.model_provider_id.as_str()),
             self.remote_connection.as_ref(),
@@ -269,86 +270,68 @@ impl ChatWidget {
             rate_limit_snapshots.as_slice(),
             self.quota_plan,
             Local::now(),
-            self.status_model_display_name(),
+            self.model_display_name_for(model),
             collaboration_mode,
             reasoning_effort_override,
             agents_summary,
-            refreshing_rate_limits,
+            quota_request.is_some(),
+        ));
+        self.dismiss_status_view();
+        self.active_status = Arc::downgrade(&report);
+        if let Some(request_id) = quota_request {
+            self.pending_status_quota
+                .insert(request_id, self.active_status.clone());
+        }
+        self.request_thread_usage_for_status(&report);
+        let view = super::status_view::StatusView::new(
+            report,
+            self.app_event_tx.clone(),
+            self.bottom_pane.list_keymap(),
         );
-        if let Some(request_id) = request_id {
-            self.refreshing_status_outputs
-                .push((request_id, handle.clone()));
-        }
-        if self.thread_usage_is_available() {
-            handle.reserve_thread_usage_label_width();
-            handle.set_thread_usage(self.estimated_thread_usage().cloned(), self.plan_type);
-            self.add_to_history(cell);
-            self.request_thread_usage_for_status(handle.clone());
-        } else {
-            self.add_to_history(cell);
-        }
-        // Capture the displayed status inputs before later configuration or thread changes.
-        let mut copy_targets = vec![
-            ("Model".to_string(), Arc::<str>::from(model)),
-            (
-                "Directory".to_string(),
-                Arc::from(self.config.cwd.display().to_string()),
-            ),
-        ];
-        if let Some(name) = self.thread_name.as_deref().filter(|name| !name.is_empty()) {
-            copy_targets.push(("Thread name".to_string(), Arc::from(name)));
-        }
-        if let Some(thread_id) = self.thread_id {
-            copy_targets.push(("Session ID".to_string(), Arc::from(thread_id.to_string())));
-        }
-        self.transcript.last_status_copy_targets = Some(super::transcript::StatusCopySource {
-            handle,
-            fields: copy_targets,
-        });
+        self.bottom_pane.show_view(Box::new(view));
     }
 
-    /// Returns whether terminal history needs to show a corrected account label.
+    pub(super) fn dismiss_status_view(&mut self) {
+        self.bottom_pane
+            .dismiss_view_by_id(crate::bottom_pane::STATUS_VIEW_ID);
+        self.active_status = std::sync::Weak::new();
+    }
+
     pub(crate) fn finish_status_rate_limit_refresh(
         &mut self,
-        request_id: u64,
+        request_id: uuid::Uuid,
         snapshots: Vec<RateLimitSnapshot>,
-    ) -> bool {
-        let Some(index) = self
-            .refreshing_status_outputs
-            .iter()
-            .position(|(pending_request_id, _)| *pending_request_id == request_id)
-        else {
-            return false;
+    ) {
+        let Some(target) = self.pending_status_quota.remove(&request_id) else {
+            return;
         };
         for snapshot in snapshots {
             self.on_rate_limit_snapshot(Some(snapshot));
         }
-        let (_, handle) = self.refreshing_status_outputs.swap_remove(index);
+        let Some(report) = target.upgrade() else {
+            return;
+        };
 
         let rate_limit_snapshots: Vec<RateLimitSnapshotDisplay> = self
             .rate_limit_snapshots_by_limit_id
             .values()
             .cloned()
             .collect();
-        let plan_changed =
-            handle.finish_rate_limit_refresh(&rate_limit_snapshots, self.quota_plan, Local::now());
+        report.finish_rate_limit_refresh(&rate_limit_snapshots, self.quota_plan, Local::now());
         self.request_redraw();
-        plan_changed
     }
 
     pub(super) fn open_status_line_setup(&mut self) {
         use crate::bottom_pane::StatuslineProviderActions;
 
         let configured_status_line_items = self.configured_status_line_items();
-        let providers = if !self.custom_statusline_enabled() {
-            StatuslineProviderActions::Hidden
-        } else if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
-            StatuslineProviderActions::Choose
-        } else {
+        let providers = if self.custom_statusline_enabled() {
             StatuslineProviderActions::CreateAndChoose {
                 backend: self.model_catalog.backend,
                 thread_id: self.thread_id(),
             }
+        } else {
+            StatuslineProviderActions::Hidden
         };
         let view = StatusLineSetupView::new(
             Some(configured_status_line_items.as_slice()),

@@ -57,6 +57,7 @@ use crate::McpPermissionSource;
 use crate::McpProtocolMode;
 use crate::McpServerKey;
 use crate::McpServerSource;
+use crate::ParentMcpBindings;
 use crate::ResolvedMcpCatalog;
 use crate::ResolvedMcpServer;
 use crate::connection_manager::McpConnectionSet;
@@ -154,6 +155,8 @@ pub struct McpClientConfig {
 pub struct McpConfig {
     /// Shared settings that shape client initialization and tool discovery.
     pub client: McpClientConfig,
+    /// Runtime-only launcher bindings for local plugin declarations.
+    pub parent_bindings: ParentMcpBindings,
     /// Optional product SKU forwarded to the host-owned apps MCP server.
     pub apps_mcp_product_sku: Option<String>,
     /// Codex home directory used for MCP OAuth state and app-tool cache files.
@@ -481,8 +484,10 @@ pub(crate) fn effective_mcp_server(
     }
     Some(
         EffectiveMcpServer::from_config_with_policy(server, registration.credential_policy())
+            .with_parent_socket(config.parent_bindings.for_registration(registration))
             .with_agent_plugin(registration.source().is_agent_plugin())
-            .with_request_auth_provider(request_auth_provider.cloned()),
+            .with_request_auth_provider(request_auth_provider.cloned())
+            .with_request_hook(registration.request_hook().cloned()),
     )
 }
 
@@ -745,6 +750,7 @@ fn mcp_server_config_for_url(
             http_headers: Some(http_headers),
             env_http_headers,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         },
         auth: auth_mode,
         environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),

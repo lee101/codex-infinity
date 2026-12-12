@@ -96,11 +96,24 @@ pub(crate) fn decide_approval(
     } else {
         None
     };
+    // A network decision can outlive its original tool timer. Keep overlapping
+    // Code Mode stages incomplete for the decision's full lifetime.
+    let network_review = matches!(
+        &request.request,
+        Ok(GuardianApprovalRequest::NetworkAccess { .. })
+    );
+    let review_blocker = (network_review || review_timing.is_none()).then(|| {
+        session
+            .services
+            .critical_path_blockers
+            .start(IncompleteReason::UnattributedReview)
+    });
     context.review_execution = review_timing
         .as_ref()
         .and_then(codex_direct_tool_timing::ToolBlockingTimingGuard::review_execution);
     Box::pin(async move {
         let _review_timing = review_timing;
+        let _review_blocker = review_blocker;
         let (_, history_reset) = session.history_reset().await;
         let cancellation = match options.external_cancel.take() {
             Some(external) => crate::exec::cancel_when_either(external, history_reset.clone()),
@@ -136,10 +149,12 @@ pub(crate) fn decide_approval(
                     .can_set(&ApprovalsReviewer::User)
                     .is_err()
             });
-        let full_access = context.environments().has_full_access(
+        let has_full_access = context.environments().has_full_access(
             context.approval_policy,
             &turn.config.permissions.effective_permission_profile(),
         );
+        let requires_encrypted_review = require_guardian && context.encrypted_mcp_call.is_some();
+        let full_access = has_full_access && !requires_encrypted_review;
         let attached_reviewer = if full_access {
             None
         } else {
@@ -149,8 +164,9 @@ pub(crate) fn decide_approval(
                 .get::<Arc<dyn crate::guardian_review::AttachedReviewer>>()
                 .map(|reviewer| Arc::clone(reviewer.as_ref()))
         };
-        let mut require_synchronous_review =
-            options.require_synchronous_review || attached_reviewer.is_some();
+        let mut require_synchronous_review = options.require_synchronous_review
+            || context.hook_rewrote_input
+            || attached_reviewer.is_some();
         let host_deadline = session.host_guardian_context().map(|_| {
             codex_guardian_reviewer::ReviewDeadline::from_timeout(
                 turn.config.guardian_review_timeout,
@@ -187,6 +203,7 @@ pub(crate) fn decide_approval(
             }
         }
         let retried = reasons.retry.is_some();
+        let request = Arc::new(request);
         let decision = codex_guardian_reviewer::ReviewRequest {
             sampling_model: &context.model_info.slug,
             turn_id: &turn.sub_id,
@@ -196,7 +213,7 @@ pub(crate) fn decide_approval(
                 session: Arc::clone(&session),
                 history_reset: history_reset.clone(),
                 context: context.clone(),
-                request: request.clone(),
+                request: Arc::clone(&request),
                 reasons,
                 options,
             },

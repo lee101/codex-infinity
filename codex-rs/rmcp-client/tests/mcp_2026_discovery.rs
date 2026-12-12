@@ -20,6 +20,7 @@ use rmcp::model::InitializeRequestParams;
 use rmcp::model::ProtocolVersion;
 use rmcp::model::ServerCapabilities;
 use rmcp::model::ServerPeerInfo;
+use rmcp::service::ClientInitializeError;
 use serde_json::Value;
 use serde_json::json;
 use wiremock::Mock;
@@ -517,52 +518,44 @@ async fn modern_discovery_accepts_metadata_namespaced_server_identity_over_sse()
 }
 
 #[tokio::test]
-async fn modern_discovery_retries_transient_service_unavailable() -> anyhow::Result<()> {
-    let server = MockServer::start().await;
-    let observed = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let recorded = Arc::clone(&observed);
-
-    Mock::given(method("POST"))
-        .and(path("/mcp"))
-        .respond_with(move |request: &Request| {
-            let body: Value = request.body_json().expect("valid JSON-RPC request");
-            assert_eq!(body["method"], "server/discover");
-            let attempt = {
-                let mut requests = recorded.lock().expect("requests lock");
-                requests.push(body.clone());
-                requests.len()
-            };
-            if attempt == 1 {
-                ResponseTemplate::new(503).set_body_json(json!({
+async fn modern_discovery_retries_transient_http_failures() -> anyhow::Result<()> {
+    for status in [408, 429, 500, 503] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(move |request: &Request| {
+                let body: Value = request.body_json().expect("valid JSON-RPC request");
+                ResponseTemplate::new(status).set_body_json(json!({
                     "jsonrpc": "2.0",
                     "id": body["id"],
-                    "error": {
-                        "code": -32000,
-                        "message": "service unavailable",
-                    },
+                    "error": {"code": -32000, "message": "temporarily unavailable"},
                 }))
-            } else {
-                modern_discover_response(&body)
-            }
-        })
-        .expect(2)
-        .mount(&server)
-        .await;
+            })
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(|request: &Request| {
+                modern_discover_response(&request.body_json().expect("valid JSON-RPC request"))
+            })
+            .mount(&server)
+            .await;
 
-    let client = create_client(&server, McpProtocolMode::V20260728).await?;
-    initialize_client(&client).await?;
-    {
-        let requests = observed.lock().expect("requests lock");
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| request["method"].as_str())
-                .collect::<Vec<_>>(),
-            vec![Some("server/discover"), Some("server/discover")],
-            "transient discovery failures must retry without falling back to legacy initialization"
-        );
+        let client = create_client(&server, McpProtocolMode::V20260728).await?;
+        initialize_client(&client).await?;
+        let methods: Vec<_> = server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .map(|request| {
+                request.body_json::<Value>().expect("JSON-RPC request")["method"].clone()
+            })
+            .collect();
+        assert_eq!(methods, ["server/discover", "server/discover"]);
+        client.shutdown().await;
     }
-    client.shutdown().await;
     Ok(())
 }
 
@@ -759,41 +752,118 @@ async fn legacy_mode_never_probes_server_discovery() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn modern_mode_falls_back_only_for_a_json_rpc_method_not_found() -> anyhow::Result<()> {
-    let server = MockServer::start().await;
-    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
-    let recorded = Arc::clone(&observed);
+async fn modern_mode_leaves_correlated_discovery_errors_to_sdk_fallback() -> anyhow::Result<()> {
+    for (status, code, content_type, challenge, stringify_id) in [
+        (200, -32601, "application/json", false, false),
+        (200, -32000, "application/json", false, true),
+        (200, -32603, "text/event-stream", false, true),
+        (400, -32000, "application/json", false, false),
+        (422, -32000, "application/json", false, false),
+        (422, -32000, "text/plain", false, false),
+        (404, -32601, "application/json", true, false),
+        (422, -32601, "application/json", true, true),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(move |request: &Request| {
+                let body: Value = request.body_json().expect("valid JSON-RPC request");
+                let method = body["method"].as_str().expect("JSON-RPC method");
+                match method {
+                    "server/discover" => {
+                        let id = if stringify_id {
+                            json!(body["id"].to_string())
+                        } else {
+                            body["id"].clone()
+                        };
+                        let response = ResponseTemplate::new(status);
+                        let response = if challenge {
+                            response.insert_header("www-authenticate", "Bearer")
+                        } else {
+                            response
+                        };
+                        let error = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": {"code": code, "message": "discovery rejected"},
+                        });
+                        if content_type == "text/event-stream" {
+                            response.set_body_raw(format!("data: {error}\n\n"), content_type)
+                        } else {
+                            response.set_body_raw(error.to_string(), content_type)
+                        }
+                    }
+                    "initialize" => {
+                        assert_eq!(body["params"]["protocolVersion"], LEGACY_VERSION);
+                        legacy_initialize_response(&body)
+                    }
+                    "notifications/initialized" => ResponseTemplate::new(202),
+                    other => panic!("unexpected legacy fallback request: {other}"),
+                }
+            })
+            .mount(&server)
+            .await;
 
+        let client = create_client(&server, McpProtocolMode::V20260728).await?;
+        initialize_client(&client).await?;
+        let methods: Vec<_> = server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .map(|request| {
+                request.body_json::<Value>().expect("JSON-RPC request")["method"].clone()
+            })
+            .collect();
+        assert_eq!(
+            methods,
+            ["server/discover", "initialize", "notifications/initialized"]
+        );
+        client.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_legacy_fallback_keeps_the_original_discovery_error() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    let original = json!({"code": -32000, "message": "discovery rejected", "data": {"detail": 7}});
+    let discovery_error = original.clone();
     Mock::given(method("POST"))
-        .and(path("/mcp"))
         .respond_with(move |request: &Request| {
             let body: Value = request.body_json().expect("valid JSON-RPC request");
-            let method = body["method"].as_str().expect("JSON-RPC method");
-            recorded.lock().expect("requests lock").push(method.into());
-            match method {
-                "server/discover" => ResponseTemplate::new(200).set_body_json(json!({
-                    "jsonrpc": "2.0",
-                    "id": body["id"],
-                    "error": {"code": -32601, "message": "method not found"},
-                })),
-                "initialize" => {
-                    assert_eq!(body["params"]["protocolVersion"], LEGACY_VERSION);
-                    legacy_initialize_response(&body)
+            let (status, error) = match body["method"].as_str() {
+                Some("server/discover") => (400, discovery_error.clone()),
+                Some("initialize") => {
+                    (404, json!({"code": -32603, "message": "initialize failed"}))
                 }
-                "notifications/initialized" => ResponseTemplate::new(202),
-                other => panic!("unexpected legacy fallback request: {other}"),
-            }
+                other => panic!("unexpected request: {other:?}"),
+            };
+            ResponseTemplate::new(status).set_body_json(json!({
+                "jsonrpc": "2.0", "id": body["id"], "error": error,
+            }))
         })
-        .expect(3)
+        .expect(2)
         .mount(&server)
         .await;
 
     let client = create_client(&server, McpProtocolMode::V20260728).await?;
-    initialize_client(&client).await?;
-    assert_eq!(
-        *observed.lock().expect("requests lock"),
-        vec!["server/discover", "initialize", "notifications/initialized"]
-    );
+    let error = initialize_client(&client)
+        .await
+        .expect_err("both handshakes failed");
+    assert_eq!(codex_rmcp_client::startup_http_status(&error), Some(404));
+    let discovery =
+        error.chain().find_map(
+            |cause| match cause.downcast_ref::<ClientInitializeError>() {
+                Some(ClientInitializeError::LegacyFallbackFailed { discover, .. }) => {
+                    Some(discover.as_ref())
+                }
+                _ => None,
+            },
+        );
+    let Some(ClientInitializeError::JsonRpcError(data)) = discovery else {
+        panic!("missing original discovery error: {error:#}");
+    };
+    assert_eq!(serde_json::to_value(data)?, original);
     client.shutdown().await;
     Ok(())
 }
@@ -912,12 +982,13 @@ async fn modern_mode_falls_back_when_discovery_only_advertises_legacy_versions()
                 match method {
                     "server/discover" if legacy_response == "discover-result" => {
                         let mut response = modern_discover_result(&body);
+                        response["id"] = json!(body["id"].to_string());
                         response["result"]["supportedVersions"] = json!(["2025-11-25"]);
                         ResponseTemplate::new(200).set_body_json(response)
                     }
                     "server/discover" => ResponseTemplate::new(400).set_body_json(json!({
                         "jsonrpc": "2.0",
-                        "id": body["id"],
+                        "id": body["id"].to_string(),
                         "error": {
                             "code": -32022,
                             "message": "only legacy MCP protocols are supported",
@@ -1076,6 +1147,8 @@ async fn modern_discovery_rejects_uncorrelated_method_not_found_errors() -> anyh
         (200, json!("unrelated-request")),
         (400, Value::Null),
         (400, json!("unrelated-request")),
+        (422, Value::Null),
+        (422, json!("unrelated-request")),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1140,6 +1213,20 @@ async fn modern_mode_falls_back_for_legacy_http_prevalidation_errors() -> anyhow
         ),
         ResponseTemplate::new(400),
         ResponseTemplate::new(400).set_body_string("Bad Request"),
+        ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": 400, "message": "Expected initialize"}
+        })),
+        ResponseTemplate::new(400).set_body_string("[ERROR] Expected initialize"),
+        // Stateful rmcp 0.8.5 rejects discovery with 415. Later releases use 422.
+        ResponseTemplate::new(415).set_body_string("Unsupported Media Type"),
+        ResponseTemplate::new(422)
+            .set_body_string("Unexpected message, expect initialize request")
+            .insert_header("mcp-session-id", "discard"),
+        ResponseTemplate::new(422).set_body_json(json!({"detail": "unknown method"})),
+        ResponseTemplate::new(422).set_body_json(json!({
+            "jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": "not initialized"}
+        })),
+        ResponseTemplate::new(406),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1289,8 +1376,50 @@ async fn modern_mode_negotiates_a_server_selected_legacy_protocol_version() -> a
 }
 
 #[tokio::test]
-async fn modern_discovery_preserves_challenges_and_malformed_modern_errors() -> anyhow::Result<()> {
+async fn modern_discovery_rejects_challenges_and_unexpected_rpc() -> anyhow::Result<()> {
     for (rejection, diagnostic) in [
+        (
+            ResponseTemplate::new(422)
+                .set_body_json(modern_discover_result(&json!({"id": "unrelated"}))),
+            "HTTP 422",
+        ),
+        (
+            ResponseTemplate::new(422)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": 0, "error": {"code": -32000}})),
+            "HTTP 422",
+        ),
+        (
+            ResponseTemplate::new(422).set_body_string(r#"{"jsonrpc":"2.0","error":"#),
+            "HTTP 422",
+        ),
+        (
+            ResponseTemplate::new(400).set_body_string(r#" [ {"jsonrpc":"2.0","error":"#),
+            "HTTP 400",
+        ),
+        (
+            ResponseTemplate::new(400).set_body_json(json!({
+                "id": "unrelated", "error": {"code": 400, "message": "Expected initialize"}
+            })),
+            "HTTP 400",
+        ),
+        (
+            ResponseTemplate::new(400)
+                .insert_header("www-authenticate", "Bearer")
+                .set_body_json(json!({"error": {"code": 400, "message": "Expected initialize"}})),
+            "HTTP 400",
+        ),
+        (
+            ResponseTemplate::new(400)
+                .insert_header("www-authenticate", "Bearer")
+                .set_body_string("[ERROR] Expected initialize"),
+            "HTTP 400",
+        ),
+        (
+            ResponseTemplate::new(422).set_body_json(
+                json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+            ),
+            "HTTP 422",
+        ),
         (
             ResponseTemplate::new(400)
                 .insert_header("www-authenticate", "Bearer")
@@ -1298,8 +1427,22 @@ async fn modern_discovery_preserves_challenges_and_malformed_modern_errors() -> 
             "HTTP 400: ambiguous rejection (WWW-Authenticate: Bearer)",
         ),
         (
+            ResponseTemplate::new(422).set_body_json(json!({"error": {"code": 400}})),
+            "HTTP 422",
+        ),
+        (
             ResponseTemplate::new(400).set_body_json(json!({"error": {"code": -32021}})),
             "-32021",
+        ),
+        (
+            ResponseTemplate::new(422).set_body_json(json!({"error": {"code": -32021}})),
+            "-32021",
+        ),
+        (
+            ResponseTemplate::new(422)
+                .insert_header("www-authenticate", "Bearer")
+                .set_body_string("authentication required"),
+            "HTTP 422",
         ),
     ] {
         let server = MockServer::start().await;
@@ -1318,10 +1461,18 @@ async fn modern_discovery_preserves_challenges_and_malformed_modern_errors() -> 
 
 #[tokio::test]
 async fn rejection_after_modern_version_offer_stops_discovery() -> anyhow::Result<()> {
-    for (status, method_not_found) in [(400, false), (400, true), (200, true), (404, false)] {
-        let server = MockServer::start().await;
+    for (status, code) in [
+        (400, None),
+        (400, Some(-32601)),
+        (200, Some(-32601)),
+        (200, Some(-32000)),
+        (404, None),
+        (422, None),
+    ] {
+        // A pooled listener can record late requests from another MCP session.
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
-            .respond_with(|request: &Request| {
+            .respond_with(move |request: &Request| {
                 let body: Value = request.body_json().unwrap();
                 ResponseTemplate::new(400).set_body_json(json!({
                     "jsonrpc": "2.0", "id": body["id"],
@@ -1335,10 +1486,10 @@ async fn rejection_after_modern_version_offer_stops_discovery() -> anyhow::Resul
         Mock::given(method("POST"))
             .respond_with(move |request: &Request| {
                 let body: Value = request.body_json().unwrap();
-                if method_not_found {
+                if let Some(code) = code {
                     ResponseTemplate::new(status).set_body_json(json!({
                         "jsonrpc": "2.0", "id": body["id"],
-                        "error": {"code": -32601, "message": "second probe failed"},
+                        "error": {"code": code, "message": "second probe failed"},
                     }))
                 } else {
                     ResponseTemplate::new(status).set_body_string("second probe failed")
@@ -1360,7 +1511,7 @@ async fn rejection_after_modern_version_offer_stops_discovery() -> anyhow::Resul
             .iter()
             .map(|r| r.body_json::<Value>().unwrap()["method"].clone())
             .collect();
-        assert_eq!(methods, ["server/discover", "server/discover"]);
+        assert_eq!(methods, vec!["server/discover"; 2]);
         client.shutdown().await;
     }
     Ok(())
@@ -1374,6 +1525,9 @@ async fn modern_discovery_rejects_non_legacy_http_prevalidation_errors() -> anyh
         (400, -32020, None, "application/json"),
         (400, -32020, None, "text/plain"),
         (400, -32022, Some("unrelated-request"), "application/json"),
+        (400, -32000, Some("unrelated-request"), "application/json"),
+        (422, -32020, None, "text/plain"),
+        (422, -32000, Some("unrelated-request"), "text/plain"),
         (401, -32000, None, "application/json"),
         (403, -32000, None, "application/json"),
         (200, -32000, None, "application/json"),
@@ -1448,7 +1602,16 @@ async fn modern_mode_falls_back_for_plain_404_and_405_discovery_responses() -> a
 
 #[tokio::test]
 async fn modern_discovery_rejection_does_not_downgrade_to_legacy() -> anyhow::Result<()> {
-    for (status, error_code) in [(400, -32020), (403, -32021), (200, -32020)] {
+    for (status, error_code, challenge) in [
+        (400, -32020, None),
+        (403, -32021, None),
+        (200, -32020, None),
+        (302, -32000, None),
+        (401, -32000, None),
+        (403, -32000, None),
+        (407, -32000, None),
+        (422, -32000, Some("Bearer")),
+    ] {
         let server = MockServer::start().await;
 
         Mock::given(method("POST"))
@@ -1456,7 +1619,11 @@ async fn modern_discovery_rejection_does_not_downgrade_to_legacy() -> anyhow::Re
             .respond_with(move |request: &Request| {
                 let body: Value = request.body_json().expect("valid JSON-RPC request");
                 assert_eq!(body["method"], "server/discover");
-                ResponseTemplate::new(status).set_body_json(json!({
+                let mut response = ResponseTemplate::new(status);
+                if let Some(challenge) = challenge {
+                    response = response.insert_header("www-authenticate", challenge);
+                }
+                response.set_body_json(json!({
                     "jsonrpc": "2.0",
                     "id": body["id"],
                     "error": {"code": error_code, "message": "modern discovery rejected"},

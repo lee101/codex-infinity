@@ -6,15 +6,15 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=08fdf601acba9636):
-        - namespace/functions; hash=81846de5bc4e7474
+00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
+        - namespace/functions; hash=7611e06869d676cc
           - custom/exec
           - function/wait
-          - function/request_user_input
           - function/request_user_input_async
+          - function/list_agent_models
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=132d0256c7f80203
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -24,11 +24,11 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
-    [01] <command_sessions>
-        Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-        None.
-        </command_sessions>
-    [02] <PERMISSIONS_INSTRUCTIONS>
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:
@@ -47,25 +47,22 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     Output:
 
 10:message/developer:
-    <command_sessions>
-    Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-    1000: running
-    </command_sessions>
+    <command_sessions>running 1000</command_sessions>
 -- request 3 (turn) --
 11:message/user:
     Keep the command running.
 
 ## Window 2 (after request 3: settings changed (model))
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=08fdf601acba9636):
-        - namespace/functions; hash=81846de5bc4e7474
+00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
+        - namespace/functions; hash=7611e06869d676cc
           - custom/exec
           - function/wait
-          - function/request_user_input
           - function/request_user_input_async
+          - function/list_agent_models
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=132d0256c7f80203
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -75,11 +72,11 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
-    [01] <command_sessions>
-        Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-        None.
-        </command_sessions>
-    [02] <PERMISSIONS_INSTRUCTIONS>
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:
@@ -97,18 +94,11 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     Output:
 
 10:message/developer:
-    <command_sessions>
-    Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-    1000: running
-    </command_sessions>
+    <command_sessions>running 1000</command_sessions>
 11:message/user:
     Keep the command running.
 12:message/developer:
-    <command_sessions>
-    Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-    write_stdin is unavailable with the current tool set.
-    1000: running
-    </command_sessions>
+    <command_sessions>running 1000 | write_stdin unavailable</command_sessions>
 13:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
 14:additional_tools/developer (1; hash=2a7a524a5c95d741):
@@ -126,15 +116,15 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 
 ## Window 3 (after request 5: input diverged at item 00, settings changed (model))
 -- request 6 (turn) --
-00:additional_tools/developer (3; hash=d5796ee97b1e1527):
-        - namespace/functions; hash=f6f779209c4af0f3
+00:additional_tools/developer (3; hash=4a97a2e52d768f86):
+        - namespace/functions; hash=d15cda816acf5849
           - custom/exec
           - function/wait
-          - function/request_user_input
           - function/request_user_input_async
+          - function/list_agent_models
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=132d0256c7f80203
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -147,13 +137,13 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     Start the command and print only its output.
 03:message/user:
     Keep the command running.
-04:message/developer[2]:
-    [01] <command_sessions>
-        Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-        write_stdin is unavailable with the current tool set.
-        1000: running
-        </command_sessions>
+04:message/developer[3]:
+    [01] <command_sessions>running 1000 | write_stdin unavailable</command_sessions>
     [02] <PERMISSIONS_INSTRUCTIONS>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 05:message/developer:
     <MULTI_AGENT_ROLE>
 06:message/developer:
@@ -164,14 +154,11 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     Check the command while polling is unavailable.
 09:compaction:encrypted=true; chars=18; hash=d39d579de36e4e75
 10:message/developer:
-    <command_sessions>
-    Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-    1000: running
-    </command_sessions>
+    <command_sessions>running 1000</command_sessions>
 11:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-12:additional_tools/developer (1; hash=fd836d9e37127de2):
-        - namespace/functions; hash=04341bdad1d8e6f6
+12:additional_tools/developer (1; hash=f645c90135909668):
+        - namespace/functions; hash=f5e8d7377a65fbd4
           - custom/exec
 13:message/developer:
     <model_instructions>
@@ -181,10 +168,7 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     Check the command after compaction with polling restored.
 -- request 7 (turn) --
 15:message/developer:
-    <command_sessions>
-    Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-    1000: exited; poll to collect
-    </command_sessions>
+    <command_sessions>exited; poll to collect 1000</command_sessions>
 16:message/user:
     Check the command after it exits.
 -- request 8 (turn) --
@@ -197,10 +181,7 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     Output:
      | {"output":"finished","exit_code":7}
 20:message/developer:
-    <command_sessions>
-    Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-    None.
-    </command_sessions>
+    <command_sessions>none</command_sessions>
 -- request 10 (turn) --
 21:message/user:
     Start another command before restarting.
@@ -213,16 +194,10 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     Output:
 
 24:message/developer:
-    <command_sessions>
-    Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-    1001: running
-    </command_sessions>
+    <command_sessions>running 1001</command_sessions>
 -- request 12 (turn) --
 25:message/developer:
-    <command_sessions>
-    Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results ... busy with a tool interaction or result finalization. [hash=e247ea1c0c96e976]
-    None.
-    </command_sessions>
+    <command_sessions>none</command_sessions>
 26:message/user:
     <ENVIRONMENT_CONTEXT>
 27:message/user:

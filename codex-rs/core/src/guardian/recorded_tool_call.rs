@@ -13,6 +13,7 @@ use codex_guardian_reviewer::GuardianReviewError;
 use codex_guardian_reviewer::GuardianReviewOutcome;
 use codex_guardian_reviewer::ReviewDeadline;
 use codex_guardian_reviewer::ReviewHost;
+use codex_mcp::ToolInfo;
 use codex_protocol::approvals::GuardianReviewReason;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
@@ -34,22 +35,42 @@ use crate::context_manager::ContextManager;
 use crate::guardian_review::AttachedReviewer;
 use crate::guardian_review::GuardianReviewResult;
 use crate::guardian_review::RecordedReviewMode;
+use crate::hook_runtime::PreToolUseContextPolicy;
 use crate::mcp_tool_call;
 use crate::session::session::Session;
+use crate::session::step_context::StepContext;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::PreparedPermissionRequest;
-use crate::tools::handlers::ToolEnvironmentArgs;
 use crate::tools::handlers::apply_patch::prepare_intercepted_patch;
 use crate::tools::handlers::apply_patch::prepare_patch_request;
-use crate::tools::handlers::parse_arguments;
-use crate::tools::handlers::resolve_tool_environment;
 use crate::tools::handlers::selected_executor;
+use crate::tools::handlers::shell_spec::PERMISSIONS_NAMESPACE;
+use crate::tools::handlers::shell_spec::REQUEST_PERMISSIONS_TOOL_NAME;
 use crate::tools::handlers::unified_exec::preparation::ExecCommandLifetime;
 use crate::tools::handlers::unified_exec::preparation::ParsedExecCommand;
+use crate::tools::prepare_native_review_request;
+use crate::tools::registry::NativeReview;
 use crate::tools::registry::PreToolUseError;
 use crate::tools::registry::apply_pre_tool_use;
 use crate::tools::sandboxing::ExecApprovalRequirement;
+use crate::tools::sandboxing::ToolCtx;
+
+enum ReviewPreparation<'a> {
+    Mcp(&'a ToolInfo),
+    NativeToolCall,
+    ApprovalAction,
+}
+
+fn is_permission_request(name: &str, namespace: Option<&str>) -> bool {
+    name == REQUEST_PERMISSIONS_TOOL_NAME
+        && matches!(
+            namespace,
+            None | Some("")
+                | Some(codex_protocol::DEFAULT_FUNCTION_NAMESPACE)
+                | Some(PERMISSIONS_NAMESPACE)
+        )
+}
 
 pub(crate) async fn review_tool_call(
     session: &Arc<Session>,
@@ -70,8 +91,9 @@ pub(crate) async fn review_tool_call(
             && !call_id.trim().is_empty()
             && matches!(status.as_deref(), None | Some("completed")) =>
         {
-            matches!(name.as_str(), "exec_command" | "request_permissions")
-                && ToolName::new(namespace.clone(), name).is_default_namespace()
+            is_permission_request(name, namespace.as_deref())
+                || (name == "exec_command"
+                    && ToolName::new(namespace.clone(), name).is_default_namespace())
         }
         ResponseItem::CustomToolCall {
             call_id,
@@ -88,14 +110,13 @@ pub(crate) async fn review_tool_call(
         }
         _ => {
             return Err(CodexErr::InvalidRequest(
-                "expected a completed plaintext exec_command, apply_patch, request_permissions, or MCP call with a nonempty call ID".into(),
+                "expected a completed plaintext exec_command, apply_patch, request_permissions, native agent, or MCP call with a nonempty call ID".into(),
             ));
         }
     };
     if history.raw_items().any(|item| {
         matches!(item, ResponseItem::FunctionCall { name, namespace, .. }
-            if name == "request_permissions"
-                && ToolName::new(namespace.clone(), name).is_default_namespace())
+            if is_permission_request(name, namespace.as_deref()))
     }) {
         return Err(CodexErr::InvalidRequest(
             "direct review does not support replaying request_permissions".into(),
@@ -123,7 +144,7 @@ pub(crate) async fn review_tool_call(
             .map_err(tool_error)?
             .ok_or_else(|| {
                 CodexErr::InvalidRequest(
-                    "expected an exec_command, apply_patch, request_permissions, or MCP call"
+                    "expected an exec_command, apply_patch, request_permissions, native agent, or MCP call"
                         .into(),
                 )
             })?;
@@ -134,12 +155,17 @@ pub(crate) async fn review_tool_call(
             .ok_or_else(|| {
                 CodexErr::InvalidRequest("the requested tool is unavailable on this thread".into())
             })?;
-        let advertised_mcp_tool = tool.runtime.mcp_tool_info();
-        if !is_supported_builtin && advertised_mcp_tool.is_none() {
+        let preparation = if let Some(info) = tool.runtime.mcp_tool_info() {
+            ReviewPreparation::Mcp(info)
+        } else if tool.native_review == NativeReview::Required {
+            ReviewPreparation::NativeToolCall
+        } else if is_supported_builtin {
+            ReviewPreparation::ApprovalAction
+        } else {
             return Err(CodexErr::InvalidRequest(
                 "unsupported tool for direct review".into(),
             ));
-        }
+        };
         let source = parsed_call.direct_source();
         let mut invocation = ToolInvocation {
             session: Arc::clone(session),
@@ -158,102 +184,125 @@ pub(crate) async fn review_tool_call(
             .runtime
             .environments_for_input(&invocation)
             .map_err(tool_error)?;
-        apply_pre_tool_use(tool.runtime.as_ref(), &mut invocation)
-            .await
-            .map_err(|err| match err {
-                PreToolUseError::Blocked(reason) => CodexErr::InvalidRequest(reason),
-                PreToolUseError::Failed(err) => tool_error(err),
-                PreToolUseError::Cancelled(_) => CodexErr::TurnAborted,
-            })?;
+        apply_pre_tool_use(
+            tool.runtime.as_ref(),
+            &mut invocation,
+            PreToolUseContextPolicy::RecordedReview,
+        )
+        .await
+        .map_err(|err| match err {
+            PreToolUseError::Blocked(reason) => CodexErr::InvalidRequest(reason),
+            PreToolUseError::Failed(err) => tool_error(err),
+            PreToolUseError::Cancelled(_) => CodexErr::TurnAborted,
+        })?;
         let step = &invocation.step_context;
-        let context = GuardianReviewContext {
+        let review_context = |step: &Arc<StepContext>| GuardianReviewContext {
             root_evidence: root_evidence.map(Arc::new),
             ..GuardianReviewContext::from(step)
         };
-        let (approval, request) = if let Some(tool_info) = advertised_mcp_tool {
-            let request = mcp_tool_call::recorded::prepare_review_request(&invocation, tool_info)
-                .await
-                .map_err(tool_error)?;
-            (None, request)
-        } else {
-            let name = invocation.tool_name.name.as_str();
-            let (requirement, action) = match (name, &invocation.payload) {
-                ("exec_command", ToolPayload::Function { arguments }) => {
-                    let args: ToolEnvironmentArgs =
-                        parse_arguments(arguments).map_err(tool_error)?;
-                    let environment = resolve_tool_environment(
-                        &step.environments,
-                        args.environment_id.as_deref(),
-                    )
-                    .map_err(tool_error)?;
-                    let parsed = ParsedExecCommand::parse(arguments, session, step, environment)
-                        .map_err(tool_error)?;
-                    let lifetime = if step.turn.config.features.enabled(Feature::UnifiedExec) {
-                        ExecCommandLifetime::Interactive
-                    } else {
-                        ExecCommandLifetime::OneShot
-                    };
-                    let prepared = parsed.prepare(lifetime).map_err(tool_error)?;
-                    let fs = prepared.turn_environment.environment().get_filesystem();
-                    if let Some(patch) = prepare_intercepted_patch(
-                        &prepared.resolved.command,
-                        &prepared.cwd,
-                        fs.as_ref(),
-                        &prepared.turn_environment,
-                        step,
-                    )
-                    .await
-                    .map_err(tool_error)?
-                    {
-                        let action = patch.approval_action(&invocation.call_id);
-                        (Some(patch.exec_approval_requirement), action)
-                    } else {
-                        let requirement = prepared.approval_requirement(session, step).await;
-                        let action = prepared.approval_action(&invocation.call_id, &requirement);
-                        (Some(requirement), action)
-                    }
-                }
-                ("apply_patch", ToolPayload::Custom { input }) => {
-                    let environment =
-                        selected_executor(&invocation.environments, &step.environments)
-                            .map_err(tool_error)?;
-                    let prepared = prepare_patch_request(input, environment, step)
+        let (context, approval, request) = match preparation {
+            ReviewPreparation::Mcp(tool_info) => {
+                let request =
+                    mcp_tool_call::recorded::prepare_review_request(&invocation, tool_info)
                         .await
                         .map_err(tool_error)?;
-                    let action = prepared.approval_action(&invocation.call_id);
-                    (Some(prepared.exec_approval_requirement), action)
-                }
-                ("request_permissions", ToolPayload::Function { arguments }) => {
-                    let environment =
-                        selected_executor(&invocation.environments, &step.environments)
+                (review_context(step), None, request)
+            }
+            ReviewPreparation::NativeToolCall => {
+                let request = prepare_native_review_request(&invocation).map_err(tool_error)?;
+                (review_context(step), None, request)
+            }
+            ReviewPreparation::ApprovalAction => {
+                let mut tool_ctx = ToolCtx {
+                    session: Arc::clone(session),
+                    step_context: Arc::clone(step),
+                    cancellation_token: cancellation.clone(),
+                    call_id: invocation.call_id.to_string(),
+                    tool_name: invocation.tool_name.clone(),
+                };
+                let name = invocation.tool_name.name.as_str();
+                let (requirement, action) = match (name, &invocation.payload) {
+                    ("exec_command", ToolPayload::Function { arguments }) => {
+                        let environment =
+                            selected_executor(&invocation.environments, &step.environments)
+                                .map_err(tool_error)?;
+                        let parsed =
+                            ParsedExecCommand::parse(arguments, session, step, environment)
+                                .map_err(tool_error)?;
+                        let lifetime = if step.turn.config.features.enabled(Feature::UnifiedExec) {
+                            ExecCommandLifetime::Interactive
+                        } else {
+                            ExecCommandLifetime::OneShot
+                        };
+                        let prepared = parsed.prepare(lifetime).map_err(tool_error)?;
+                        if let Some(patch) = prepare_intercepted_patch(
+                            &prepared.resolved.command,
+                            &prepared.cwd,
+                            &prepared.turn_environment,
+                            &mut tool_ctx,
+                            PreToolUseContextPolicy::RecordedReview,
+                        )
+                        .await
+                        .map_err(|error| {
+                            if cancellation.is_cancelled() {
+                                CodexErr::TurnAborted
+                            } else {
+                                tool_error(error)
+                            }
+                        })? {
+                            let action = patch.request.approval_action(&invocation.call_id);
+                            (Some(patch.request.exec_approval_requirement), action)
+                        } else {
+                            let requirement = prepared.approval_requirement(session, step).await;
+                            let action =
+                                prepared.approval_action(&invocation.call_id, &requirement);
+                            (Some(requirement), action)
+                        }
+                    }
+                    ("apply_patch", ToolPayload::Custom { input }) => {
+                        let environment =
+                            selected_executor(&invocation.environments, &step.environments)
+                                .map_err(tool_error)?;
+                        let prepared = prepare_patch_request(input, environment, step)
+                            .await
                             .map_err(tool_error)?;
-                    let prepared = PreparedPermissionRequest::parse(arguments, environment)
-                        .map_err(tool_error)?;
-                    let action = prepared.approval_action(&invocation.call_id, &step.turn.sub_id);
-                    (None, action)
-                }
-                _ => {
-                    return Err(CodexErr::Fatal(
-                        "unsupported tool or payload for direct review".into(),
-                    ));
-                }
-            };
-            let approval = match &requirement {
-                None | Some(ExecApprovalRequirement::Skip { .. }) => None,
-                Some(ExecApprovalRequirement::NeedsApproval { reason, .. }) => reason.clone(),
-                Some(ExecApprovalRequirement::NeedsHumanApproval { .. }) => {
-                    return Err(CodexErr::InvalidRequest(
-                        "Managed command policy requires human approval.".into(),
-                    ));
-                }
-                Some(ExecApprovalRequirement::Forbidden { reason }) => {
-                    return Err(CodexErr::InvalidRequest(reason.clone()));
-                }
-            };
-            let request = from_approval_action(action, &context)
-                .request
-                .map_err(CodexErr::InvalidRequest)?;
-            (approval, request)
+                        let action = prepared.approval_action(&invocation.call_id);
+                        (Some(prepared.exec_approval_requirement), action)
+                    }
+                    ("request_permissions", ToolPayload::Function { arguments }) => {
+                        let environment =
+                            selected_executor(&invocation.environments, &step.environments)
+                                .map_err(tool_error)?;
+                        let prepared = PreparedPermissionRequest::parse(arguments, environment)
+                            .map_err(tool_error)?;
+                        let action =
+                            prepared.approval_action(&invocation.call_id, &step.turn.sub_id);
+                        (None, action)
+                    }
+                    _ => {
+                        return Err(CodexErr::Fatal(
+                            "unsupported tool or payload for direct review".into(),
+                        ));
+                    }
+                };
+                let approval = match &requirement {
+                    None | Some(ExecApprovalRequirement::Skip { .. }) => None,
+                    Some(ExecApprovalRequirement::NeedsApproval { reason, .. }) => reason.clone(),
+                    Some(ExecApprovalRequirement::NeedsHumanApproval { .. }) => {
+                        return Err(CodexErr::InvalidRequest(
+                            "Managed command policy requires human approval.".into(),
+                        ));
+                    }
+                    Some(ExecApprovalRequirement::Forbidden { reason }) => {
+                        return Err(CodexErr::InvalidRequest(reason.clone()));
+                    }
+                };
+                let context = review_context(&tool_ctx.step_context);
+                let request = from_approval_action(action, &context)
+                    .request
+                    .map_err(CodexErr::InvalidRequest)?;
+                (context, approval, request)
+            }
         };
         let input = ReviewInput {
             session: Arc::clone(session),
@@ -349,7 +398,7 @@ async fn prepare_attached_reviewer(
         session: input.session,
         history_reset,
         context: input.context,
-        request: input.request.into(),
+        request: Arc::new(input.request.into()),
         reasons: input.reasons,
         options: GuardianReviewOptions {
             require_guardian: true,
@@ -421,7 +470,9 @@ pub(super) fn root_messages(evidence: &GuardianRootEvidence) -> Vec<GuardianRoot
 
 fn tool_error(error: FunctionCallError) -> CodexErr {
     match error {
-        FunctionCallError::RespondToModel(message) => CodexErr::InvalidRequest(message),
+        FunctionCallError::RespondToModel(message)
+        | FunctionCallError::FailedBeforeExecution(message)
+        | FunctionCallError::Blocked(message) => CodexErr::InvalidRequest(message),
         FunctionCallError::Fatal(message) => CodexErr::Fatal(message),
     }
 }

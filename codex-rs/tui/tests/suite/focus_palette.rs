@@ -14,6 +14,9 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
+use codex_state::SqliteConfig;
+use codex_state::StateRuntime;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 
@@ -28,6 +31,14 @@ mod external_editor;
 mod gov_cloud_guidance;
 #[path = "job_control_tests.rs"]
 mod job_control;
+#[path = "live_palette_tests.rs"]
+mod live_palette;
+#[path = "sixel_geometry_tests.rs"]
+mod sixel_geometry;
+#[path = "startup_color_replay_tests.rs"]
+mod startup_color_replay;
+#[path = "startup_idle_escape_tests.rs"]
+mod startup_idle_escape;
 #[path = "tui_mode_picker_tests.rs"]
 mod tui_mode_picker;
 
@@ -81,6 +92,60 @@ fn focus_gained_with_unanswered_palette_queries_preserves_immediate_input() -> R
     terminal.read_output(Duration::from_millis(/*millis*/ 20))?;
     terminal.write_input(delayed_input.as_bytes())?;
     terminal.wait_for_focus_input(&delayed_input, delayed_focus_started, startup_output_len)?;
+
+    Ok(())
+}
+
+/// Switching away from a settled composer should leave both terminal modes quiet.
+#[test]
+fn idle_focus_loss_does_not_write_to_the_terminal() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let quiet_period = Duration::from_secs(/*secs*/ 1);
+
+    for fullscreen in [false, true] {
+        let codex_home = tempfile::tempdir()?;
+        write_test_config(codex_home.path(), workspace.path())?;
+        let mut args = vec![
+            "--no-daemon",
+            "-c",
+            "tui.animations=false",
+            "-c",
+            "check_for_update_on_startup=false",
+            "-c",
+            "openai_base_url=\"http://127.0.0.1:9/v1\"",
+        ];
+        if !fullscreen {
+            args.push("--no-alt-screen");
+        }
+        let mut terminal = PtyCodex::start(workspace.path(), codex_home, &args)?;
+        terminal.wait_for_startup()?;
+        terminal.wait_for_screen("GPT-5.6-Terra")?;
+        assert_eq!(terminal.parser.screen().alternate_screen(), fullscreen);
+
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let before_focus_loss = loop {
+            let output_len = terminal.output.len();
+            terminal.read_output(quiet_period)?;
+            terminal.ensure_running()?;
+            if terminal.output.len() == output_len {
+                break output_len;
+            }
+            ensure!(Instant::now() < deadline, "startup output did not settle");
+        };
+
+        terminal.write_input(b"\x1b[O")?;
+        terminal.read_output(quiet_period)?;
+        terminal.ensure_running()?;
+        assert_eq!(
+            &terminal.output[before_focus_loss..],
+            b"",
+            "idle focus loss wrote terminal output with fullscreen={fullscreen}"
+        );
+
+        let focus_started = Instant::now();
+        terminal.write_input(format!("\x1b[I{FOCUS_PROBE_INPUT}").as_bytes())?;
+        terminal.wait_for_focus_input(FOCUS_PROBE_INPUT, focus_started, before_focus_loss)?;
+    }
 
     Ok(())
 }
@@ -259,21 +324,36 @@ fn default_owned_screen_entry_paints_before_sync_ends_and_exit_clears_inline_dra
         (1, (u16::try_from(composer_row)?, 2), false),
         "first owned-screen frame must contain one composer with its visible cursor"
     );
-    let exit_start = terminal.output.len();
     terminal.write_input(b"\x1b[99;5u")?;
+    check_exit_reports(&mut terminal, b"\x1b[c", b"\x1b[?1;2c")
+}
+
+#[test]
+fn quit_drains_mouse_reports_when_startup_da1_is_late() -> Result<()> {
+    let repo_root = codex_utils_cargo_bin::repo_root()?;
+    let codex_home = tempfile::tempdir()?;
+    write_test_config(codex_home.path(), &repo_root)?;
+    let mut terminal = PtyCodex::start(&repo_root, codex_home, &[])?;
+    // Withhold the startup DA1 until the TUI has entered the alternate screen.
+    terminal.keyboard_answered = true;
+    terminal.wait_for_screen("GPT-5.6-Terra")?;
+    terminal.write_input(b"\x1b[?1;2c/quit")?;
+    terminal.wait_for_screen("exit Codex")?;
+    terminal.write_input(b"\r")?;
+    check_exit_reports(&mut terminal, b"\x1b[5n", b"\x1b[0n")
+}
+
+fn check_exit_reports(terminal: &mut PtyCodex, query: &[u8], reply: &[u8]) -> Result<()> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
-    while !contains_bytes(&terminal.output[exit_start..], b"\x1b[c") {
-        terminal.ensure_running()?;
-        ensure!(Instant::now() < deadline, "missing exit DA1 query");
-        terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
-    }
+    terminal.wait_for_exit_query(query, deadline)?;
     assert_eq!(
         terminal.parser.screen().mouse_protocol_mode(),
         vt100::MouseProtocolMode::None
     );
-    // The DA1 reply straddles the first 1 KiB of in-flight mouse reports.
+    // Make either reply straddle the first 1 KiB of in-flight input.
     let mut reports = b"\x1b[<51;23;56M".repeat(85);
-    reports.extend_from_slice(b"\x1b[?1;2c");
+    reports.push(b'x');
+    reports.extend_from_slice(reply);
     terminal.write_input(&reports)?;
     loop {
         terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
@@ -344,6 +424,7 @@ pub(super) struct PtyCodex {
     cursor_answered: bool,
     palette_answered: bool,
     keyboard_answered: bool,
+    answer_handoff_queries: bool,
     _codex_home: TempDir,
 }
 
@@ -380,6 +461,18 @@ impl PtyCodex {
         extra_args: &[&str],
         editor: Option<&Path>,
     ) -> Result<Self> {
+        let mut command = Command::new(codex);
+        command.env("TERM_PROGRAM", "kitty");
+        Self::start_command(command, repo_root, codex_home, extra_args, editor)
+    }
+
+    fn start_command(
+        mut command: Command,
+        repo_root: &Path,
+        codex_home: TempDir,
+        extra_args: &[&str],
+        editor: Option<&Path>,
+    ) -> Result<Self> {
         let mut master_fd = -1;
         let mut slave_fd = -1;
         let mut window_size = libc::winsize {
@@ -411,7 +504,6 @@ impl PtyCodex {
         let stdin = slave.try_clone().context("clone pseudo-terminal stdin")?;
         let stdout = slave.try_clone().context("clone pseudo-terminal stdout")?;
 
-        let mut command = Command::new(codex);
         if let Some(editor) = editor {
             command.env("VISUAL", editor);
         }
@@ -424,9 +516,17 @@ impl PtyCodex {
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .env_remove("STY")
+            .env_remove("SSH_TTY")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("ZELLIJ")
+            .env_remove("ZELLIJ_SESSION_NAME")
+            .env_remove("ZELLIJ_VERSION")
+            .env_remove("NO_COLOR")
+            .env("COLORTERM", "truecolor")
             .env_remove("VTE_VERSION")
-            .env("TERM_PROGRAM", "kitty")
             .env_remove("TERM_PROGRAM_VERSION")
+            // This synthetic terminal supports enhanced keys, regardless of the host policy.
+            .env("CODEX_TUI_DISABLE_KEYBOARD_ENHANCEMENT", "0")
             // Exercise the fixture's login state even on hosts configured with workload identity.
             .env_remove(codex_protocol::shell_environment::OPENAI_FEDERATION_RULE_ID_ENV_VAR)
             .env_remove(codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR)
@@ -449,6 +549,7 @@ impl PtyCodex {
             cursor_answered: false,
             palette_answered: false,
             keyboard_answered: false,
+            answer_handoff_queries: false,
             _codex_home: codex_home,
         })
     }
@@ -555,8 +656,12 @@ impl PtyCodex {
 
         let mut chunk = [0_u8; 8192];
         let count = self.master.read(&mut chunk)?;
+        let start = self.output.len().saturating_sub(2);
         self.output.extend_from_slice(&chunk[..count]);
         self.parser.process(&chunk[..count]);
+        if self.answer_handoff_queries && contains_bytes(&self.output[start..], b"\x1b[c") {
+            self.write_input(b"\x1b[?1;2c")?;
+        }
         Ok(())
     }
 
@@ -572,6 +677,20 @@ impl PtyCodex {
 
     pub(super) fn screen_contents(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    fn wait_for_exit_query(&mut self, query: &[u8], deadline: Instant) -> Result<()> {
+        let exit_start = self.output.len();
+        while !contains_bytes(&self.output[exit_start..], query) {
+            self.ensure_running()?;
+            ensure!(
+                Instant::now() < deadline,
+                "missing exit query {query:?}\n{}",
+                self.screen_contents()
+            );
+            self.read_output(Duration::from_millis(/*millis*/ 50))?;
+        }
+        Ok(())
     }
 
     pub(super) fn wait_for_screen(&mut self, text: &str) -> Result<()> {
@@ -602,12 +721,34 @@ impl PtyCodex {
 impl Drop for PtyCodex {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        // Darwin waits for a controlling terminal's output to drain when its
+        // session leader exits. No reader remains once the fixture is dropped.
+        #[cfg(target_os = "macos")]
+        // SAFETY: the fixture owns the slave descriptor until after this call.
+        let _ = unsafe { libc::tcflush(self.slave.as_raw_fd(), libc::TCOFLUSH) };
         let _ = self.child.wait();
     }
 }
 
 fn contains_bytes(buffer: &[u8], needle: &[u8]) -> bool {
     buffer.windows(needle.len()).any(|window| window == needle)
+}
+
+// Keep first-run database migrations outside the terminal's response window.
+pub(super) async fn prepare_timed_startup(codex_home: &Path, repo_root: &Path) -> Result<()> {
+    write_test_config_with_bundled_models(codex_home, repo_root)?;
+    let sqlite = SqliteConfig::new_for_testing(codex_home.try_into()?);
+    StateRuntime::init(sqlite, OPENAI_PROVIDER_ID.to_owned())
+        .await?
+        .close()
+        .await;
+
+    // An inherited CODEX_SQLITE_HOME must not redirect the child to a different database.
+    let path = codex_home.join("config.toml");
+    let config = std::fs::read_to_string(&path)?;
+    let sqlite_home = serde_json::to_string(codex_home)?;
+    std::fs::write(path, format!("sqlite_home = {sqlite_home}\n{config}"))?;
+    Ok(())
 }
 
 pub(super) fn write_test_config_with_bundled_models(
@@ -647,18 +788,50 @@ pub(super) fn write_test_config(codex_home: &Path, repo_root: &Path) -> Result<(
 }
 
 #[test]
+fn ctrl_c_exits_startup_directory_trust() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    std::fs::create_dir(workspace.path().join(".git"))?;
+    std::fs::write(workspace.path().join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    let home = tempfile::tempdir()?;
+    write_test_config(home.path(), home.path())?;
+    let config = home.path().join("config.toml");
+    let mut terminal = PtyCodex::start(workspace.path(), home, &["--no-alt-screen"])?;
+    terminal.wait_for_screen("Trust and continue")?;
+    let before = std::fs::read_to_string(&config)?;
+    // Wait for the protected prompt to accept fresh input before sending a single Ctrl+C.
+    while !terminal.screen_contains("› 2.") {
+        terminal.ensure_running()?;
+        terminal.write_input(b"\x1b[B")?;
+        terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
+    }
+    terminal.write_input(b"\x03")?;
+    loop {
+        terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
+        terminal.answer_startup_queries()?;
+        ensure!(!terminal.screen_contains("Agent command center"));
+        if let Some(status) = terminal.child.try_wait()? {
+            ensure!(status.success(), "Codex exited with {status}");
+            terminal.read_output(Duration::ZERO)?;
+            ensure!(!terminal.screen_contains("Folder access"));
+            assert_eq!(std::fs::read_to_string(config)?, before);
+            return Ok(());
+        }
+    }
+}
+
+#[test]
 fn no_daemon_skips_startup_and_discovery() -> Result<()> {
     for running in [false, true] {
         let workspace = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
-        write_test_config(home.path(), workspace.path())?;
+        write_test_config_with_bundled_models(home.path(), workspace.path())?;
         let config = home.path().join("config.toml");
         let contents = std::fs::read_to_string(&config)?;
         std::fs::write(
             config,
             contents.replace(
-                "features.daemon_auto_start = false",
-                "features.daemon_auto_start = true",
+                "features.daemon_auto_start = false\n",
+                "features.daemon_auto_start = true\ntui.status_line = ['thread-id', 'run-state']\n",
             ),
         )?;
         let socket_path = codex_app_server_client::app_server_control_socket_path(home.path())?;
@@ -672,9 +845,10 @@ fn no_daemon_skips_startup_and_discovery() -> Result<()> {
         };
         let mut terminal = PtyCodex::start(workspace.path(), home, &["--no-daemon"])?;
         terminal.wait_for_startup()?;
-        terminal.write_input(b"/status")?;
-        terminal.wait_for_screen("show current session configuration")?;
-        terminal.read_output(Duration::from_millis(/*millis*/ 200))?;
+        // Wait for the thread ID beside Ready so attachment cannot dismiss /status.
+        terminal.wait_for_screen(" · Ready")?;
+        terminal.write_input(b"\x1b[200~/status\x1b[201~")?;
+        terminal.wait_for_screen("/status")?;
         terminal.write_input(b"\r")?;
         terminal.wait_for_screen("Model:")?;
         ensure!(
@@ -740,6 +914,7 @@ fn auto_daemon_start_failure_exits_with_manual_fallback_hint() -> Result<()> {
         workspace.path(),
         home,
         &[
+            "--not-so-yolo",
             "-c",
             "features.api_key_model_discovery=true",
             "-c",

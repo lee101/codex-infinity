@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ use crate::noise_channel::noise_channel_prologue;
 use crate::noise_relay::NOISE_RELAY_RESET_REASON;
 use crate::noise_relay::admission::InboundAdmission;
 use crate::noise_relay::executor_stream::ClosedNoiseVirtualStream;
+use crate::noise_relay::executor_stream::NoiseStreamPeer;
 use crate::noise_relay::executor_stream::NoiseVirtualStream;
 use crate::noise_relay::executor_stream::spawn_noise_virtual_stream;
 use crate::noise_relay::stream_handler::NoiseStreamHandler;
@@ -53,6 +55,8 @@ use tokio_util::task::TaskTracker;
 
 #[path = "relay_writer.rs"]
 mod writer;
+
+pub(crate) use writer::OutgoingFrame;
 
 const RELAY_MESSAGE_FRAME_VERSION: u32 = 1;
 const MAX_ACTIVE_NOISE_RELAY_STREAMS: usize = 128;
@@ -535,7 +539,8 @@ where
         ExecutorRegistration::new(environment_id.clone(), executor_registration_id.clone())
             .map(Arc::new);
     let (websocket_sink, mut websocket_stream) = stream.split();
-    let (physical_outgoing_tx, physical_outgoing_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+    let (physical_outgoing_tx, physical_outgoing_rx) =
+        mpsc::channel::<OutgoingFrame>(CHANNEL_CAPACITY);
     let (closed_stream_tx, mut closed_stream_rx) =
         mpsc::channel::<ClosedNoiseVirtualStream>(MAX_ACTIVE_NOISE_RELAY_STREAMS);
     let (pong_tx, pong_rx) = mpsc::channel(1);
@@ -611,12 +616,14 @@ where
             Some(closed_stream) = closed_stream_rx.recv() => {
                 // A stream ID may have been reused before this writer exits.
                 // Remove only the instance that sent the notification.
-                let is_current = streams
-                    .get(&closed_stream.stream_id)
-                    .is_some_and(|stream| stream.instance_id == closed_stream.instance_id);
-                if is_current {
-                    streams.remove(&closed_stream.stream_id);
-                    send_reset(&physical_outgoing_tx, closed_stream.stream_id);
+                if let Entry::Occupied(entry) = streams.entry(closed_stream.stream_id)
+                    && entry.get().instance_id == closed_stream.instance_id
+                {
+                    let (stream_id, stream) = entry.remove_entry();
+                    if stream.is_superseded() && streams.is_empty() && pending_handshakes.is_empty() {
+                        break;
+                    }
+                    send_reset(&physical_outgoing_tx, stream_id);
                 }
                 continue;
             }
@@ -663,7 +670,7 @@ where
                                     response,
                                 );
                                 let _ = physical_outgoing_tx.try_send(
-                                    encode_relay_message_frame(&frame),
+                                    OutgoingFrame::control(encode_relay_message_frame(&frame)),
                                 );
                             } else {
                                 send_reset(&physical_outgoing_tx, validation_result.stream_id);
@@ -684,6 +691,9 @@ where
                         // This is the only point where the responder completes
                         // IK and exposes a JSON-RPC stream: Noise authenticated
                         // the harness key and the registry authorized it.
+                        let direct_harness_key = admission
+                            .as_ref()
+                            .map(|_| pending.handshake.initiator_public_key.clone());
                         let (transport, response) = match pending.handshake.complete() {
                             Ok(completed) => completed,
                             Err(error) => {
@@ -703,13 +713,19 @@ where
                         );
                         // Do not leave a half-open stream if the handshake reply
                         // cannot be queued immediately.
-                        if let Err(error) = physical_outgoing_tx.try_send(encode_relay_message_frame(&response)) {
-                            let reason = match error {
-                                mpsc::error::TrySendError::Full(_) => "response_queue_full",
-                                mpsc::error::TrySendError::Closed(_) => "response_queue_closed",
-                            };
-                            record_diagnostic(&validation_result.stream_id, reason, None);
-                            break;
+                        let frame = OutgoingFrame::control(encode_relay_message_frame(&response));
+                        match physical_outgoing_tx.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                // Decline this stream before activation. Existing streams
+                                // can still drain as soon as the socket becomes writable.
+                                record_diagnostic(&validation_result.stream_id, "response_queue_full", None);
+                                continue;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                record_diagnostic(&validation_result.stream_id, "response_queue_closed", None);
+                                break;
+                            }
                         }
                         info!(
                             noise_event = "handshake",
@@ -730,7 +746,10 @@ where
                                 physical_outgoing_tx.clone(),
                                 closed_stream_tx.clone(),
                                 transport,
-                                executor_registration.clone(),
+                                NoiseStreamPeer {
+                                    executor_registration: executor_registration.clone(),
+                                    direct_harness_key,
+                                },
                             ),
                         );
                         if let Some(admission) = &admission {
@@ -943,6 +962,7 @@ where
                 };
                 let data = match frame.into_data() {
                     Ok(data) => data,
+                    Err(_) if stream.is_superseded() => continue,
                     Err(error) => {
                         warn!("dropping malformed Noise relay data frame: {error}");
                         streams.remove(&stream_id);
@@ -950,7 +970,10 @@ where
                         continue;
                     }
                 };
-                if let Err(error) = stream.receive_data(data) {
+                // Let the handler's close notification tear down a superseded stream.
+                if let Err(error) = stream.receive_data(data)
+                    && !stream.is_superseded()
+                {
                     warn!("failed to process Noise relay payload: {error}");
                     streams.remove(&stream_id);
                     send_reset(&physical_outgoing_tx, stream_id);
@@ -1100,9 +1123,10 @@ fn classify_harness_key_validation_error(error: &ExecServerError) -> (&'static s
 
 /// Queue a best-effort reset without blocking the shared websocket loop.
 /// Reset reasons are relay control data and are not treated as trusted text.
-fn send_reset(physical_outgoing_tx: &mpsc::Sender<Vec<u8>>, stream_id: String) {
+fn send_reset(physical_outgoing_tx: &mpsc::Sender<OutgoingFrame>, stream_id: String) {
     let reset = RelayMessageFrame::reset(stream_id, NOISE_RELAY_RESET_REASON.to_string());
-    let _ = physical_outgoing_tx.try_send(encode_relay_message_frame(&reset));
+    let _ =
+        physical_outgoing_tx.try_send(OutgoingFrame::control(encode_relay_message_frame(&reset)));
 }
 
 #[cfg(test)]
@@ -1400,7 +1424,8 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    // Keep the first keepalive tick from racing the data frame into the blocked sink.
+    #[tokio::test(start_paused = true)]
     async fn harness_connection_keeps_outbound_frame_while_send_is_backpressured()
     -> anyhow::Result<()> {
         let (websocket, control, mut outbound_rx) =

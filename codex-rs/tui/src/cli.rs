@@ -6,9 +6,9 @@ use codex_utils_cli::ApprovalModeCliArg;
 use codex_utils_cli::CliConfigOverrides;
 use codex_utils_cli::SharedCliOptions;
 
-/// Permission preset and its precedence on the first resume only.
+/// Permission preset and its precedence for the initial thread.
 #[derive(Clone, Debug)]
-pub struct ResumeApprovalPreset {
+pub struct InitialApprovalPreset {
     pub config: CliConfigOverrides,
     pub overrides_root_permissions: bool,
 }
@@ -19,6 +19,9 @@ pub struct Cli {
     /// Internal: launching CLI that handles daemon updates after the TUI exits.
     #[clap(skip)]
     pub daemon_cli_executable: Option<AbsolutePathBuf>,
+
+    #[clap(skip)]
+    pub(crate) terminal_resume: Option<crate::terminal_resume::Launch>,
 
     /// Optional user prompt to start the session.
     #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
@@ -41,9 +44,9 @@ pub struct Cli {
     #[clap(skip)]
     pub resume_session_id: Option<String>,
 
-    /// Launch overrides including the approval preset, scoped to the initial resume.
+    /// Launch overrides including the approval preset, scoped to the initial thread.
     #[clap(skip)]
-    pub resume_approval_preset: Option<ResumeApprovalPreset>,
+    pub initial_approval_preset: Option<InitialApprovalPreset>,
 
     /// Internal: show all sessions (disables cwd filtering and shows CWD column).
     #[clap(skip)]
@@ -73,6 +76,9 @@ pub struct Cli {
     /// Internal: show all sessions (disables cwd filtering and shows CWD column).
     #[clap(skip)]
     pub fork_show_all: bool,
+
+    #[clap(flatten)]
+    pub cloud: codex_utils_cli::CloudOptions,
 
     #[clap(flatten)]
     pub shared: TuiSharedCliOptions,
@@ -180,5 +186,10 @@ fn mark_tui_args(cmd: clap::Command) -> clap::Command {
     .mut_arg("yolo2", |arg| arg.conflicts_with("approval_policy"))
     .mut_arg("yolo3", |arg| arg.conflicts_with("approval_policy"))
     .mut_arg("yolo4", |arg| arg.conflicts_with("approval_policy"))
-    .mut_arg("auto_review", |arg| arg.conflicts_with("approval_policy"))
+    .mut_arg("auto_review", |arg| {
+        arg.conflicts_with("approval_policy").help(
+            "Route approval requests through automatic review using the workspace-write sandbox. \
+             Applies to the initial conversation only. With `codex agents`, applies throughout the session.",
+        )
+    })
 }

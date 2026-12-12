@@ -231,6 +231,7 @@ pub(crate) async fn process_chat_sse<S>(
             end_turn: None,
             usage_metadata: None,
             reasoning_removals: None,
+            engine_timing: None,
         }))
         .await;
 }

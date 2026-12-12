@@ -154,7 +154,6 @@ impl AgentsOverviewView {
     pub(in crate::app) fn visible_indices(&self) -> Vec<usize> {
         let state = self.state();
         let search = state.search.to_lowercase();
-        let (_, status_group) = super::command_center::TASK_FILTERS[state.status_filter];
         let (mut pinned, mut visible): (Vec<_>, Vec<_>) = self
             .rows
             .iter()
@@ -163,41 +162,49 @@ impl AgentsOverviewView {
                 (state.rename_target == Some(row.thread_id)
                     || (state.includes_row(row)
                         && (search.is_empty() || matches_query(&row.thread, &search))
-                        && status_group.is_none_or(|group| group == row.group)))
+                        && state.includes_status(row.group)))
                 .then_some(index)
             })
             .partition(|index| self.is_pinned(*index));
         if let Some(ranks) = &self.pinned_thread_ranks {
             pinned.sort_by_key(|index| ranks.get(&self.rows[*index].thread_id).copied());
         }
-        let date_key = |index: usize| {
-            let thread = &self.rows[index].thread;
-            std::cmp::Reverse(if state.searching {
-                state.search_sort.timestamp(thread)
-            } else {
-                thread.updated_at
-            })
+        let sort = if state.searching {
+            state.effective_search_sort()
+        } else {
+            super::HistorySort::Updated
         };
+        let order_key = |index: usize| sort.order_key(&self.rows[index].thread, &search);
         match state.grouping {
-            AgentsOverviewGrouping::Project => {
-                visible.sort_by_key(|index| (&self.project_groups[*index].key, date_key(*index)))
-            }
-            AgentsOverviewGrouping::Directory => {
-                visible.sort_by_key(|index| (&self.directory_group_keys[*index], date_key(*index)))
-            }
+            AgentsOverviewGrouping::Project => visible
+                .sort_by_cached_key(|index| (&self.project_groups[*index].key, order_key(*index))),
+            AgentsOverviewGrouping::Directory => visible.sort_by_cached_key(|index| {
+                (&self.directory_group_keys[*index], order_key(*index))
+            }),
             AgentsOverviewGrouping::Status => {
                 if state.searching {
-                    visible.sort_by_key(|index| date_key(*index));
+                    visible.sort_by_cached_key(|index| order_key(*index));
                 }
                 pinned.extend(visible);
                 // Stable grouping preserves pin order, then the supplied newest-first order.
-                pinned.sort_by_key(|index| self.rows[*index].group);
+                pinned.sort_by_key(|&index| {
+                    let row = &self.rows[index];
+                    (
+                        row.archived,
+                        row.archived && !self.is_pinned(index),
+                        row.group,
+                    )
+                });
                 return pinned;
             }
-            AgentsOverviewGrouping::Model => visible
-                .sort_by_key(|index| (model_name(&self.rows[*index].thread), date_key(*index))),
+            AgentsOverviewGrouping::Model => visible.sort_by_cached_key(|index| {
+                (model_name(&self.rows[*index].thread), order_key(*index))
+            }),
         }
         pinned.extend(visible);
+        if state.searching {
+            pinned.sort_by_key(|&index| self.rows[index].archived);
+        }
         pinned
     }
 
@@ -207,6 +214,11 @@ impl AgentsOverviewView {
         left: usize,
         right: usize,
     ) -> bool {
+        if self.rows[left].archived != self.rows[right].archived
+            || (self.rows[left].archived && self.is_pinned(left) != self.is_pinned(right))
+        {
+            return false;
+        }
         match grouping {
             AgentsOverviewGrouping::Status => self.rows[left].group == self.rows[right].group,
             _ if self.is_pinned(left) || self.is_pinned(right) => {

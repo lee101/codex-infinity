@@ -22,6 +22,7 @@ use crate::facts::HookRunFact;
 use crate::facts::HookRunInput;
 use crate::facts::ImagePreparationFact;
 use crate::facts::McpToolCallElicitation;
+use crate::facts::PluginEventMetadata;
 use crate::facts::PluginInstallFailedInput;
 use crate::facts::PluginInstallRequested;
 use crate::facts::PluginInstallRequestedInput;
@@ -751,6 +752,15 @@ impl AnalyticsEventsClient {
         ));
     }
 
+    pub fn track_mcp_runtime_refresh(
+        &self,
+        event: crate::mcp_runtime_refresh::McpRuntimeRefreshEvent,
+    ) {
+        self.record_fact(AnalyticsFact::Custom(
+            CustomAnalyticsFact::McpRuntimeRefresh(Box::new(event)),
+        ));
+    }
+
     pub fn track_image_preparation(&self, fact: ImagePreparationFact) {
         self.record_fact(AnalyticsFact::Custom(
             CustomAnalyticsFact::ImagePreparation(Box::new(fact)),
@@ -791,7 +801,7 @@ impl AnalyticsEventsClient {
         ));
     }
 
-    pub fn track_plugin_installed(&self, plugin: PluginTelemetryMetadata) {
+    pub fn track_plugin_installed(&self, plugin: PluginEventMetadata) {
         self.record_fact(AnalyticsFact::Custom(
             CustomAnalyticsFact::PluginStateChanged(PluginStateChangedInput {
                 plugin,
@@ -802,7 +812,7 @@ impl AnalyticsEventsClient {
 
     pub fn track_plugin_install_failed(
         &self,
-        plugin: PluginTelemetryMetadata,
+        plugin: PluginEventMetadata,
         source: PluginInstallSource,
         error_type: String,
         sub_error_type: Option<String>,
@@ -838,7 +848,7 @@ impl AnalyticsEventsClient {
     pub fn track_plugin_uninstalled(&self, plugin: PluginTelemetryMetadata) {
         self.record_fact(AnalyticsFact::Custom(
             CustomAnalyticsFact::PluginStateChanged(PluginStateChangedInput {
-                plugin,
+                plugin: plugin.into(),
                 state: PluginState::Uninstalled,
             }),
         ));
@@ -847,7 +857,7 @@ impl AnalyticsEventsClient {
     pub fn track_plugin_enabled(&self, plugin: PluginTelemetryMetadata) {
         self.record_fact(AnalyticsFact::Custom(
             CustomAnalyticsFact::PluginStateChanged(PluginStateChangedInput {
-                plugin,
+                plugin: plugin.into(),
                 state: PluginState::Enabled,
             }),
         ));
@@ -856,7 +866,7 @@ impl AnalyticsEventsClient {
     pub fn track_plugin_disabled(&self, plugin: PluginTelemetryMetadata) {
         self.record_fact(AnalyticsFact::Custom(
             CustomAnalyticsFact::PluginStateChanged(PluginStateChangedInput {
-                plugin,
+                plugin: plugin.into(),
                 state: PluginState::Disabled,
             }),
         ));
@@ -1098,6 +1108,7 @@ fn session_event_to_analytics_notification(
 fn analytics_turn(turn_id: &str, status: TurnStatus) -> Turn {
     Turn {
         id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items: Vec::new(),
         items_view: TurnItemsView::NotLoaded,

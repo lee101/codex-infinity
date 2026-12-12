@@ -155,11 +155,12 @@ impl AgentControl for LocalAgentControl {
                             "target agent is missing an agent_path".to_string(),
                         )
                     })?;
+                    let communication = message.into_communication(author, receiver_path, mode);
                     // Cold-restored children still reload lazily on any message. Only
                     // locally evicted recipients can retain mail without reloading.
                     // Loaded recipients go straight to delivery, which rejects sends
                     // racing an in-progress eviction when it acquires the residency pin.
-                    let _residency_pin = if mode == MessageDeliveryMode::TriggerTurn
+                    let _residency_pin = if communication.trigger_turn
                         || (self.runtime.upgrade()?.get_thread(target).await.is_err()
                             && self.runtime.registry.evicted_environments(target).is_none())
                     {
@@ -168,10 +169,18 @@ impl AgentControl for LocalAgentControl {
                     } else {
                         None
                     };
-                    let communication = message.into_communication(author, receiver_path, mode);
+                    if !communication.trigger_turn {
+                        start_options.parent_turn_id = None;
+                    }
                     let kind = match mode {
-                        MessageDeliveryMode::QueueOnly => {
-                            start_options.parent_turn_id = None;
+                        MessageDeliveryMode::WakeWorker
+                            if communication.author.as_str().rsplit_once('/').is_some_and(
+                                |(parent, _)| parent == communication.recipient.as_str(),
+                            ) =>
+                        {
+                            AgentCommunicationKind::ParentMessage
+                        }
+                        MessageDeliveryMode::QueueOnly | MessageDeliveryMode::WakeWorker => {
                             AgentCommunicationKind::Message
                         }
                         MessageDeliveryMode::TriggerTurn => AgentCommunicationKind::Followup,
@@ -231,7 +240,9 @@ impl AgentControl for LocalAgentControl {
                     self.interrupt_agent(target, Op::Interrupt).await?;
                     Ok(snapshot)
                 }
-                MultiAgentVersion::V2 => self.interrupt_spawned_agent(caller, target).await,
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => {
+                    self.interrupt_spawned_agent(caller, target, version).await
+                }
             }
         })
     }
@@ -314,9 +325,10 @@ impl AgentControl for LocalAgentControl {
     fn turn_finished<'a>(
         &'a self,
         outcome: AgentTurnOutcome,
+        version: MultiAgentVersion,
         trace: &'a ThreadTraceContext,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(self.notify_parent_of_terminal_turn(outcome, trace))
+        Box::pin(self.notify_parent_of_terminal_turn(outcome, version, trace))
     }
 
     fn service_tier(&self) -> Option<String> {

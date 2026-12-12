@@ -8,16 +8,20 @@ async fn docked_replay_finishes_while_skills_refresh_is_pending() -> Result<()> 
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let parent = ThreadId::new();
     let side = ThreadId::new();
-    app.side_threads
+    app.threads
+        .side_threads
         .insert(side, side::SideThreadState::new(parent));
     enable_side_retention(&mut app)?;
     let _ = app.config.features.disable(Feature::Plugins);
-    app.chat_widget.sync_plugin_mentions_config(&app.config);
+    app.thread_views
+        .current_mut()
+        .chat_widget
+        .sync_plugin_mentions_config(&app.config);
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     let mut session = test_thread_session(parent, app.config.cwd.to_path_buf());
     session.cwd = codex_utils_path_uri::PathUri::parse("file:///D:/Workspace")?;
-    app.chat_widget.handle_thread_session(session);
+    app.configure_test_session(session);
     let cwd = codex_utils_path_uri::PathUri::parse("file:///D:/workspace")?;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -48,7 +52,7 @@ async fn docked_replay_finishes_while_skills_refresh_is_pending() -> Result<()> 
     while events.try_recv().is_ok() {}
 
     for thread_id in [side, parent] {
-        app.active_thread_id = Some(thread_id);
+        app.bind_thread_view(Some(thread_id));
         app.pending_thread_switch_resets = 1;
         app.app_event_tx
             .send(AppEvent::CodexOp(AppCommand::list_skills(
@@ -56,7 +60,7 @@ async fn docked_replay_finishes_while_skills_refresh_is_pending() -> Result<()> 
                 /*force_reload*/ true,
             )));
         app.app_event_tx
-            .send(AppEvent::SideReplayFinished(thread_id));
+            .send(AppEvent::ThreadReplayFinished(thread_id));
 
         time::timeout(
             deadline,
@@ -117,15 +121,14 @@ async fn saved_chat_retry_and_supersession_with_pending_requests() -> Result<()>
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let parent = ThreadId::new();
     let children = std::array::from_fn::<_, 4, _>(|_| ThreadId::new());
-    app.chat_widget
-        .handle_thread_session(test_thread_session(parent, app.config.cwd.to_path_buf()));
+    app.configure_test_thread(parent);
     app.chat_widget.replay_thread_turns(
         vec![test_turn("parent-turn", TurnStatus::Completed, Vec::new())],
         crate::chatwidget::ReplayKind::ResumeInitialMessages,
     );
     while events.try_recv().is_ok() {}
-    app.active_thread_id = Some(parent);
-    app.primary_thread_id = Some(parent);
+    app.bind_thread_view(Some(parent));
+    app.bind_task_root(parent);
     app.sidebar_mut().show(
         sidebar::SidebarContent::Chooser,
         sidebar::PaneFocus::Sidebar,
@@ -157,15 +160,23 @@ async fn saved_chat_retry_and_supersession_with_pending_requests() -> Result<()>
         crate::app_server_session::ThreadParamsMode::Remote,
     );
     let backend_id = server.backend_id();
+    app.bind_test_backend(backend_id);
     let target = |child| sidebar_loading::Target {
         backend_id,
         parent,
         child,
     };
+    app.ensure_thread_channel(children[0]);
     // The first two reads can run. Only the most recent extra destination runs afterwards.
     app.open_saved_chat(&mut tui, &mut server, target(children[0]))
         .await?;
     let mut first = Some(held.recv().await.expect("first held read"));
+    let other = crate::backend_id::BackendId::new();
+    assert!(!app.backend_registry.observe(other, children[0]));
+    assert_eq!(
+        app.thread_view_key(children[0]),
+        backend_id.thread(children[0])
+    );
     for child in children {
         app.open_saved_chat(&mut tui, &mut server, target(child))
             .await?;

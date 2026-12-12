@@ -29,7 +29,7 @@ impl Drop for TerminalInitializationGuard {
 ///
 /// Partial control sequences remain quarantined; an unresolved boundary fails after one second.
 pub(crate) fn discard_pending_terminal_input() -> Result<()> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let _ = crossterm::event::discard_buffered_input()?;
 
     drain_pending_input(/*focus_events*/ None)
@@ -65,7 +65,7 @@ pub(super) fn drain_pending_input(mut focus_events: Option<&mut VecDeque<Event>>
         }
 
         #[cfg(unix)]
-        if focus_events.is_some() {
+        let status = if focus_events.is_some() {
             // Crossterm may have read a bare Escape just before poll returned.
             // Wait for its 20 ms parser timeout without consuming more bytes.
             // New bytes restart the drain. Poll once more to resolve the Escape.
@@ -78,12 +78,17 @@ pub(super) fn drain_pending_input(mut focus_events: Option<&mut VecDeque<Event>>
             if crossterm::event::poll(Duration::ZERO)? {
                 continue;
             }
-        }
+            // A split color reply can extend the Escape timeout past the usual 20 ms.
+            crossterm::event::discard_buffered_input_after_poll()?
+        } else {
+            crossterm::event::discard_buffered_input()?
+        };
 
-        #[cfg(unix)]
-        if crossterm::event::discard_buffered_input()?
-            != crossterm::event::InputDiscardStatus::Complete
-        {
+        #[cfg(windows)]
+        let status = crossterm::event::discard_buffered_input()?;
+
+        #[cfg(any(unix, windows))]
+        if status != crossterm::event::InputDiscardStatus::Complete {
             continue;
         }
 

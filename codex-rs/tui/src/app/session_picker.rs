@@ -3,20 +3,21 @@
 use super::*;
 
 impl App {
-    pub(super) async fn capture_session_inputs(&mut self, owner: crate::backend_id::BackendId) {
-        for (id, channel) in &self.thread_event_channels {
+    pub(super) async fn capture_session_inputs(&mut self) {
+        let owner = self.selected_backend_id();
+        for (id, channel) in &self.threads.thread_event_channels {
             if channel.backend_id.is_none_or(|backend| backend == owner)
                 && let Some(input_state) = channel.store.lock().await.input_state.clone()
             {
-                self.agents_overview.input_states.insert(*id, input_state);
+                self.threads
+                    .input_states
+                    .insert(owner.thread(*id), input_state);
             }
         }
-        if let Some(current_thread_id) = self.current_displayed_thread_id()
+        if let Some(key) = self.thread_views.current_key()
             && let Some(input_state) = self.chat_widget.capture_thread_input_state()
         {
-            self.agents_overview
-                .input_states
-                .insert(current_thread_id, input_state);
+            self.threads.input_states.insert(key, input_state);
         }
     }
 
@@ -26,7 +27,7 @@ impl App {
         input: &mut ThreadInputState,
     ) {
         if (!input.pending_steers.is_empty() || input.has_unconfirmed_messages())
-            && let Some(channel) = self.thread_event_channels.get(&thread_id)
+            && let Some(channel) = self.threads.thread_event_channels.get(&thread_id)
         {
             let store = channel.store.lock().await;
             let confirmed =
@@ -40,12 +41,12 @@ impl App {
         tui: &mut tui::Tui,
         backends: &mut super::backend_sessions::BackendSessions,
     ) -> Result<AppRunControl> {
-        let displayed_session = backends.displayed;
-        let displayed_owner = backends.displayed_owner();
+        let displayed_owner = self.selected_backend_id();
+        let displayed_session = backends.registered_slot(displayed_owner);
         // Remove queued refreshes before aborting the active one, so cancellation
         // cannot start another Cloud page ahead of the picker's list requests.
         let active_owner = self.agents_overview.active_refresh.map(|(_, owner)| owner);
-        for session in backends.picker_views() {
+        for session in backends.picker_views(displayed_owner) {
             if Some(session.backend_id()) != active_owner {
                 self.cancel_cloud_inventory_refresh(&session).await;
             }
@@ -65,11 +66,10 @@ impl App {
                 /*show_all*/ false,
                 /*include_non_interactive*/ false,
                 crate::resume_picker::ResumePickerAppServers::new(
-                    backends.picker_views(),
+                    backends.picker_views(displayed_owner),
                     displayed_owner,
                 ),
-                self.primary_thread_id
-                    .or(self.current_displayed_thread_id()),
+                self.root_thread_id().or(self.current_displayed_thread_id()),
             )
             .await;
         match selection {
@@ -110,7 +110,7 @@ impl App {
                     return Ok(AppRunControl::Exit(reason));
                 }
                 if !self.agents_overview.workspace.is_open()
-                    && self.active_thread_id == Some(thread_id)
+                    && self.active_thread_id() == Some(thread_id)
                     && self.overview_selected_index().is_some()
                 {
                     if let Ok(mut state) = self.agents_overview.view_state.lock() {

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufRead;
 use std::io::BufReader;
@@ -20,6 +21,7 @@ use crate::bundle::TraceBundleManifest;
 use crate::model::AgentThreadId;
 use crate::model::ConversationItemId;
 use crate::model::ExecutionStatus;
+use crate::model::InferenceCallId;
 use crate::model::RolloutTrace;
 use crate::model::ToolCallId;
 use crate::shard::PayloadReader;
@@ -88,6 +90,13 @@ pub fn replay_bundle(bundle_dir: impl AsRef<Path>) -> Result<RolloutTrace> {
         first_acceptances: BTreeMap::new(),
         receivable_ids: BTreeMap::new(),
         snapshot_output_anchors: BTreeSet::new(),
+        thread_history_members: BTreeMap::new(),
+        model_visible_items_by_call: BTreeMap::new(),
+        tools_by_visible_id: BTreeMap::new(),
+        pending_nested_tools_by_cell: BTreeMap::new(),
+        inference_calls_by_response: BTreeMap::new(),
+        latest_inference_by_thread: BTreeMap::new(),
+        observed_wire_ids: BTreeMap::new(),
     };
 
     let event_log_path = bundle_dir.join(RAW_EVENT_LOG_FILE_NAME);
@@ -223,6 +232,22 @@ struct TraceReducer {
     receivable_ids: BTreeMap<(AgentThreadId, ResponseItemId), ReceivableItem>,
     /// Accepted tool outputs first encountered in the batch about to be appended.
     snapshot_output_anchors: BTreeSet<ConversationItemId>,
+    /// Membership only. Keep ordering and accepted-output splices in conversation_item_ids.
+    /// The final acceptance filter runs after replay no longer consults this index.
+    thread_history_members: BTreeMap<AgentThreadId, HashSet<ConversationItemId>>,
+    /// Tool invocations and their outputs, including detached items.
+    model_visible_items_by_call: BTreeMap<String, Vec<ConversationItemId>>,
+    /// The uniqueness check at tool start is rollout-wide, not scoped to a thread.
+    tools_by_visible_id: BTreeMap<String, ToolCallId>,
+    /// Nested tools reduced before the cell source was available, in tool-ID order.
+    pending_nested_tools_by_cell: BTreeMap<String, BTreeSet<ToolCallId>>,
+    /// Preserve inference-ID order if a provider reuses a response ID within a thread.
+    inference_calls_by_response:
+        BTreeMap<AgentThreadId, BTreeMap<String, BTreeSet<InferenceCallId>>>,
+    /// The most recent inference start in each thread. Event sequence is strictly increasing.
+    latest_inference_by_thread: BTreeMap<AgentThreadId, InferenceCallId>,
+    /// Presence only: an earlier sighting may not have entered ordered history yet.
+    observed_wire_ids: BTreeMap<AgentThreadId, HashSet<String>>,
     next_conversation_item_ordinal: u64,
     next_terminal_operation_ordinal: u64,
     /// Latest session for each thread-local runtime handle; each exec replaces it.
@@ -359,6 +384,7 @@ impl TraceReducer {
                 )?;
             }
             RawTraceEventPayload::HistoryItemAccepted {
+                internal_chat_message_metadata_passthrough,
                 item_id,
                 source_tool_call_id,
                 agent_message_payload,
@@ -367,7 +393,13 @@ impl TraceReducer {
                 let thread_id = event
                     .thread_id
                     .context("history acceptance has no thread")?;
-                self.thread_mut(&thread_id)?;
+                let thread = self.thread_mut(&thread_id)?;
+                if let Some(metadata) = internal_chat_message_metadata_passthrough {
+                    thread
+                        .internal_chat_message_metadata_passthrough
+                        .entry(item_id.clone())
+                        .or_insert(metadata);
+                }
                 let item_id = ResponseItemId::from_server(item_id);
                 if let Some(source) = source_tool_call_id {
                     self.record_agent_message_target(source, thread_id.clone(), item_id.clone())?;

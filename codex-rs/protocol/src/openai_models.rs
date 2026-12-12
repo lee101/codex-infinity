@@ -35,6 +35,7 @@ use crate::config_types::Verbosity;
 use crate::protocol::MultiAgentVersion;
 
 mod access_programs;
+mod catalog_selection;
 mod incremental_tools;
 pub use incremental_tools::IncrementalToolMessages;
 #[path = "openai_models/memento_v2.rs"]
@@ -62,6 +63,8 @@ mod reasoning_effort;
 pub use access_programs::DaybreakAvailability;
 pub use access_programs::ModelAccessPrograms;
 pub use access_programs::SavedDaybreakChoice;
+pub use catalog_selection::ensure_reasoning_effort_supported;
+pub use catalog_selection::find_model;
 pub use guardian_v2::AsyncClassifierMode;
 pub use guardian_v2::GuardianV2ModelConfig;
 pub use guardian_v2::GuardianV2TranscriptModelConfig;
@@ -417,6 +420,22 @@ const fn is_true(value: &bool) -> bool {
     *value
 }
 
+/// How skills are presented in the model-visible catalog.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillCatalogLayout {
+    #[default]
+    Legacy,
+    Descriptions,
+    DescriptionsAndNames,
+}
+
+impl SkillCatalogLayout {
+    pub fn is_grouped(self) -> bool {
+        self != Self::Legacy
+    }
+}
+
 /// Model metadata returned by the Codex backend `/models` endpoint.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct ModelInfo {
@@ -447,6 +466,9 @@ pub struct ModelInfo {
     pub upgrade: Option<ModelInfoUpgrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_messages: Option<ModelMessages>,
+    /// Default layout when the client has not explicitly selected one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_catalog_layout: Option<SkillCatalogLayout>,
     #[serde(default)]
     pub include_skills_usage_instructions: bool,
     #[serde(default)]
@@ -489,6 +511,9 @@ pub struct ModelInfo {
     pub input_modalities: Vec<InputModality>,
     #[serde(default)]
     pub supports_search_tool: bool,
+    /// Opt in to the message_user namespace and tool search for asynchronous messaging.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_message_user_tools: bool,
     /// Whether experimental context management may be activated at session startup.
     #[serde(default)]
     pub supports_experimental_context: bool,
@@ -525,6 +550,15 @@ pub struct ModelInfo {
     /// When absent, preserve the runtime's `multi_agent_v2.non_code_mode_only` setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_agent_tools_in_code_mode: Option<bool>,
+    /// Select structured ALL_TOOLS entries; when absent, preserve the runtime feature setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_mode_all_tools_schema: Option<bool>,
+    /// Abbreviate host skill paths when enabled. If absent, use the runtime feature setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress_skill_paths: Option<bool>,
+    /// Omit host skill paths when skills.read is available. If absent, use the runtime feature setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pathless_host_skills: Option<bool>,
 }
 
 /// Where model metadata was obtained during local catalog resolution.
@@ -592,6 +626,9 @@ impl ModelInfo {
 /// retained for model catalog compatibility.
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct ModelMessages {
+    /// Optional time budget for each root Persistent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_turn_budget: Option<PersistentTurnBudget>,
     /// Model-owned Apps usage guidance, subject to existing Apps availability and authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<AppsMessages>,
@@ -621,6 +658,26 @@ pub struct ModelMessages {
     /// Replacement confirmation-policy documents forwarded in actor MCP request metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_policies: Option<ConfirmationPolicies>,
+}
+
+/// Instructions and duration for one root Persistent turn.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
+pub struct PersistentTurnBudget {
+    /// Body enclosed in `<developer_instructions>` for this turn.
+    pub instructions: CodexCachedStr,
+    /// Text following the tagged instructions. `{{ deadline }}` expands to a UTC timestamp.
+    pub deadline_template: CodexCachedStr,
+    pub budget_seconds: u32,
+    /// Renew the deadline on the first model request at least this many seconds after
+    /// the turn started or last renewed. Missing, null, or zero keeps the deadline fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_interval_seconds: Option<u32>,
+}
+
+impl PersistentTurnBudget {
+    pub fn effective_refresh_interval_seconds(&self) -> Option<u32> {
+        self.refresh_interval_seconds.filter(|seconds| *seconds > 0)
+    }
 }
 
 /// Literal model-owned Apps guidance inside the existing developer fragment markers.
@@ -678,6 +735,10 @@ pub struct ToolMessages {
     pub indirect_description_prefixes: Option<IndirectDescriptionPrefixes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_user_message_async: Option<ToolMessage>,
+    /// Freeform async messages. The legacy send_user_message_async key configures
+    /// request_user_input_async.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_message_to_user_async: Option<ToolMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_agent: Option<MultiAgentToolMessages>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -715,8 +776,8 @@ pub struct ToolMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<CodexCachedStr>,
     /// Complete JSON Schema encoded as a string. Consumed by Multi-Agent V2 tools, Code Mode wait,
-    /// request_user_input_async (the send_user_message_async catalog key), MCP resource helpers,
-    /// and Memento V2 tools.
+    /// request_user_input_async (the send_user_message_async catalog key),
+    /// send_message_to_user_async, MCP resource helpers, and Memento V2 tools.
     /// Uses the harness's supported schema subset; unrecognized keywords are ignored.
     /// Missing, null, invalid or unsupported structures, or a root without `type: "object"`
     /// retains the harness parameters. Schema semantics must remain API-compatible.
@@ -742,6 +803,8 @@ pub struct MultiAgentToolMessages {
     pub wait_agent: Option<ToolMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_agent: Option<ToolMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_agent: Option<ToolMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_agents: Option<ToolMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,6 +836,7 @@ impl MultiAgentToolMessages {
             "followup_task" => &self.followup_task,
             "wait_agent" => &self.wait_agent,
             "interrupt_agent" => &self.interrupt_agent,
+            "stop_agent" => &self.stop_agent,
             "list_agents" => &self.list_agents,
             "create_channel" => &self.create_channel,
             "get_channels" => &self.get_channels,
@@ -886,6 +950,9 @@ pub struct CollaborationModeMessages {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct AutoReviewMessages {
+    /// When set, synchronous reviews deny at or above this probability (0–10,000 basis points).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_threshold_basis_points: Option<u16>,
     pub policy: Option<CodexCachedStr>,
     pub policy_template: Option<CodexCachedStr>,
     /// Extra developer policy for `node_repl` and `cua_repl` reviews.
@@ -909,11 +976,13 @@ pub struct PermissionMessages {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_command_prefix_saved: Option<CodexCachedStr>,
     /// Single writable-root sentence with exactly one `{{ roots }}` placeholder.
-    /// Missing, null, empty, invalid, or oversized templates use the bundled sentence.
+    /// An empty string suppresses the sentence. Missing, null, invalid, or oversized
+    /// templates use the bundled sentence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_root: Option<CodexCachedStr>,
     /// Multiple writable-roots sentence with exactly one `{{ roots }}` placeholder.
-    /// Missing, null, empty, invalid, or oversized templates use the bundled sentence.
+    /// An empty string suppresses the sentence. Missing, null, invalid, or oversized
+    /// templates use the bundled sentence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_roots: Option<CodexCachedStr>,
     /// Optional presentation before the harness-owned omission and no-bypass warning.
@@ -1225,6 +1294,7 @@ mod tests {
             availability_nux: None,
             upgrade: None,
             model_messages: spec,
+            skill_catalog_layout: None,
             include_skills_usage_instructions: false,
             include_plugin_usage_instructions: false,
             include_apps_usage_instructions: false,
@@ -1244,6 +1314,7 @@ mod tests {
             experimental_supported_tools: vec![],
             input_modalities: default_input_modalities(),
             supports_search_tool: false,
+            deferred_message_user_tools: false,
             supports_experimental_context: false,
             use_responses_lite: false,
             supports_reasoning_effort_updates: false,
@@ -1256,6 +1327,9 @@ mod tests {
             multi_agent_version: None,
             multi_agent_reasoning_effort: None,
             multi_agent_tools_in_code_mode: None,
+            code_mode_all_tools_schema: None,
+            compress_skill_paths: None,
+            pathless_host_skills: None,
         }
     }
     #[test]
@@ -1535,6 +1609,7 @@ mod tests {
         assert_eq!(
             missing_template.auto_review,
             Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: None,
                 node_repl_policy: None,
@@ -1545,6 +1620,7 @@ mod tests {
         assert_eq!(
             empty_template.auto_review,
             Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: Some("".into()),
                 node_repl_policy: Some("".into()),
@@ -1813,6 +1889,34 @@ mod tests {
     }
 
     #[test]
+    fn persistent_deadline_renewal_requires_a_positive_catalog_interval() {
+        for (duration, interval, expected) in [
+            (86_400, None, None),
+            (86_400, Some(0), None),
+            (3600, Some(900), Some(900)),
+        ] {
+            let mut value = serde_json::json!({
+                "instructions": "Check the report.",
+                "deadline_template": "Finish by {{ deadline }}.",
+                "budget_seconds": duration,
+            });
+            if let Some(seconds) = interval {
+                value["refresh_interval_seconds"] = seconds.into();
+            }
+            let budget: PersistentTurnBudget = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(budget.effective_refresh_interval_seconds(), expected);
+            assert_eq!(serde_json::to_value(&budget).unwrap(), value);
+            if interval.is_none() {
+                value["refresh_interval_seconds"] = serde_json::Value::Null;
+                assert_eq!(
+                    serde_json::from_value::<PersistentTurnBudget>(value).unwrap(),
+                    budget
+                );
+            }
+        }
+    }
+
+    #[test]
     fn models_response_prefers_template_and_preserves_message_siblings() {
         let messages = ModelMessages {
             apps: Some(AppsMessages {
@@ -1821,6 +1925,12 @@ mod tests {
             plugins: None,
             content_filter_guidance: Some("Offer a permitted alternative.".into()),
             persistent_instructions: Some("Persistent catalog instructions".into()),
+            persistent_turn_budget: Some(PersistentTurnBudget {
+                instructions: "Check the report.".into(),
+                deadline_template: "Finish by {{ deadline }}.".into(),
+                budget_seconds: 3600,
+                refresh_interval_seconds: Some(1800),
+            }),
             tools: Some(ToolMessages {
                 send_user_message_async: Some(ToolMessage {
                     description: Some("Catalog description".into()),
@@ -1854,6 +1964,7 @@ mod tests {
                 plan: Some("plan collaboration".into()),
             }),
             auto_review: Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: None,
                 node_repl_policy: None,
@@ -1963,6 +2074,7 @@ mod tests {
             model.input_modalities,
             vec![InputModality::Text, InputModality::Image]
         );
+        assert_eq!(model.skill_catalog_layout, None);
         assert!(!model.include_skills_usage_instructions);
         assert!(!model.include_plugin_usage_instructions);
         assert!(model.include_apps_usage_instructions);
@@ -1982,6 +2094,28 @@ mod tests {
     }
 
     #[test]
+    fn model_info_round_trips_skill_catalog_layout() {
+        let mut json = serde_json::to_value(test_model(/*spec*/ None)).unwrap();
+        assert!(json.get("skill_catalog_layout").is_none());
+        for (value, layout) in [
+            ("legacy", SkillCatalogLayout::Legacy),
+            ("descriptions", SkillCatalogLayout::Descriptions),
+            (
+                "descriptions_and_names",
+                SkillCatalogLayout::DescriptionsAndNames,
+            ),
+        ] {
+            json["skill_catalog_layout"] = serde_json::json!(value);
+            let model: ModelInfo = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(model.skill_catalog_layout, Some(layout));
+            assert_eq!(
+                serde_json::to_value(model).unwrap()["skill_catalog_layout"],
+                value
+            );
+        }
+    }
+
+    #[test]
     fn model_info_preserves_multi_agent_code_mode_presence() {
         let base = test_model(/*spec*/ None);
         let base_json = serde_json::to_value(&base).expect("serialize model");
@@ -1996,6 +2130,37 @@ mod tests {
             let mut expected = base.clone();
             expected.multi_agent_tools_in_code_mode = value;
             assert_eq!(serde_json::from_value::<ModelInfo>(json).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn model_info_preserves_code_mode_all_tools_schema_presence() {
+        let base = test_model(/*spec*/ None);
+        let base_json = serde_json::to_value(&base).expect("serialize model");
+        assert!(base_json.get("code_mode_all_tools_schema").is_none());
+        for value in [None, Some(false), Some(true)] {
+            let mut json = base_json.clone();
+            json["code_mode_all_tools_schema"] = serde_json::to_value(value).unwrap();
+            let mut expected = base.clone();
+            expected.code_mode_all_tools_schema = value;
+            assert_eq!(serde_json::from_value::<ModelInfo>(json).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn model_info_preserves_pathless_host_skills_override() {
+        let mut model = test_model(/*spec*/ None);
+        for value in [None, Some(false), Some(true)] {
+            model.pathless_host_skills = value;
+            let json = serde_json::to_value(&model).expect("serialize model");
+            assert_eq!(
+                json.get("pathless_host_skills"),
+                value.map(serde_json::Value::Bool).as_ref()
+            );
+            assert_eq!(
+                serde_json::from_value::<ModelInfo>(json).expect("deserialize model"),
+                model
+            );
         }
     }
 

@@ -136,12 +136,20 @@ pub trait ToolExecutor<Input: ToolInput = BorrowedToolCall>: Send + Sync {
         false
     }
 
+    /// Limit implicit file access to the sole selected executor, if available.
+    /// Tools with optional file access can still run with an empty environment list.
+    fn uses_only_default_environment(&self) -> bool {
+        false
+    }
+
     /// Return the argument names and environment IDs used by this call. The host supplies their
-    /// filesystem accessors in the same order. An empty list keeps the turn-wide environment view.
+    /// filesystem accessors in the same order. A missing ID requires a sole selected environment.
+    /// For selectors nested in an array, repeat the field name for each entry; hooks must
+    /// preserve that field. An empty list uses the tool's implicit environment policy.
     fn environment_arguments(
         &self,
         _payload: &crate::ToolPayload,
-    ) -> Result<Vec<(&'static str, String)>, FunctionCallError> {
+    ) -> Result<Vec<(&'static str, Option<String>)>, FunctionCallError> {
         Ok(Vec::new())
     }
 

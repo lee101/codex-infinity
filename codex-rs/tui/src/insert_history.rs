@@ -13,10 +13,13 @@ use crate::render::line_utils::line_to_static;
 use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::terminal_hyperlinks::decorate_spans;
 use crate::terminal_hyperlinks::plain_hyperlink_lines;
+use crate::terminal_hyperlinks::remap_source_wrapped_line;
 use crate::terminal_hyperlinks::remap_wrapped_line;
+use crate::terminal_hyperlinks::with_detected_web_links;
 use crate::width::physical_row_count;
 use crate::wrapping::RtOptions;
 use crate::wrapping::adaptive_wrap_line;
+use crate::wrapping::adaptive_wrap_line_to_width;
 use crate::wrapping::line_contains_url_like;
 use crate::wrapping::line_has_mixed_url_and_non_url_tokens;
 use crossterm::Command;
@@ -46,6 +49,7 @@ use ratatui::text::Span;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryLineWrapPolicy {
     PreWrap,
+    PreWrapAtWidth(u16),
     Terminal,
 }
 
@@ -263,23 +267,43 @@ pub(crate) fn wrap_history_hyperlink_lines(
     for line in lines {
         let line_wrapped = match wrap_policy {
             HistoryLineWrapPolicy::Terminal => vec![line.clone()],
-            HistoryLineWrapPolicy::PreWrap
+            HistoryLineWrapPolicy::PreWrapAtWidth(max_width)
+                if usize::from(max_width) < wrap_width =>
+            {
+                let max_width = usize::from(max_width);
+                if line.width() <= max_width {
+                    vec![line.clone()]
+                } else {
+                    let indent = leading_whitespace_prefix(&line.line);
+                    let options = if indent.width() < max_width {
+                        RtOptions::new(max_width).subsequent_indent(indent)
+                    } else {
+                        RtOptions::new(max_width)
+                    };
+                    let rows = adaptive_wrap_line_to_width(&line.line, options);
+                    let source = with_detected_web_links(line, /*truncated*/ false);
+                    remap_source_wrapped_line(&source, rows)
+                }
+            }
+            HistoryLineWrapPolicy::PreWrap | HistoryLineWrapPolicy::PreWrapAtWidth(_)
                 if line_contains_url_like(&line.line)
                     && !line_has_mixed_url_and_non_url_tokens(&line.line) =>
             {
                 vec![line.clone()]
             }
-            HistoryLineWrapPolicy::PreWrap => remap_wrapped_line(
-                line,
-                adaptive_wrap_line(
-                    &line.line,
-                    RtOptions::new(wrap_width)
-                        .subsequent_indent(leading_whitespace_prefix(&line.line)),
+            HistoryLineWrapPolicy::PreWrap | HistoryLineWrapPolicy::PreWrapAtWidth(_) => {
+                remap_wrapped_line(
+                    line,
+                    adaptive_wrap_line(
+                        &line.line,
+                        RtOptions::new(wrap_width)
+                            .subsequent_indent(leading_whitespace_prefix(&line.line)),
+                    )
+                    .into_iter()
+                    .map(|line| line_to_static(&line))
+                    .collect(),
                 )
-                .into_iter()
-                .map(|line| line_to_static(&line))
-                .collect(),
-            ),
+            }
         };
         wrapped_rows += line_wrapped
             .iter()
@@ -456,6 +480,110 @@ mod tests {
     use crate::test_backend::VT100Backend;
     use ratatui::layout::Rect;
     use ratatui::style::Color;
+
+    #[test]
+    fn native_history_respects_width_cap_on_a_wider_terminal() {
+        let long_url = format!("https://example.com/{}", "a".repeat(86));
+        let source = [HyperlinkLine::new(Line::from(long_url))];
+        let (uncapped, _) = wrap_history_hyperlink_lines(
+            &source,
+            /*wrap_width*/ 160,
+            HistoryLineWrapPolicy::PreWrap,
+        );
+        assert_eq!(uncapped, source);
+        let (capped, rows) = wrap_history_hyperlink_lines(
+            &source,
+            /*wrap_width*/ 160,
+            HistoryLineWrapPolicy::PreWrapAtWidth(80),
+        );
+        assert!(capped.len() > 1);
+        assert_eq!(rows, capped.len());
+        assert!(capped.iter().all(|line| line.width() <= 80));
+        assert_eq!(
+            capped
+                .iter()
+                .map(|line| line.line.to_string())
+                .collect::<String>(),
+            source[0].line.to_string()
+        );
+        let (narrow, _) = wrap_history_hyperlink_lines(
+            &source,
+            /*wrap_width*/ 60,
+            HistoryLineWrapPolicy::PreWrapAtWidth(80),
+        );
+        let (default_narrow, _) = wrap_history_hyperlink_lines(
+            &source,
+            /*wrap_width*/ 60,
+            HistoryLineWrapPolicy::PreWrap,
+        );
+        assert_eq!(narrow, default_narrow);
+    }
+
+    #[test]
+    fn capped_history_keeps_a_fitting_hyphenated_url_intact() {
+        let url = "https://example.test/alpha-bravo";
+        let source = HyperlinkLine::new(Line::from(format!("report: {url}")));
+        let (rows, _) = wrap_history_hyperlink_lines(
+            &[source],
+            /*wrap_width*/ 120,
+            HistoryLineWrapPolicy::PreWrapAtWidth(36),
+        );
+        pretty_assertions::assert_eq!(
+            rows.iter()
+                .map(|row| row.line.to_string())
+                .collect::<Vec<_>>(),
+            ["report:", url]
+        );
+    }
+
+    #[test]
+    fn capped_history_writes_full_targets_on_every_styled_url_fragment() {
+        use crate::terminal_hyperlinks::TerminalHyperlink;
+        use ratatui::style::Stylize;
+
+        let url = "https://example.test/reports/alpha-bravo-charlie-delta-echo-foxtrot-golf";
+        let mut source = HyperlinkLine::new(Line::from(vec![
+            Span::raw("  │ "),
+            (&url[..12]).red(),
+            (&url[12..]).blue(),
+        ]));
+        let sgr = regex_lite::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+        for target in [url, "https://other.test/explicit"] {
+            if target != url {
+                source.hyperlinks.push(TerminalHyperlink::web(
+                    /*columns*/ 4..4 + url.len(),
+                    target.to_string(),
+                ));
+            }
+            let (rows, _) = wrap_history_hyperlink_lines(
+                std::slice::from_ref(&source),
+                /*wrap_width*/ 120,
+                HistoryLineWrapPolicy::PreWrapAtWidth(32),
+            );
+            let open = format!("\x1b]8;;{target}\x07");
+            let mut fragments = Vec::new();
+            for row in rows {
+                assert!(row.width() <= 32);
+                let mut bytes = Vec::new();
+                write_history_line(&mut bytes, &row, /*wrap_width*/ 120).unwrap();
+                let output = String::from_utf8(bytes).unwrap();
+                let linked = output
+                    .split(&open)
+                    .skip(1)
+                    .map(|part| {
+                        part.split_once("\x1b]8;;\x07")
+                            .expect("link closes on same row")
+                            .0
+                    })
+                    .collect::<String>();
+                if !linked.is_empty() {
+                    fragments.push(sgr.replace_all(&linked, "").into_owned());
+                }
+            }
+            assert!(fragments.len() > 1);
+            pretty_assertions::assert_eq!(fragments.concat(), url);
+        }
+    }
 
     #[test]
     fn long_history_batches_newlines_and_restores_the_cursor() {
@@ -946,61 +1074,86 @@ mod tests {
     }
 
     #[test]
-    fn vt100_prompt_keeps_text_element_accent_without_a_terminal_palette() {
+    fn vt100_prompt_keeps_text_element_accent_with_known_or_missing_palette() {
         use crate::history_cell::HistoryCell;
         use crate::history_cell::new_user_prompt;
         use codex_protocol::user_input::TextElement;
 
-        crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
-            let message = "[Image #1] details";
-            let element = TextElement::new((0..10).into(), Some("[Image #1]".into()));
-            let lines = new_user_prompt(message.into(), vec![element], vec![], vec![])
-                .display_hyperlink_lines(/*width*/ 30);
-            for policy in [
-                HistoryLineWrapPolicy::PreWrap,
-                HistoryLineWrapPolicy::Terminal,
-            ] {
-                let (rows, _) =
-                    wrap_history_hyperlink_lines(&lines[1..2], /*wrap_width*/ 30, policy);
-                let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
-                write_history_line(&mut backend, &rows[0], /*wrap_width*/ 30).unwrap();
-                let screen = backend.vt100().screen();
-                let element = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
-                let plain = screen.cell(/*row*/ 0, /*col*/ 13).unwrap();
-                assert_ne!(element.fgcolor(), plain.fgcolor());
-                assert_eq!(element.bgcolor(), plain.bgcolor());
-            }
-        });
+        for colors in [
+            None,
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (30, 30, 30),
+                bg: (255, 255, 255),
+            }),
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (238, 238, 238),
+                bg: (16, 16, 16),
+            }),
+        ] {
+            crate::terminal_palette::with_test_default_colors(colors, || {
+                let message = "[Image #1] details";
+                let element = TextElement::new((0..10).into(), Some("[Image #1]".into()));
+                let lines = new_user_prompt(message.into(), vec![element], vec![], vec![])
+                    .display_hyperlink_lines(/*width*/ 30);
+                for policy in [
+                    HistoryLineWrapPolicy::PreWrap,
+                    HistoryLineWrapPolicy::Terminal,
+                ] {
+                    let (rows, _) =
+                        wrap_history_hyperlink_lines(&lines[1..2], /*wrap_width*/ 30, policy);
+                    let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
+                    write_history_line(&mut backend, &rows[0], /*wrap_width*/ 30).unwrap();
+                    let screen = backend.vt100().screen();
+                    let element = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
+                    let plain = screen.cell(/*row*/ 0, /*col*/ 13).unwrap();
+                    assert_ne!(element.fgcolor(), plain.fgcolor());
+                    assert_eq!(element.bgcolor(), plain.bgcolor());
+                }
+            });
+        }
     }
 
     #[test]
-    fn vt100_async_reply_keeps_inline_code_color_without_a_terminal_palette() {
+    fn vt100_async_reply_keeps_inline_code_color_with_known_or_missing_palette() {
         use crate::async_question_reply::AsyncQuestionReply;
         use crate::history_cell::HistoryCell;
         use crate::history_cell::new_user_prompt;
 
-        crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
-            let answer = "Use `main`";
-            let reply = AsyncQuestionReply {
-                question_item_id: "ask".into(),
-                question: "Which branch?".into(),
-                answer: answer.into(),
-            };
-            let lines = new_user_prompt(answer.into(), vec![], vec![], vec![])
-                .with_async_replies(vec![reply], std::path::Path::new("."))
-                .display_hyperlink_lines(/*width*/ 30);
-            let row = lines
-                .iter()
-                .find(|row| row.line.to_string().contains("Use main"))
-                .unwrap();
-            let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
-            write_history_line(&mut backend, row, /*wrap_width*/ 30).unwrap();
-            let screen = backend.vt100().screen();
-            let plain = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
-            let code = screen.cell(/*row*/ 0, /*col*/ 6).unwrap();
-            assert_eq!(plain.fgcolor(), vt100::Color::Rgb(238, 238, 238));
-            assert_ne!(code.fgcolor(), plain.fgcolor());
-        });
+        for colors in [
+            None,
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (30, 30, 30),
+                bg: (255, 255, 255),
+            }),
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (238, 238, 238),
+                bg: (16, 16, 16),
+            }),
+        ] {
+            crate::terminal_palette::with_test_default_colors(colors, || {
+                let answer = "Use `main`";
+                let reply = AsyncQuestionReply {
+                    question_item_id: "ask".into(),
+                    question: "Which branch?".into(),
+                    answer: answer.into(),
+                };
+                let lines = new_user_prompt(answer.into(), vec![], vec![], vec![])
+                    .with_async_replies(vec![reply], std::path::Path::new("."))
+                    .display_hyperlink_lines(/*width*/ 30);
+                let row = lines
+                    .iter()
+                    .find(|row| row.line.to_string().contains("Use main"))
+                    .unwrap();
+                let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
+                write_history_line(&mut backend, row, /*wrap_width*/ 30).unwrap();
+                let screen = backend.vt100().screen();
+                let plain = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
+                let code = screen.cell(/*row*/ 0, /*col*/ 6).unwrap();
+                let (r, g, b) = colors.map_or((238, 238, 238), |colors| colors.fg);
+                assert_eq!(plain.fgcolor(), vt100::Color::Rgb(r, g, b));
+                assert_ne!(code.fgcolor(), plain.fgcolor());
+            });
+        }
     }
 
     #[test]

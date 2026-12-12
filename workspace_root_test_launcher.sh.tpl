@@ -47,6 +47,30 @@ resolve_runfile() {
 workspace_root_marker="$(resolve_runfile "__WORKSPACE_ROOT_MARKER__")"
 workspace_root="$(dirname "$(dirname "$(dirname "${workspace_root_marker}")")")"
 test_bin="$(resolve_runfile "__TEST_BIN__")"
+RUNFILE_ENV_ARGS=()
+
+__RUNFILE_ENV_EXPORTS__
+
+run_test_bin() {
+  if (( ${#RUNFILE_ENV_ARGS[@]} > 0 )); then
+    env "${RUNFILE_ENV_ARGS[@]}" "${test_bin}" "$@"
+  else
+    "${test_bin}" "$@"
+  fi
+}
+
+exec_test_bin() {
+  if (( ${#RUNFILE_ENV_ARGS[@]} > 0 )); then
+    exec env "${RUNFILE_ENV_ARGS[@]}" "${test_bin}" "$@"
+  else
+    exec "${test_bin}" "$@"
+  fi
+}
+
+libtest_args=("$@")
+if [[ ${#libtest_args[@]} -eq 0 && -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
+  libtest_args+=("${TESTBRIDGE_TEST_ONLY}")
+fi
 
 test_shard_index() {
   local test_name="$1"
@@ -67,35 +91,91 @@ test_shard_index() {
   echo $(( hash % TOTAL_SHARDS ))
 }
 
-run_sharded_libtest() {
+partition_cases="${CODEX_BAZEL_INCLUDE_CASES:-${CODEX_BAZEL_EXCLUDE_CASES:-}}"
+
+run_selected_libtest() {
   if [[ -n "${TEST_SHARD_STATUS_FILE:-}" && "${TEST_TOTAL_SHARDS:-0}" != "0" ]]; then
     touch "${TEST_SHARD_STATUS_FILE}"
   fi
 
-  # Extra libtest args are usually ad-hoc local filters. Preserve those exactly
-  # rather than combining them with generated exact filters.
-  if [[ $# -gt 0 ]]; then
-    exec "${test_bin}" "$@"
+  # Some targets configure a fixed libtest concurrency. Keep that setting
+  # without treating it as an explicit request to override case selection.
+  if [[ -n "${partition_cases}" && "${libtest_args[0]:-}" == --test-threads=* ]]; then
+    export RUST_TEST_THREADS="${libtest_args[0]#*=}"
+    libtest_args=("${libtest_args[@]:1}")
   fi
 
-  if [[ -z "${SHARD_INDEX}" ]]; then
+  # Extra libtest args are usually ad-hoc local filters. Preserve those exactly
+  # rather than combining them with generated exact filters.
+  if [[ ${#libtest_args[@]} -gt 0 ]]; then
+    exec_test_bin "${libtest_args[@]}"
+  fi
+
+  local has_shards=0
+  if [[ -n "${TOTAL_SHARDS}" && "${TOTAL_SHARDS}" != "0" ]]; then
+    has_shards=1
+  fi
+
+  if [[ "${has_shards}" == "1" && -z "${SHARD_INDEX}" ]]; then
     echo "TEST_SHARD_INDEX or RULES_RUST_TEST_SHARD_INDEX must be set when sharding is enabled" >&2
     exit 1
   fi
 
   local list_output
   local test_list
-  list_output="$("${test_bin}" --list --format terse)"
-  test_list="$(printf '%s\n' "${list_output}" | grep ': test$' | sed 's/: test$//' | LC_ALL=C sort || true)"
+  list_output="$(run_test_bin --list --format terse)"
+  test_list="$(printf '%s\n' "${list_output}" | __LIST_FILTER__)"
 
-  if [[ -z "${test_list}" ]]; then
+  if [[ -n "${partition_cases}" ]]; then
+    # Check the complete list before sharding. An exact name belongs to one
+    # launcher only, and a renamed or removed case must update the partition.
+    test_list="$(awk -v cases="${partition_cases}" -v want_local="${CODEX_BAZEL_INCLUDE_CASES:+1}" '
+      BEGIN {
+        split(cases, names, ",")
+        for (i in names) selected[names[i]] = 0
+      }
+      {
+        local_case = ($0 in selected)
+        if (local_case) selected[$0]++
+        if (local_case == (want_local == "1")) print
+      }
+      END {
+        for (name in selected) {
+          if (!selected[name]) {
+            print "Missing local libtest case: " name > "/dev/stderr"
+            exit 1
+          }
+        }
+      }
+    ' <<< "${test_list}")"
+  fi
+
+__BATCH_SHARD_FILTER__  if [[ -z "${test_list}" ]]; then
     exit 0
   fi
+
+  local skip_filters="${CODEX_BAZEL_TEST_SKIP_FILTERS:-}"
 
   local shard_tests=()
   local test_name
   while IFS= read -r test_name; do
-    if (( $(test_shard_index "${test_name}") == SHARD_INDEX )); then
+    local skip=0
+    if [[ -n "${skip_filters}" ]]; then
+      local filter
+      local old_ifs="${IFS}"
+      IFS=','
+      for filter in ${skip_filters}; do
+        if [[ -n "${filter}" && "${test_name}" == *"${filter}"* ]]; then
+          skip=1
+          break
+        fi
+      done
+      IFS="${old_ifs}"
+    fi
+    if [[ "${skip}" == "1" ]]; then
+      continue
+    fi
+    if [[ "${has_shards}" == "0" || $(test_shard_index "${test_name}") == "${SHARD_INDEX}" ]]; then
       shard_tests+=("${test_name}")
     fi
   done <<< "${test_list}"
@@ -104,16 +184,19 @@ run_sharded_libtest() {
     exit 0
   fi
 
-  exec "${test_bin}" "${shard_tests[@]}" --exact
+  exec_test_bin "${shard_tests[@]}" --exact
 }
 
-export INSTA_WORKSPACE_ROOT="${workspace_root}"
-cd "${workspace_root}"
+__WORKSPACE_ROOT_SETUP__
 
 TOTAL_SHARDS="${RULES_RUST_TEST_TOTAL_SHARDS:-${TEST_TOTAL_SHARDS:-}}"
 SHARD_INDEX="${RULES_RUST_TEST_SHARD_INDEX:-${TEST_SHARD_INDEX:-}}"
-if [[ -n "${TOTAL_SHARDS}" && "${TOTAL_SHARDS}" != "0" ]]; then
-  run_sharded_libtest "$@"
+if [[ -n "${partition_cases}" || -n "${CODEX_BAZEL_TEST_SKIP_FILTERS:-}" || ( -n "${TOTAL_SHARDS}" && "${TOTAL_SHARDS}" != "0" ) ]]; then
+  run_selected_libtest
 fi
 
-exec "${test_bin}" "$@"
+if [[ ${#libtest_args[@]} -gt 0 ]]; then
+  exec_test_bin "${libtest_args[@]}"
+else
+  exec_test_bin
+fi

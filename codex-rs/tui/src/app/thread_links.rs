@@ -24,6 +24,10 @@ pub(super) async fn open_thread_link(
             app.add_agents_overview_error("Invalid linked thread ancestry.".to_string());
             return Ok(AppRunControl::Continue);
         }
+        if let Err(error) = app.check_thread_owner(app_server.backend_id().thread(root)) {
+            app.add_agents_overview_error(error.to_string());
+            return Ok(AppRunControl::Continue);
+        }
         ancestors.push(root);
         let thread = match app_server.thread_read(root, /*include_turns*/ false).await {
             Ok(thread) => thread,
@@ -61,7 +65,11 @@ pub(super) async fn open_thread_link(
             }
         }
     };
-    if app.primary_thread_id != Some(root) || thread_id == root {
+    let child = (thread_id != root).then(|| Arc::new(app_server.backend_id().thread(thread_id)));
+    if let Some(child) = &child {
+        app.thread_views.linked_child = Arc::downgrade(child);
+    }
+    if app.root_thread_id() != Some(root) || thread_id == root {
         // Keep the requested child on this stack until its cloud root has attached.
         let control = if thread_id != root
             && app.backend_registry.owner(root) == Some(app_server.backend_id())
@@ -82,10 +90,21 @@ pub(super) async fn open_thread_link(
             return Ok(control);
         }
     }
-    if thread_id != root && app.primary_thread_id == Some(root) {
+    if thread_id != root && app.root_thread_id() == Some(root) {
         for ancestor in ancestors.into_iter().rev().skip(1) {
+            if app.agents().get(&ancestor).is_none()
+                && app.view_for_thread(ancestor).is_some_and(|view| {
+                    matches!(view.parked, Some(ParkedView::Agent))
+                        && view.task_root == app.task_root
+                })
+            {
+                app.upsert_agent_picker_thread(
+                    ancestor, /*agent_nickname*/ None, /*agent_role*/ None,
+                    /*is_closed*/ false,
+                );
+            }
             if ancestor != thread_id
-                && app.agent_navigation.get(&ancestor).is_none()
+                && app.agents().get(&ancestor).is_none()
                 && !app
                     .refresh_agent_picker_thread_liveness(app_server, ancestor)
                     .await
@@ -105,4 +124,16 @@ pub(super) async fn open_thread_link(
             .await?;
     }
     Ok(AppRunControl::Continue)
+}
+
+/// Keep a parent's follow-ups queued while a link passes through it to reach a child.
+/// If the child fails to attach, the release reaches the parent while it's still selected.
+pub(super) fn defer_parent_input(views: &mut ThreadViews) {
+    if let Some(child) = views.linked_child.upgrade()
+        && views.current_key() != Some(*child)
+    {
+        let widget = &mut views.current_mut().chat_widget;
+        let release = AppEvent::ResumeQueuedInput(widget.pause_input_for_resume_handoff());
+        widget.event_sender().send(release);
+    }
 }

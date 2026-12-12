@@ -25,6 +25,7 @@ pub(crate) use chat_composer::CommandPopupPlacement;
 pub(crate) use chat_composer::ComposerRenderOptions;
 pub(crate) use chat_composer::TranscriptFooter;
 pub(crate) use chat_composer::composer_layout::FooterLayout;
+pub(crate) use chat_composer::find_next_mention_token_range;
 pub(crate) use composer_gap::ComposerGap;
 pub(crate) use footer::footer_hint_items_line;
 pub(crate) use footer::inset_footer_hint_area;
@@ -55,11 +56,11 @@ use crate::render::renderable::RenderableItem;
 use crate::terminal_palette::effective_stdout_color_level;
 use crate::terminal_program_status::ProgramStatusKind;
 use crate::tui::FrameRequester;
+pub(crate) const STATUS_VIEW_ID: &str = "status";
 pub(crate) use bottom_pane_view::BottomPaneView;
 pub(crate) use bottom_pane_view::ViewCompletion;
 pub(crate) use bottom_pane_view::ViewPresentation;
 use codex_app_server_protocol::SkillMetadata;
-use codex_app_server_protocol::ToolRequestUserInputParams;
 use codex_features::Features;
 use codex_file_search::FileMatch;
 use codex_plugin::PluginCapabilitySummary;
@@ -126,6 +127,7 @@ pub(crate) use async_questions::QuestionSubmission;
 pub(crate) use mcp_server_elicitation::McpServerElicitationFormRequest;
 pub(crate) use mcp_server_elicitation::McpServerElicitationOverlay;
 pub(crate) use request_user_input::RequestUserInputOverlay;
+pub(crate) use request_user_input::UserInputRequest;
 pub(crate) use status_line_style::StatusLineAccent;
 pub(crate) use status_line_style::status_line_from_segments;
 pub(crate) use voice_strip::VoiceStripPhase;
@@ -162,16 +164,18 @@ mod file_search_popup;
 mod footer;
 mod list_selection_view;
 mod memories_settings_view;
-mod mention_usage;
-pub(crate) use mention_usage::MentionUsage;
 mod mentions_v2;
+pub(crate) use mentions_v2::plugin_mention_name;
 mod picker_presets;
 mod picker_rows;
 mod picker_style;
+mod picker_usage;
 mod shortcut_hud;
 mod shortcut_overlay;
 pub(crate) use picker_style::active_tab_style;
+pub(crate) use picker_style::render_scroll_indicators;
 pub(crate) use picker_style::selection_style;
+pub(crate) use picker_usage::PickerUsage;
 pub(crate) use shortcut_hud::ShortcutHud;
 pub(crate) mod prompt_args;
 mod selection_picker_layout;
@@ -224,7 +228,11 @@ pub(crate) use picker_option::picker_option_list;
 pub(crate) use picker_option::picker_option_row;
 pub(crate) mod popup_consts;
 mod scroll_state;
+pub(crate) use scroll_state::ScrollState;
+pub(crate) use scroll_state::scroll_offset;
+pub(crate) use scroll_state::wheel_rows_in;
 mod selection_popup_common;
+pub(crate) use selection_popup_common::RenderedRows;
 pub(crate) use selection_popup_common::menu_surface_padding_height;
 pub(crate) use selection_popup_common::render_menu_surface;
 mod selection_row_layout;
@@ -247,6 +255,8 @@ pub(crate) use selection_tabs::SelectionTab;
 ///
 /// Keeping a single value ensures Ctrl+C and Ctrl+D behave identically.
 pub(crate) const QUIT_SHORTCUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) const PASTE_REVIEW_HINT: &str = "Paste pending. Review the draft before sending.";
 
 const PROMPT_TYPING_IDLE_DELAY: Duration = Duration::from_secs(1);
 
@@ -271,6 +281,7 @@ pub(crate) enum CancellationEvent {
 pub(crate) use chat_composer::ChatComposer;
 pub(crate) use chat_composer::ChatComposerConfig;
 pub(crate) use chat_composer::ClipboardPasteTarget;
+pub(crate) use chat_composer::CommandPrefixHandling;
 pub(crate) use chat_composer::ComposerDraftSnapshot;
 pub(crate) use chat_composer::DisconnectedCommandState;
 pub(crate) use chat_composer::InputResult;
@@ -368,16 +379,20 @@ pub(crate) struct BottomPaneParams {
 }
 
 impl BottomPane {
-    pub(crate) fn set_mention_usage_home(
+    pub(crate) fn thread_view_id(&self) -> &crate::backend_id::ThreadViewId {
+        self.app_event_tx.view_id()
+    }
+
+    pub(crate) fn set_picker_usage_home(
         &mut self,
         codex_home: &std::path::Path,
         persistence: codex_config::types::HistoryPersistence,
     ) {
-        self.composer.mention_usage = MentionUsage::load(codex_home, persistence);
+        self.composer.picker_usage = PickerUsage::load(codex_home, persistence);
     }
 
-    pub(crate) fn mention_usage_mut(&mut self) -> &mut MentionUsage {
-        &mut self.composer.mention_usage
+    pub(crate) fn picker_usage_mut(&mut self) -> &mut PickerUsage {
+        &mut self.composer.picker_usage
     }
 
     pub fn new(params: BottomPaneParams) -> Self {
@@ -409,8 +424,7 @@ impl BottomPane {
             composer_config,
         );
         composer.set_frame_requester(frame_requester.clone());
-        let keymap = RuntimeKeymap::defaults();
-        composer.set_keymap_bindings(&keymap);
+        let keymap = composer.keymap.clone();
         composer.set_skill_mentions(skills);
         Self {
             composer,
@@ -445,6 +459,14 @@ impl BottomPane {
             context_window_used_tokens: None,
             keymap,
         }
+    }
+
+    pub(crate) fn set_cloud_account_skills(
+        &mut self,
+        skills: Vec<codex_core_plugins::remote::AccountSkill>,
+    ) {
+        self.composer.set_cloud_account_skills(skills);
+        self.request_redraw();
     }
 
     pub fn set_skills(&mut self, skills: Option<Vec<SkillMetadata>>) {
@@ -497,6 +519,10 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    pub(crate) fn set_cloud_plugin_refresh(&mut self, enabled: bool) {
+        self.composer.set_cloud_plugin_refresh(enabled);
+    }
+
     pub fn set_plugin_mentions(&mut self, plugins: Option<Vec<PluginCapabilitySummary>>) {
         self.composer.set_plugin_mentions(plugins);
         self.request_redraw();
@@ -504,6 +530,15 @@ impl BottomPane {
 
     pub(crate) fn enable_agents_navigation(&mut self) {
         self.composer.command_center_enabled = true;
+    }
+
+    pub(crate) fn set_dot_command_enabled(&mut self, enabled: bool) {
+        self.composer.dots_enabled = enabled;
+    }
+
+    pub(crate) fn enable_dot_images(&mut self) {
+        self.composer.dot_images = true;
+        self.composer.set_image_paste_enabled(/*enabled*/ true);
     }
 
     pub(crate) fn agents_navigation_key_available(&self) -> bool {
@@ -674,13 +709,27 @@ impl BottomPane {
         self.request_redraw();
     }
 
-    pub fn set_service_tier_commands(&mut self, commands: Vec<ServiceTierCommand>) {
-        self.composer.set_service_tier_commands(commands);
+    pub fn set_service_tier_commands(
+        &mut self,
+        commands: Vec<ServiceTierCommand>,
+        speeds: crate::slash_command_settings::ModelSpeeds,
+    ) {
+        self.composer.set_service_tier_commands(commands, speeds);
         self.request_redraw();
+    }
+
+    pub(crate) fn set_persistent_command_description(&mut self, description: Option<&'static str>) {
+        self.composer
+            .set_persistent_command_description(description);
     }
 
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
         self.composer.set_goal_command_enabled(enabled);
+        self.request_redraw();
+    }
+
+    pub(crate) fn set_pets_command_enabled(&mut self, enabled: bool) {
+        self.composer.set_pets_command_enabled(enabled);
         self.request_redraw();
     }
 
@@ -781,6 +830,9 @@ impl BottomPane {
     }
 
     fn push_view(&mut self, view: Box<dyn BottomPaneView>) {
+        if self.key_chord_pending {
+            self.cancel_vim_count();
+        }
         self.key_chord_reset_requested = true;
         self.view_stack.push(view);
         self.schedule_active_view_frame();
@@ -906,13 +958,9 @@ impl BottomPane {
         key: KeyEvent,
         mode: RestrictedInputMode,
     ) -> InputResult {
-        if mode == RestrictedInputMode::DraftHandoff {
-            let result = self.composer.handle_restricted_key(key, mode);
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                self.record_composer_activity_at(Instant::now());
-            }
-            self.request_redraw();
-            return result;
+        if mode.is_handoff() {
+            self.handle_draft_handoff_key(key, /*allow_submit*/ false);
+            return InputResult::None;
         }
         self.view_stack.clear();
         self.warnings_view = None;
@@ -983,6 +1031,7 @@ impl BottomPane {
             questions
                 .composer
                 .copy_history_for_key(&self.composer, key_event);
+            questions.composer.persistent_turn = self.composer.persistent_turn;
             questions.composer.set_task_running(self.is_task_running);
             questions.handle_key_event(key_event);
             self.request_redraw();
@@ -1018,6 +1067,13 @@ impl BottomPane {
                 )
             };
 
+            if self.queued_prompt_needs_draw() {
+                self.suppress_current_view_key_until_release(
+                    routed_key,
+                    Instant::now(),
+                    ActivationKeySuppression::ViewTransition,
+                );
+            }
             if ctrl_c_completed {
                 self.pop_active_view_with_completion(completion);
                 if let Some(next_view) = self.view_stack.last()
@@ -1056,6 +1112,19 @@ impl BottomPane {
                 self.request_redraw_in(ChatComposer::recommended_paste_flush_delay());
             }
             input_result
+        }
+    }
+
+    pub(crate) fn cancel_vim_count(&mut self) {
+        if self.warnings_active() {
+            return;
+        }
+        if let Some(view) = self.view_stack.last_mut() {
+            view.cancel_vim_count();
+        } else if let Some(questions) = self.questions.as_mut().filter(|q| q.expanded) {
+            questions.cancel_vim_count();
+        } else {
+            self.composer.cancel_vim_count();
         }
     }
 
@@ -1241,15 +1310,15 @@ impl BottomPane {
         text_elements: Vec<TextElement>,
         local_image_paths: Vec<PathBuf>,
         mention_bindings: Vec<MentionBinding>,
-        shell_prefix: ShellPrefixHandling,
+        command_prefix: CommandPrefixHandling,
     ) {
         self.composer.edit_stored_draft(|composer| {
-            composer.set_text_content_with_shell_prefix(
+            composer.set_text_content_with_command_prefix(
                 text,
                 text_elements,
                 local_image_paths,
                 mention_bindings,
-                shell_prefix,
+                command_prefix,
             );
             composer.move_cursor_to_end();
         });
@@ -1315,6 +1384,10 @@ impl BottomPane {
         self.composer.local_image_paths()
     }
 
+    pub(crate) fn composer_text_revision(&self) -> u64 {
+        self.composer.text_revision()
+    }
+
     pub(crate) fn composer_text_with_pending(&self) -> String {
         self.composer.current_text_with_pending()
     }
@@ -1322,6 +1395,10 @@ impl BottomPane {
     /// Include buffered typing before a shortcut takes ownership of composer input.
     pub(crate) fn flush_pending_composer_input(&mut self) {
         self.composer.flush_pending_input();
+    }
+
+    pub(crate) fn composer_draft_preview(&self) -> (&'static str, &TextArea) {
+        self.composer.draft_preview()
     }
 
     /// Returns whether the composer currently accepts interactive draft edits.
@@ -1464,6 +1541,10 @@ impl BottomPane {
 
     // esc_backtrack_hint_visible removed; hints are controlled internally.
 
+    pub(crate) fn set_persistent_turn(&mut self, persistent: bool) {
+        self.composer.persistent_turn = persistent;
+    }
+
     pub fn set_task_running(&mut self, running: bool) {
         let was_running = self.is_task_running;
         self.is_task_running = running;
@@ -1515,7 +1596,18 @@ impl BottomPane {
         }
     }
 
-    pub(crate) fn new_status_indicator(&self) -> StatusIndicatorWidget {
+    pub(crate) fn inactive_status_row(
+        &self,
+    ) -> (
+        StatusIndicatorWidget,
+        &crate::status_indicator_widget::StatusTimer,
+    ) {
+        let mut row = self.new_status_indicator();
+        row.set_interrupt_hint_visible(/*visible*/ false);
+        (row, &self.status_timer)
+    }
+
+    fn new_status_indicator(&self) -> StatusIndicatorWidget {
         let mut status = StatusIndicatorWidget::new(
             self.app_event_tx.clone(),
             self.frame_requester.clone(),
@@ -1963,6 +2055,11 @@ impl BottomPane {
         !self.view_stack.is_empty()
     }
 
+    pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
+        self.active_view()
+            .is_some_and(BottomPaneView::queued_prompt_needs_draw)
+    }
+
     pub(crate) fn active_view_accepts_input_when_disconnected(&self) -> bool {
         self.active_view()
             .is_some_and(BottomPaneView::accepts_input_when_disconnected)
@@ -2020,6 +2117,12 @@ impl BottomPane {
     /// running and some are not.
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
         self.can_launch_external_editor()
+    }
+
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if self.completion_can_yield_focus() {
+            self.composer.complete_deferred_mention();
+        }
     }
 
     pub(crate) fn clear_composer_selection(&mut self) {
@@ -2189,7 +2292,7 @@ impl BottomPane {
     }
 
     /// Called when the agent requests user input.
-    pub fn push_user_input_request(&mut self, request: ToolRequestUserInputParams) {
+    pub fn push_user_input_request(&mut self, request: UserInputRequest) {
         let request = if let Some(view) = self.view_stack.last_mut() {
             match view.try_consume_user_input_request(request) {
                 Some(request) => request,
@@ -2439,7 +2542,38 @@ impl BottomPane {
         }
     }
 
+    pub(crate) fn reserve_image_paste(&mut self, cancel: tokio_util::sync::CancellationToken) {
+        self.prepare_composer_clipboard_paste();
+        self.composer.reserve_image_paste(cancel);
+    }
+
+    pub(crate) fn image_paste_is_current(&self) -> bool {
+        !self.has_active_view() && self.composer.image_paste_is_current()
+    }
+
+    pub(crate) fn finish_image_paste(&mut self, paths: Vec<tempfile::TempPath>) {
+        self.composer.finish_image_paste(paths);
+    }
+
     pub(crate) fn is_in_paste_burst(&self) -> bool {
+        self.composer.is_in_paste_burst() || self.other_editor_in_paste_burst()
+    }
+
+    pub(crate) fn prepare_typing_preview(&mut self) -> bool {
+        // Popup selections are filtered by the committed draft. Paint both together.
+        self.no_modal_or_popup_active()
+            && !self.other_editor_in_paste_burst()
+            && self
+                .composer
+                .prepare_typing_preview(tokio::time::Instant::now().into_std())
+    }
+
+    pub(crate) fn finish_typing_preview(&mut self) {
+        self.composer
+            .finish_typing_preview(tokio::time::Instant::now().into_std());
+    }
+
+    fn other_editor_in_paste_burst(&self) -> bool {
         self.view_stack
             .last()
             .is_some_and(|view| view.is_in_paste_burst())
@@ -2447,7 +2581,6 @@ impl BottomPane {
                 .questions
                 .as_deref()
                 .is_some_and(bottom_pane_view::BottomPaneView::is_in_paste_burst)
-            || self.composer.is_in_paste_burst()
     }
 
     pub(crate) fn on_history_lookup_response(&mut self, response: HistoryLookupResponse) {
@@ -2496,9 +2629,9 @@ impl BottomPane {
             .flush_pending_input_with_shell_prefix(ShellPrefixHandling::Literal);
     }
 
-    pub(crate) fn attach_image(&mut self, path: PathBuf) {
+    pub(crate) fn attach_images(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         if !self.has_active_view() {
-            self.composer.attach_image(path);
+            self.composer.attach_images(paths);
             self.request_redraw();
         }
     }
@@ -2570,11 +2703,27 @@ impl BottomPane {
             banner.visible.set(false);
         }
         if let Some(view) = views.last() {
-            if view.presentation() == ViewPresentation::Centered {
+            let panel = if view.presentation() == ViewPresentation::Centered {
                 RenderableItem::Owned(Box::new(view_stack::ViewStack(views)))
             } else {
                 RenderableItem::Borrowed(view.as_ref())
+            };
+            if let Some(status) = self.status_widget()
+                && view.view_id() == Some(STATUS_VIEW_ID)
+            {
+                let mut flex = FlexRenderable::new();
+                flex.push(
+                    /*flex*/ 0,
+                    RenderableItem::Owned(Box::new(
+                        status
+                            .with_timer(&self.status_timer)
+                            .without_interrupt_hint(),
+                    )),
+                );
+                flex.push(/*flex*/ 1, panel);
+                return RenderableItem::Owned(Box::new(flex));
             }
+            panel
         } else {
             let mut flex = FlexRenderable::new();
             if let Some(banner) = self
@@ -2834,6 +2983,7 @@ mod tests {
     use ratatui::layout::Rect;
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Instant;
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -2865,7 +3015,8 @@ mod tests {
         let mut pane = test_pane(AppEventSender::new(tx));
         pane.composer.handle_key_event(KeyCode::Char('a').into());
         pane.prepare_composer_clipboard_paste();
-        pane.attach_image(std::path::PathBuf::from("example.png"));
+        pane.attach_images([PathBuf::from("first.png"), PathBuf::from("second.png")]);
+        assert_eq!(pane.composer.current_text(), "a[Image #1][Image #2]");
         pane.composer.handle_key_event(KeyCode::F(7).into());
         assert_eq!(pane.composer.current_text(), "a");
         assert!(pane.composer.local_image_paths().is_empty());
@@ -2915,12 +3066,10 @@ mod tests {
             pane.handle_key_event(KeyEvent::from(KeyCode::Char(ch)));
         }
         assert!(pane.composer.is_in_paste_burst());
-        let request = ToolRequestUserInputParams {
-            thread_id: "thread".into(),
-            turn_id: "turn".into(),
-            item_id: "call".into(),
+        let request = UserInputRequest {
+            request_id: codex_app_server_protocol::RequestId::String("call".into()),
+            thread_id: codex_protocol::ThreadId::new(),
             is_blocking: true,
-            auto_resolution_ms: None,
             questions: vec![codex_app_server_protocol::ToolRequestUserInputQuestion {
                 id: "question".into(),
                 header: String::new(),
@@ -3269,11 +3418,18 @@ mod tests {
         assert_eq!(pane.composer_text(), "draft");
         assert!(!pane.composer.popup_active());
         assert!(!pane.quit_shortcut_hint_visible());
+        pane.insert_str(" one two");
         pane.composer.set_vim_enabled(/*enabled*/ true);
-        pane.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "02/foo".chars() {
+            pane.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
         assert_eq!(CancellationEvent::Handled, pane.on_ctrl_c());
-        assert_eq!(pane.composer_text(), "draft");
+        assert_eq!(pane.composer_text(), "draft one two");
         assert!(!pane.composer.popup_active());
+        for ch in "dw".chars() {
+            pane.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(pane.composer_text(), "one two");
     }
 
     // live ring removed; related tests deleted.
@@ -3529,6 +3685,51 @@ mod tests {
             pane.view_stack.last().and_then(|view| view.view_id()),
             Some("top")
         );
+    }
+
+    #[test]
+    fn cancel_vim_count_targets_the_focused_prompt() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let mut pane = test_pane(AppEventSender::new(tx));
+        pane.set_vim_enabled(/*enabled*/ true);
+        pane.composer
+            .set_text_content("one two three".to_owned(), Vec::new(), Vec::new());
+        for code in [KeyCode::Esc, KeyCode::Char('0'), KeyCode::Char('2')] {
+            pane.handle_key_event(code.into());
+        }
+        let submitted = Arc::new(std::sync::Mutex::new(String::new()));
+        let result = submitted.clone();
+        pane.show_text_prompt(custom_prompt_view::CustomPromptView::new(
+            "Rename".to_owned(),
+            "Name".to_owned(),
+            "one two three".to_owned(),
+            /*context_label*/ None,
+            Box::new(move |text| *result.lock().unwrap() = text),
+        ));
+        for code in [KeyCode::Esc, KeyCode::Char('0'), KeyCode::Char('2')] {
+            pane.handle_key_event(code.into());
+        }
+        pane.cancel_vim_count();
+        for code in [KeyCode::Char('d'), KeyCode::Char('w'), KeyCode::Enter] {
+            pane.handle_key_event(code.into());
+        }
+        assert_eq!(*submitted.lock().unwrap(), "two three");
+        for ch in ['d', 'w'] {
+            pane.handle_key_event(KeyCode::Char(ch).into());
+        }
+        assert_eq!(pane.composer.current_text(), "three");
+
+        pane.handle_key_event(KeyCode::Char('2').into());
+        pane.key_chord_pending = true;
+        pane.show_text_prompt(custom_prompt_view::CustomPromptView::new(
+            "Rename".to_owned(),
+            "Name".to_owned(),
+            String::new(),
+            /*context_label*/ None,
+            Box::new(|_| {}),
+        ));
+        let _ = pane.composer.handle_key_event(KeyCode::Char('x').into());
+        assert_eq!(pane.composer.current_text(), "hree");
     }
 
     #[test]

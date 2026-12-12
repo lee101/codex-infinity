@@ -3,7 +3,6 @@
 use super::HistoryCell;
 use super::HistoryRenderMode;
 use std::cell::Cell;
-use std::sync::Arc;
 
 /// Identifies the render state that determines an active cell's viewport height.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,19 +25,17 @@ pub(super) struct ActiveCellLayoutCache {
     pub(super) rendered_height: Option<usize>,
 }
 
-pub(super) struct StatusCopySource {
-    pub(super) handle: crate::status::StatusHistoryHandle,
-    pub(super) fields: Vec<(String, Arc<str>)>,
-}
-
-/// Completion status and observation order for each replayed assistant item in one turn.
-type ReplayedCloudItems = std::collections::HashMap<String, (bool, i64)>;
+/// Unfinished source and reply order within a turn. Live prompts have no reply order.
+type ReplayedCloudItems = std::collections::HashMap<String, (Option<String>, i64)>;
 
 #[derive(Default)]
 pub(super) struct TranscriptState {
     pub(super) active_cell: Option<Box<dyn HistoryCell>>,
     /// Background command rows awaiting an exit, even after turn cleanup or /stop.
     pub(super) pending_command_rows: std::collections::HashSet<String>,
+    pub(super) missing_command_result: bool,
+    /// First-run guidance stays in the live viewport until the conversation starts.
+    pub(super) getting_started: Option<crate::history_cell::PlainHistoryCell>,
     /// Shared retained rows for concurrently running dynamic tools, removed on completion.
     pub(super) dynamic_calls:
         std::collections::HashMap<String, crate::history_cell::DynamicToolCallCell>,
@@ -51,12 +48,24 @@ pub(super) struct TranscriptState {
     /// Original source of that response, before display sanitization, for exact block copying.
     pub(super) last_agent_source: Option<String>,
     pub(super) last_agent_copy_item: Option<(String, String)>,
-    /// Latest `/status` card and fields, retained across copying until a later turn or command.
-    pub(super) last_status_copy_targets: Option<StatusCopySource>,
     pub(super) last_completed_agent_message: Option<(String, String)>,
-    /// Whether each assistant item projected from Cloud history was finished, keyed by turn.
+    /// Cloud replies and committed live prompts, keyed by turn and item ID.
     pub(super) replayed_cloud_text: Option<std::collections::HashMap<String, ReplayedCloudItems>>,
+    /// Optimistically displayed Cloud prompts awaiting an identified history or live receipt.
+    pub(super) optimistic_cloud_prompts: std::collections::HashSet<String>,
+    /// Local to saved prompt ID for legacy receipts matched by text during replay.
+    pub(super) legacy_prompt_ids: std::collections::HashMap<String, String>,
+    /// Submission or item ID of the prompt currently being rendered.
+    pub(super) cloud_prompt_id: Option<String>,
+    /// Original positions within turns containing a view-only interrupted fragment.
+    pub(super) interrupted_cloud_order: super::replay::FragmentNeighbors,
+    /// Unfinished rows reconciled in place by passive recovery. Their later corrections
+    /// must preserve the user's native terminal scrollback.
+    pub(super) recovered_cloud_partials: std::collections::HashSet<(String, String)>,
     pub(super) recording_finished_cloud_text: bool,
+    pub(super) recovering_cloud_prompt: bool,
+    pub(super) recovery_order: Option<std::sync::Arc<crate::thread_transcript::RecoveryOrder>>,
+    pub(super) recording_historical_order: Option<i64>,
     /// Turn and item IDs for the agent message currently supplying streamed deltas.
     pub(super) active_streamed_agent_message: Option<(String, String)>,
     /// Turn/item identity and raw source of the latest interleaved stream flush.
@@ -91,12 +100,21 @@ impl TranscriptState {
         }
     }
 
+    pub(super) fn unfinished_cloud_source(&self, turn: &str, item: &str) -> Option<&str> {
+        self.replayed_cloud_text
+            .as_ref()?
+            .get(turn)?
+            .get(item)?
+            .0
+            .as_deref()
+    }
+
     pub(super) fn has_replayed_cloud_text(&self, turn_id: &str, item_id: &str) -> bool {
         self.replayed_cloud_text
             .as_ref()
             .and_then(|turns| turns.get(turn_id))
             .and_then(|items| items.get(item_id))
-            .is_some_and(|(finished, _)| *finished)
+            .is_some_and(|(partial, _)| partial.is_none())
     }
 
     pub(super) fn bump_active_cell_revision(&mut self) {
@@ -116,7 +134,6 @@ impl TranscriptState {
     }
 
     pub(super) fn record_agent_markdown(&mut self, markdown: String, source: String) {
-        self.last_status_copy_targets = None;
         self.last_agent_markdown =
             Some(crate::markdown_render::followup_labels(&markdown).into_owned());
         self.last_agent_source = Some(source);
@@ -129,7 +146,6 @@ impl TranscriptState {
     }
 
     pub(super) fn reset_copy_history(&mut self) {
-        self.last_status_copy_targets = None;
         self.last_agent_markdown = None;
         self.last_agent_source = None;
         self.last_agent_copy_item = None;

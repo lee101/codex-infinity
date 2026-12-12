@@ -27,6 +27,8 @@ use crate::tools::lifecycle::process_mcp_tool_result;
 use crate::tools::sandboxing::ApprovalAction;
 use crate::tools::sandboxing::ToolError;
 use crate::turn_metadata::ExecutionMetadata;
+use crate::turn_milestones::DirectToolStartCandidate;
+use anyhow::Context;
 use codex_analytics::AppInvocation;
 use codex_analytics::ElicitationType;
 use codex_analytics::InvocationType;
@@ -39,7 +41,9 @@ use codex_config::types::ApprovalsReviewer;
 use codex_connectors::AppToolPolicy;
 use codex_connectors::AppToolPolicyEvaluator;
 use codex_connectors::AppToolPolicyInput;
+use codex_extension_api::ExtensionData;
 use codex_extension_api::McpToolContext;
+use codex_extension_api::ToolLifecycleContributor;
 use codex_features::Feature;
 use codex_file_system::FileSystemSandboxContext;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
@@ -56,6 +60,7 @@ use codex_mcp::build_auth_elicitation_plan;
 use codex_mcp::is_connector_auth_failure_from_tool_result;
 use codex_mcp::mcp_permission_prompt_is_auto_approved;
 use codex_prompts::ResolvedModelMessages;
+use codex_protocol::ThreadId;
 use codex_protocol::approvals::ElicitationRequest;
 use codex_protocol::items::McpAppDisplayMode;
 use codex_protocol::items::McpAppUi;
@@ -73,6 +78,7 @@ use codex_protocol::mcp_approval_meta::CANCELLATION_REASON_KEY;
 use codex_protocol::mcp_approval_meta::CONNECTOR_DESCRIPTION_KEY as MCP_TOOL_APPROVAL_CONNECTOR_DESCRIPTION_KEY;
 use codex_protocol::mcp_approval_meta::CONNECTOR_ID_KEY as MCP_TOOL_APPROVAL_CONNECTOR_ID_KEY;
 use codex_protocol::mcp_approval_meta::CONNECTOR_NAME_KEY as MCP_TOOL_APPROVAL_CONNECTOR_NAME_KEY;
+use codex_protocol::mcp_approval_meta::CONVERSATION_GRANT_KEY;
 use codex_protocol::mcp_approval_meta::McpApprovalCancellationReason;
 use codex_protocol::mcp_approval_meta::PERSIST_ALWAYS as MCP_TOOL_APPROVAL_PERSIST_ALWAYS;
 use codex_protocol::mcp_approval_meta::PERSIST_KEY as MCP_TOOL_APPROVAL_PERSIST_KEY;
@@ -105,6 +111,7 @@ use codex_utils_output_truncation::truncate_mcp_tool_result;
 use codex_utils_output_truncation::truncate_text;
 use codex_utils_path_uri::PathUri;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
+use futures::future::BoxFuture;
 use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde::Serialize;
@@ -170,6 +177,7 @@ pub(crate) async fn handle_mcp_tool_call(
     invocation_tool_name: ToolName,
     source: &crate::tools::context::ToolCallSource,
     arguments: String,
+    encrypted_call: Option<crate::guardian::EncryptedMcpCall>,
     observe_server_result: impl FnOnce(&PreparedMcpCall, &CallToolResult),
 ) -> Result<CompletedMcpToolCall, FunctionCallError> {
     let turn_context = &step_context.turn;
@@ -222,14 +230,12 @@ pub(crate) async fn handle_mcp_tool_call(
     let (prepared_call, metadata) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            let item_metadata =
-                McpToolCallItemMetadata::from_tool_metadata(&server, /*metadata*/ None);
             let result = notify_mcp_tool_call_skip(
                 sess.as_ref(),
                 turn_context.as_ref(),
                 call_id,
                 invocation,
-                item_metadata,
+                McpToolCallItemMetadata::default(),
                 format!("{error:#}"),
                 /*already_started*/ false,
             )
@@ -241,9 +247,11 @@ pub(crate) async fn handle_mcp_tool_call(
             });
         }
     };
-    let item_metadata = McpToolCallItemMetadata::from_tool_metadata(&server, Some(&metadata));
+    let item_metadata = McpToolCallItemMetadata::from_tool_metadata(&server, &metadata);
 
-    let Some(approval_policy) = mcp_tool_approval_policy(&prepared_call, &metadata) else {
+    let Some(approval_policy) =
+        mcp_tool_approval_policy(&sess, &prepared_call, &metadata, encrypted_call)
+    else {
         let result = notify_mcp_tool_call_skip(
             sess.as_ref(),
             turn_context.as_ref(),
@@ -277,7 +285,7 @@ pub(crate) async fn handle_mcp_tool_call(
         prepared_call.server_key(),
         &invocation,
         metadata,
-        GuardianReviewContext::from(step_context),
+        approval_policy.review_context(step_context),
         capture_environment_permissions(prepared_call.permission_source()),
         requested_reviewer,
     );
@@ -304,7 +312,7 @@ pub(crate) async fn handle_mcp_tool_call(
         prepared_call.permission_source(),
         prepared_call.server_environment_id(),
         prepared_call.server_key(),
-        approval_policy,
+        approval_policy.clone(),
         requested_reviewer,
     )
     .await
@@ -320,6 +328,7 @@ pub(crate) async fn handle_mcp_tool_call(
                 return handle_approved_mcp_tool_call(
                     &sess,
                     step_context.as_ref(),
+                    cancellation_token,
                     call_id,
                     originating_call.as_ref(),
                     invocation,
@@ -330,6 +339,7 @@ pub(crate) async fn handle_mcp_tool_call(
                     observe_server_result,
                     McpToolApprovalApplication::Apply {
                         decision,
+                        grant: approval.grant,
                         policy: approval_policy,
                     },
                 )
@@ -413,6 +423,7 @@ pub(crate) async fn handle_mcp_tool_call(
     handle_approved_mcp_tool_call(
         &sess,
         step_context.as_ref(),
+        cancellation_token,
         call_id,
         originating_call.as_ref(),
         invocation,
@@ -436,8 +447,8 @@ pub(crate) struct CompletedMcpToolCall {
 #[error(transparent)]
 struct McpAdmissionError(FunctionCallError);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct McpToolCallItemMetadata {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct McpToolCallItemMetadata {
     connector_id: Option<String>,
     link_id: Option<String>,
     mcp_app_resource_uri: Option<String>,
@@ -449,31 +460,53 @@ struct McpToolCallItemMetadata {
 }
 
 impl McpToolCallItemMetadata {
-    fn from_tool_metadata(server: &str, metadata: Option<&McpToolApprovalMetadata>) -> Self {
-        let trusted_mcp_app_metadata = if server == CODEX_APPS_MCP_SERVER_NAME {
-            metadata
-        } else {
-            None
-        };
+    fn from_tool_metadata(server: &str, metadata: &McpToolApprovalMetadata) -> Self {
+        let trusted_mcp_app_metadata = (server == CODEX_APPS_MCP_SERVER_NAME).then_some(metadata);
         Self {
             connector_id: trusted_mcp_app_metadata
                 .and_then(|metadata| metadata.connector_id.clone()),
             link_id: trusted_mcp_app_metadata.and_then(|metadata| metadata.link_id.clone()),
-            mcp_app_resource_uri: metadata
-                .and_then(|metadata| metadata.mcp_app_resource_uri.clone()),
-            mcp_app_ui: metadata.and_then(|metadata| metadata.mcp_app_ui.clone()),
+            mcp_app_resource_uri: metadata.mcp_app_resource_uri.clone(),
+            mcp_app_ui: metadata.mcp_app_ui.clone(),
             app_name: trusted_mcp_app_metadata.and_then(|metadata| metadata.connector_name.clone()),
             action_name: trusted_mcp_app_metadata
-                .and_then(|metadata| metadata.codex_apps_meta.as_ref())
-                .and_then(|meta| meta.get(MCP_TOOL_RESOURCE_URI_META_KEY))
-                .and_then(serde_json::Value::as_str)
+                .and_then(McpToolApprovalMetadata::apps_resource_uri)
                 .and_then(|resource_uri| resource_uri.trim_matches('/').rsplit('/').next())
                 .filter(|action_name| !action_name.is_empty())
                 .map(str::to_string),
-            plugin_id: metadata.and_then(|metadata| metadata.plugin_id.clone()),
+            plugin_id: metadata.plugin_id.clone(),
             read_only_hint: metadata
-                .and_then(|metadata| metadata.annotations.as_ref())
+                .annotations
+                .as_ref()
                 .and_then(|annotations| annotations.read_only_hint),
+        }
+    }
+
+    fn into_item(self, call_id: &str, invocation: McpInvocation) -> McpToolCallItem {
+        let McpInvocation {
+            server,
+            environment_id,
+            tool,
+            arguments,
+        } = invocation;
+        McpToolCallItem {
+            id: call_id.to_string(),
+            server,
+            environment_id,
+            tool,
+            arguments: arguments.unwrap_or(JsonValue::Null),
+            connector_id: self.connector_id,
+            mcp_app_resource_uri: self.mcp_app_resource_uri,
+            mcp_app_ui: self.mcp_app_ui,
+            link_id: self.link_id,
+            app_name: self.app_name,
+            action_name: self.action_name,
+            plugin_id: self.plugin_id,
+            read_only_hint: self.read_only_hint,
+            status: McpToolCallStatus::InProgress,
+            result: None,
+            error: None,
+            duration: None,
         }
     }
 }
@@ -485,6 +518,7 @@ impl McpToolCallItemMetadata {
 async fn handle_approved_mcp_tool_call(
     sess: &Arc<Session>,
     step_context: &StepContext,
+    cancellation_token: &CancellationToken,
     call_id: &ToolCallId,
     originating_call: Option<&ToolCallOrigin>,
     invocation: McpInvocation,
@@ -507,11 +541,21 @@ async fn handle_approved_mcp_tool_call(
     let mut tool_input = arguments_value
         .clone()
         .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
+    let is_host_owned_apps = prepared_call.is_host_owned_apps();
     let mut elicitation_type = None;
     let mut request_error_code = None;
     let mut request_rpc_error_code = None;
     let mut admission_error = None;
+    let is_direct_apps_call = is_host_owned_apps
+        && matches!(
+            source,
+            crate::tools::context::ToolCallSource::Direct
+                | crate::tools::context::ToolCallSource::DirectPlaintextMessage
+        );
+    let timing = &turn_context.turn_timing_state;
     let admit = || {
+        // The actor or review requirements may have changed during argument preparation.
+        approval_application.validate_grant(sess, turn_context)?;
         let reason = sess
             .tool_start_denial()
             .map_err(|error| McpAdmissionError(FunctionCallError::Fatal(error.to_string())))?;
@@ -521,12 +565,27 @@ async fn handle_approved_mcp_tool_call(
             )))
             .into());
         }
+        if is_direct_apps_call
+            && timing.has_pending_direct_apps_tool_start()
+            && let Some(resource_uri) = metadata.apps_resource_uri()
+        {
+            timing.observe_direct_apps_tool_start(
+                DirectToolStartCandidate {
+                    thread_id: sess.thread_id,
+                    turn_id: &turn_context.sub_id,
+                    call_id: call_id.as_str(),
+                    resource_uri,
+                },
+                cancellation_token,
+            );
+        }
         Ok(())
     };
     let mcp_tool = McpToolContext::from_prepared_call(
         &prepared_call,
         turn_context.config.mcp_servers.get().get(&server),
-    );
+    )
+    .with_native_realtime_origin(call_id, step_context.native_realtime_origin.clone());
     let span = mcp_tool_call_span(
         sess,
         turn_context,
@@ -544,32 +603,54 @@ async fn handle_approved_mcp_tool_call(
         let result = async {
             let result = prepared_call
                 .call_with_admission(/*requested_timeout*/ None, admit, || async {
-                    if let McpToolApprovalApplication::Apply { decision, policy } =
-                        &approval_application
+                    let needs_search_metadata = crate::search_mcp::admit_model_call(
+                        turn_context,
+                        prepared_call.tool_info(),
+                    )
+                    .inspect_err(|_| crate::search_mcp::record_execution_denied(sess))?;
+                    if let McpToolApprovalApplication::Apply {
+                        decision,
+                        grant,
+                        policy,
+                    } = &approval_application
                     {
-                        let session_approval_key = session_mcp_tool_approval_key(
-                            prepared_call.server_key(),
-                            &invocation,
-                            Some(metadata),
-                            policy.mode,
-                        );
-                        let persistent_approval_key = if policy.allow_persistent {
-                            persistent_mcp_tool_approval_key(
+                        if let Some(key) = grant {
+                            if *decision == ReviewDecision::ApprovedForSession {
+                                policy
+                                    .current_store(sess, turn_context)?
+                                    .save(sess.thread_id(), key)
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow::anyhow!("failed to save conversation MCP approval")
+                                    })?;
+                            }
+                            // Argument preparation can itself upload files.
+                            approval_application.validate_grant(sess, turn_context)?;
+                        } else {
+                            let session_approval_key = session_mcp_tool_approval_key(
+                                prepared_call.server_key(),
                                 &invocation,
                                 Some(metadata),
                                 policy.mode,
+                            );
+                            let persistent_approval_key = if policy.allow_persistent {
+                                persistent_mcp_tool_approval_key(
+                                    &invocation,
+                                    Some(metadata),
+                                    policy.mode,
+                                )
+                            } else {
+                                None
+                            };
+                            apply_mcp_tool_approval_decision(
+                                sess,
+                                turn_context,
+                                decision,
+                                session_approval_key,
+                                persistent_approval_key,
                             )
-                        } else {
-                            None
-                        };
-                        apply_mcp_tool_approval_decision(
-                            sess,
-                            turn_context,
-                            decision,
-                            session_approval_key,
-                            persistent_approval_key,
-                        )
-                        .await;
+                            .await;
+                        }
                     }
                     maybe_mark_thread_memory_mode_polluted(sess, turn_context, &prepared_call)
                         .await;
@@ -600,7 +681,7 @@ async fn handle_approved_mcp_tool_call(
                         &server,
                         call_id,
                         Some(metadata),
-                        prepared_call.is_host_owned_apps(),
+                        is_host_owned_apps,
                     );
                     if let Some(recipient) = sess
                         .services
@@ -652,7 +733,8 @@ async fn handle_approved_mcp_tool_call(
                         )
                         .await?;
                     }
-                    for contributor in sess.services.extensions.tool_lifecycle_contributors() {
+                    let contributors = sess.services.extensions.tool_lifecycle_contributors();
+                    for contributor in contributors {
                         if let Some((key, value)) = contributor.mcp_tool_request_meta(
                             &sess.services.thread_extension_data,
                             &turn_context.extension_data,
@@ -670,6 +752,16 @@ async fn handle_approved_mcp_tool_call(
                             );
                             meta.insert(key.to_owned(), value);
                         }
+                    }
+                    if needs_search_metadata {
+                        apply_mcp_tool_request_meta_entry(
+                            contributors,
+                            &step_context.extension_data,
+                            &mcp_tool,
+                            &mut request_meta,
+                            codex_api::SEARCH_MCP_CONTEXT_KEY,
+                        )
+                        .inspect_err(|_| crate::search_mcp::record_execution_denied(sess))?;
                     }
                     Ok((rewritten_arguments, request_meta))
                 })
@@ -954,13 +1046,8 @@ async fn maybe_request_codex_apps_auth_elicitation(
         return result;
     }
 
-    match approval_policy {
-        AskForApproval::Never => return result,
-        AskForApproval::Granular(granular_config) if !granular_config.allows_mcp_elicitations() => {
-            return result;
-        }
-        AskForApproval::OnRequest | AskForApproval::UnlessTrusted | AskForApproval::Granular(_) => {
-        }
+    if !allows_mcp_elicitation(approval_policy) {
+        return result;
     }
 
     let connector_id = metadata.and_then(|metadata| metadata.connector_id.as_deref());
@@ -1155,42 +1242,18 @@ fn truncate_mcp_tool_result_for_event(
     }
 }
 
-async fn notify_mcp_tool_call_started(
+pub(crate) async fn notify_mcp_tool_call_started(
     sess: &Session,
     turn_context: &TurnContext,
     call_id: &str,
     invocation: McpInvocation,
     item_metadata: McpToolCallItemMetadata,
 ) {
-    let McpInvocation {
-        server,
-        environment_id,
-        tool,
-        arguments,
-    } = invocation;
-    let item = TurnItem::McpToolCall(McpToolCallItem {
-        id: call_id.to_string(),
-        server,
-        environment_id,
-        tool,
-        arguments: arguments.unwrap_or(JsonValue::Null),
-        connector_id: item_metadata.connector_id,
-        mcp_app_resource_uri: item_metadata.mcp_app_resource_uri,
-        mcp_app_ui: item_metadata.mcp_app_ui,
-        link_id: item_metadata.link_id,
-        app_name: item_metadata.app_name,
-        action_name: item_metadata.action_name,
-        plugin_id: item_metadata.plugin_id,
-        read_only_hint: item_metadata.read_only_hint,
-        status: McpToolCallStatus::InProgress,
-        result: None,
-        error: None,
-        duration: None,
-    });
+    let item = TurnItem::McpToolCall(item_metadata.into_item(call_id, invocation));
     sess.emit_turn_item_started(turn_context, &item).await;
 }
 
-async fn notify_mcp_tool_call_completed(
+pub(crate) async fn notify_mcp_tool_call_completed(
     sess: &Session,
     turn_context: &TurnContext,
     call_id: &str,
@@ -1210,30 +1273,12 @@ async fn notify_mcp_tool_call_completed(
             Some(McpToolCallError { message }),
         ),
     };
-    let McpInvocation {
-        server,
-        environment_id,
-        tool,
-        arguments,
-    } = invocation;
     let item = TurnItem::McpToolCall(McpToolCallItem {
-        id: call_id.to_string(),
-        server,
-        environment_id,
-        tool,
-        arguments: arguments.unwrap_or(JsonValue::Null),
-        connector_id: item_metadata.connector_id,
-        mcp_app_resource_uri: item_metadata.mcp_app_resource_uri,
-        mcp_app_ui: item_metadata.mcp_app_ui,
-        link_id: item_metadata.link_id,
-        app_name: item_metadata.app_name,
-        action_name: item_metadata.action_name,
-        plugin_id: item_metadata.plugin_id,
-        read_only_hint: item_metadata.read_only_hint,
         status,
         result,
         error,
         duration: Some(duration),
+        ..item_metadata.into_item(call_id, invocation)
     });
     sess.emit_turn_item_completed(turn_context, item).await;
 }
@@ -1306,33 +1351,67 @@ fn mcp_tool_call_auth_elicitation_type(
     .then_some(ElicitationType::AuthOrLink)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct McpToolApprovalPolicy {
+    conversation_store: Option<Arc<dyn McpToolApprovalStore>>,
     mode: AppToolApproval,
     allow_persistent: bool,
+    encrypted_call: Option<crate::guardian::EncryptedMcpCall>,
 }
 
 enum McpToolApprovalApplication {
     NotRequired,
     Apply {
         decision: ReviewDecision,
+        grant: Option<Box<McpToolApprovalKey>>,
         policy: McpToolApprovalPolicy,
     },
 }
 
+impl McpToolApprovalApplication {
+    fn validate_grant(&self, sess: &Session, turn: &TurnContext) -> anyhow::Result<()> {
+        let Self::Apply {
+            grant: Some(key),
+            policy,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+
+        anyhow::ensure!(
+            policy
+                .current_store(sess, turn)?
+                .contains(sess.thread_id(), key),
+            "conversation MCP approval is no longer valid"
+        );
+        Ok(())
+    }
+}
+
 impl McpToolApprovalPolicy {
-    fn for_server(mode: AppToolApproval) -> Self {
-        Self {
-            mode,
-            allow_persistent: true,
-        }
+    fn review_context(&self, step_context: &Arc<StepContext>) -> GuardianReviewContext {
+        let mut context = GuardianReviewContext::from(step_context);
+        context.encrypted_mcp_call = self.encrypted_call.clone();
+        context
     }
 
-    fn for_selected_plugin(mode: AppToolApproval) -> Self {
-        Self {
-            mode,
-            allow_persistent: false,
-        }
+    fn current_store(
+        &self,
+        sess: &Session,
+        turn: &TurnContext,
+    ) -> anyhow::Result<&dyn McpToolApprovalStore> {
+        let store = self.conversation_store.as_ref().filter(|original| {
+            !turn.strict_auto_review_enabled()
+                && sess
+                    .services
+                    .thread_extension_data
+                    .get::<Arc<dyn McpToolApprovalStore>>()
+                    .is_some_and(|current| Arc::ptr_eq(*original, current.as_ref()))
+        });
+        store
+            .map(Arc::as_ref)
+            .ok_or_else(|| anyhow::anyhow!("conversation MCP approval scope changed"))
     }
 }
 
@@ -1353,8 +1432,18 @@ pub(crate) struct McpToolApprovalMetadata {
     openai_file_input_optional_fields: Option<HashMap<String, Vec<String>>>,
 }
 
+impl McpToolApprovalMetadata {
+    fn apps_resource_uri(&self) -> Option<&str> {
+        self.codex_apps_meta
+            .as_ref()?
+            .get(MCP_TOOL_RESOURCE_URI_META_KEY)?
+            .as_str()
+    }
+}
+
 pub(crate) struct McpToolApprovalContext {
     pub(crate) invocation: Option<McpInvocation>,
+    pub(crate) invocation_trace: Option<codex_otel::SpanLink>,
     pub(crate) metadata: McpToolApprovalMetadata,
     pub(crate) review_context: GuardianReviewContext,
     pub(crate) requested_reviewer: ApprovalsReviewer,
@@ -1391,6 +1480,12 @@ impl Session {
             invocation: (invocation.server == CODEX_APPS_MCP_SERVER_NAME
                 || is_node_repl_backed_server(&invocation.server))
             .then(|| invocation.clone()),
+            invocation_trace: is_node_repl_backed_connector(
+                &invocation.server,
+                metadata.connector_id.as_deref(),
+            )
+            .then(|| codex_otel::SpanLink::capture(&Span::current()))
+            .flatten(),
             metadata,
             review_context,
             requested_reviewer,
@@ -1510,6 +1605,65 @@ fn build_mcp_tool_call_request_meta(
     (!request_meta.is_empty()).then_some(serde_json::Value::Object(request_meta))
 }
 
+/// Updates only the selected entry, keeping both layers in the format consumed by MCP servers.
+fn apply_mcp_tool_request_meta_entry(
+    contributors: &[Arc<dyn ToolLifecycleContributor>],
+    step_store: &ExtensionData,
+    mcp_tool: &McpToolContext,
+    request_meta: &mut Option<JsonValue>,
+    key: &str,
+) -> anyhow::Result<()> {
+    let meta = request_meta
+        .as_mut()
+        .and_then(JsonValue::as_object_mut)
+        .context("Missing MCP request metadata")?;
+    let outer_entry = meta.remove(key);
+    let turn = meta
+        .get_mut(crate::X_CODEX_TURN_METADATA_HEADER)
+        .and_then(JsonValue::as_object_mut)
+        .context("Missing MCP turn metadata")?;
+    let mut request = decode_mcp_metadata_object(turn.get("mcp_request_meta"))?;
+    anyhow::ensure!(
+        outer_entry.is_none() || !request.contains_key(key),
+        "Ambiguous MCP request metadata entry {key}"
+    );
+    let incoming = decode_mcp_metadata_object(request.get(key).or(outer_entry.as_ref()))?;
+    let mut entry = None;
+    for contributor in contributors {
+        if let Some(value) = contributor
+            .mcp_tool_request_meta_entry(step_store, mcp_tool, key, &incoming)
+            .map_err(anyhow::Error::msg)?
+        {
+            anyhow::ensure!(
+                entry.is_none(),
+                "Duplicate MCP metadata contribution for {key}"
+            );
+            entry = Some(value);
+        }
+    }
+    let entry = entry.with_context(|| format!("Missing MCP metadata contribution for {key}"))?;
+    request.insert(
+        key.into(),
+        JsonValue::String(serde_json::to_string(&entry)?),
+    );
+    turn.insert(
+        "mcp_request_meta".into(),
+        JsonValue::String(serde_json::to_string(&request)?),
+    );
+    Ok(())
+}
+
+fn decode_mcp_metadata_object(
+    value: Option<&JsonValue>,
+) -> anyhow::Result<serde_json::Map<String, JsonValue>> {
+    match value {
+        None => Ok(serde_json::Map::new()),
+        Some(JsonValue::Object(map)) => Ok(map.clone()),
+        Some(JsonValue::String(encoded)) => Ok(serde_json::from_str(encoded)?),
+        _ => anyhow::bail!("Invalid MCP request metadata object"),
+    }
+}
+
 /// Builds confirmation-policy metadata for eligible actor MCP calls.
 ///
 /// Policies follow the issuing step's model snapshot, including across approval
@@ -1584,6 +1738,7 @@ fn with_mcp_tool_call_ids_meta(
 struct McpToolApprovalPromptOptions {
     allow_session_remember: bool,
     allow_persistent_approval: bool,
+    allow_conversation_grant: bool,
 }
 
 struct McpToolApprovalElicitationRequest<'a> {
@@ -1603,13 +1758,30 @@ pub(crate) const MCP_TOOL_APPROVAL_ACCEPT_FOR_SESSION: &str = "Allow for this se
 const MCP_TOOL_APPROVAL_ACCEPT_AND_REMEMBER: &str = "Allow and don't ask me again";
 const MCP_TOOL_APPROVAL_CANCEL: &str = "Cancel";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct McpToolApprovalKey {
+/// Exact registration, plugin, connector, account link and tool selected by Core.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct McpToolApprovalKey {
     server: McpServerKey,
     plugin_id: Option<String>,
     connector_id: Option<String>,
     link_id: Option<String>,
     tool_name: String,
+}
+
+/// A host opts in by attaching an `Arc<dyn McpToolApprovalStore>` to a persistent thread.
+/// Bind each instance to one authenticated workspace member. Check that member and the
+/// supplied logical thread on every lookup and save, including after credential refresh.
+/// Only private host state may supply grants, including after a cold resume.
+pub trait McpToolApprovalStore: Send + Sync {
+    /// Check the current principal and exact key without blocking, including at handoff.
+    fn contains(&self, thread_id: ThreadId, key: &McpToolApprovalKey) -> bool;
+
+    /// Atomically add a single grant. Publish it to `contains` only after durable acknowledgement.
+    fn save<'a>(
+        &'a self,
+        thread_id: ThreadId,
+        key: &'a McpToolApprovalKey,
+    ) -> BoxFuture<'a, anyhow::Result<()>>;
 }
 
 fn mcp_tool_approval_prompt_options(
@@ -1620,11 +1792,13 @@ fn mcp_tool_approval_prompt_options(
     McpToolApprovalPromptOptions {
         allow_session_remember,
         allow_persistent_approval: tool_call_mcp_elicitation_enabled && allow_persistent_approval,
+        allow_conversation_grant: false,
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct McpToolApproval {
+    grant: Option<Box<McpToolApprovalKey>>,
     decision: ReviewDecision,
     source: Option<ApprovalResolutionSource>,
     cancellation_reason: Option<McpApprovalCancellationReason>,
@@ -1634,6 +1808,7 @@ enum McpToolApprovalRequirement {
     NotRequired,
     Remembered,
     Required {
+        grant: Option<Box<McpToolApprovalKey>>,
         action: Box<ApprovalAction>,
         strict_auto_review: bool,
     },
@@ -1651,11 +1826,24 @@ async fn prepare_mcp_tool_approval(
     permission_source: McpPermissionSource<'_>,
     environment_id: &str,
     server_key: &McpServerKey,
-    policy: McpToolApprovalPolicy,
+    policy: &McpToolApprovalPolicy,
     requested_reviewer: ApprovalsReviewer,
 ) -> McpToolApprovalRequirement {
     let turn_context = &step_context.turn;
-    let strict_auto_review = turn_context.strict_auto_review_enabled();
+    let strict_auto_review = turn_context.strict_auto_review_enabled()
+        || (policy.encrypted_call.is_some()
+            && [
+                turn_context.config.config_layer_stack.requirements(),
+                sess.get_config().await.config_layer_stack.requirements(),
+            ]
+            .iter()
+            .any(|requirements| {
+                requirements.auto_review_required_for_model(&step_context.settings.model_info.slug)
+                    || requirements
+                        .approvals_reviewer
+                        .can_set(&ApprovalsReviewer::User)
+                        .is_err()
+            }));
     if !strict_auto_review
         && mcp_permission_prompt_is_auto_approved(
             config.approval_policy.value(),
@@ -1697,6 +1885,14 @@ async fn prepare_mcp_tool_approval(
         metadata.link_id.as_deref(),
         Some((&invocation.tool, metadata.tool_title.as_deref())),
     );
+    // Once routed to Guardian, an encrypted call needs a native verdict.
+    // A hook or manual fallback would only see ciphertext.
+    let requires_guardian_verdict = strict_auto_review
+        || (policy.encrypted_call.is_some()
+            && crate::guardian::routes_approval_policy_to_guardian(
+                config.approval_policy.value(),
+                approvals_reviewer,
+            ));
     let action = ApprovalAction::McpToolCall {
         id: call_id.to_string(),
         environment_id: environment_id.to_owned(),
@@ -1728,9 +1924,18 @@ async fn prepare_mcp_tool_approval(
         allow_persistent_approval: persistent_approval_key.is_some(),
         prompt_permissions: capture_environment_permissions(permission_source),
     };
+    let grant = session_approval_key.filter(|_| {
+        !requires_guardian_verdict
+            && policy.conversation_store.is_some()
+            && turn_context
+                .config
+                .features
+                .enabled(Feature::ToolCallMcpElicitation)
+    });
     McpToolApprovalRequirement::Required {
+        grant: grant.map(Box::new),
         action: Box::new(action),
-        strict_auto_review,
+        strict_auto_review: requires_guardian_verdict,
     }
 }
 
@@ -1751,7 +1956,7 @@ async fn maybe_request_mcp_tool_approval(
     policy: McpToolApprovalPolicy,
     requested_reviewer: ApprovalsReviewer,
 ) -> Option<McpToolApproval> {
-    let (action, strict_auto_review) = match prepare_mcp_tool_approval(
+    let (action, strict_auto_review, grant) = match prepare_mcp_tool_approval(
         sess,
         step_context,
         call_id,
@@ -1762,7 +1967,7 @@ async fn maybe_request_mcp_tool_approval(
         permission_source,
         environment_id,
         server_key,
-        policy,
+        &policy,
         requested_reviewer,
     )
     .await
@@ -1770,19 +1975,21 @@ async fn maybe_request_mcp_tool_approval(
         McpToolApprovalRequirement::NotRequired => return None,
         McpToolApprovalRequirement::Remembered => {
             return Some(McpToolApproval {
+                grant: None,
                 decision: ReviewDecision::Approved,
                 source: None,
                 cancellation_reason: None,
             });
         }
         McpToolApprovalRequirement::Required {
+            grant,
             action,
             strict_auto_review,
-        } => (*action, strict_auto_review),
+        } => (*action, strict_auto_review, grant),
     };
     let approval_context = ApprovalContext {
         exec_requirement: None,
-        review_context: GuardianReviewContext::from(step_context),
+        review_context: policy.review_context(step_context),
         cancellation_token: Some(cancellation_token.clone()),
         call_id: call_id.to_string(),
         tool_name: invocation_tool_name.clone(),
@@ -1791,10 +1998,28 @@ async fn maybe_request_mcp_tool_approval(
         retry_reason: None,
         network_approval_context: None,
     };
+    // The user prompt is polled only after PermissionRequest hooks and reviewer policy.
+    let mut restored = false;
+    let user_prompt = async {
+        if let Some(key) = grant.as_deref()
+            && let Some(store) = policy.conversation_store.as_ref()
+            && store.contains(sess.thread_id(), key)
+        {
+            restored = true;
+            return ApprovalResolution::user(ReviewDecision::Approved);
+        }
+        request_mcp_tool_user_approval(sess, &step_context.turn, call_id, &action, grant.is_some())
+            .await
+    };
     let approval = sess
-        .request_approval(action, approval_context, /*command_approval*/ None)
+        .request_approval_with_user_prompt(&action, &approval_context, user_prompt)
         .await;
     Some(McpToolApproval {
+        grant: grant.filter(|_| {
+            restored
+                || (matches!(approval.result, Ok(ReviewDecision::ApprovedForSession))
+                    && approval.source == Some(ApprovalResolutionSource::User))
+        }),
         decision: match approval.result {
             Ok(decision) => decision,
             Err(ToolError::Rejected(rejection)) => ReviewDecision::denied(rejection),
@@ -1810,6 +2035,7 @@ pub(crate) async fn request_mcp_tool_user_approval(
     turn_context: &TurnContext,
     call_id: &str,
     action: &ApprovalAction,
+    allow_conversation_grant: bool,
 ) -> ApprovalResolution {
     let ApprovalAction::McpToolCall {
         id,
@@ -1848,12 +2074,17 @@ pub(crate) async fn request_mcp_tool_user_approval(
         .config
         .features
         .enabled(Feature::ToolCallMcpElicitation);
-    let prompt_options = mcp_tool_approval_prompt_options(
+    let mut prompt_options = mcp_tool_approval_prompt_options(
         *allow_session_remember,
         *allow_persistent_approval,
         tool_call_mcp_elicitation_enabled,
     );
-    let question_id = format!("{MCP_TOOL_APPROVAL_QUESTION_ID_PREFIX}_{id}");
+    prompt_options.allow_conversation_grant = allow_conversation_grant;
+    let question_id = if allow_conversation_grant {
+        format!("codex-mcp-conversation-grant-{}", uuid::Uuid::new_v4())
+    } else {
+        format!("{MCP_TOOL_APPROVAL_QUESTION_ID_PREFIX}_{id}")
+    };
     let rendered_template = render_mcp_tool_approval_template(
         server,
         connector_id.as_deref(),
@@ -1980,7 +2211,15 @@ pub(crate) async fn request_mcp_tool_user_approval(
             cancellation_reason,
         )
     };
-    let decision = normalize_approval_decision_for_mode(decision, *approval_mode);
+    let mut decision = normalize_approval_decision_for_mode(decision, *approval_mode);
+    // Handle stale "always" replies before selecting a conversation grant. Otherwise
+    // the local cache can remember an approval that the host never received.
+    if decision == ReviewDecision::ApprovedMcpPolicyAmendment
+        && !*allow_persistent_approval
+        && *allow_session_remember
+    {
+        decision = ReviewDecision::ApprovedForSession;
+    }
     if matches!(
         decision,
         ReviewDecision::Denied { .. } | ReviewDecision::TimedOut | ReviewDecision::Abort
@@ -2081,11 +2320,33 @@ pub(crate) fn bundled_app_hook_connector(call: &PreparedMcpCall) -> Option<&str>
     info.connector_id.as_deref()
 }
 
+pub(crate) fn allows_mcp_elicitation(policy: AskForApproval) -> bool {
+    match policy {
+        AskForApproval::Never => false,
+        AskForApproval::Granular(policy) => policy.allows_mcp_elicitations(),
+        AskForApproval::OnRequest | AskForApproval::UnlessTrusted => true,
+    }
+}
+
 fn mcp_tool_approval_policy(
+    sess: &Session,
     call: &PreparedMcpCall,
     metadata: &McpToolApprovalMetadata,
+    encrypted_call: Option<crate::guardian::EncryptedMcpCall>,
 ) -> Option<McpToolApprovalPolicy> {
-    let mode = if call.server_name() == CODEX_APPS_MCP_SERVER_NAME {
+    let encrypted = codex_tools::has_encrypted_arguments(&call.tool_info().tool.input_schema);
+    if encrypted != encrypted_call.is_some()
+        || (encrypted
+            && (!call.is_host_owned_apps()
+                || !codex_connectors::connector_supports_encrypted_arguments(
+                    &call.config().plugins,
+                    metadata.connector_id.as_deref(),
+                )))
+    {
+        return None;
+    }
+    let is_app = call.server_name() == CODEX_APPS_MCP_SERVER_NAME;
+    let mode = if is_app {
         let policy = app_tool_policy(call.config(), metadata, call.tool_info().tool.name.as_ref());
         if !policy.enabled {
             return None;
@@ -2095,21 +2356,43 @@ fn mcp_tool_approval_policy(
         call.tool_approval_mode()
     };
 
-    // Saved config is keyed by a bare server name, so it cannot express this exact owner.
-    Some(
-        if call.is_selected_plugin_server()
-            || call
+    // Keep the approver's store pinned across hooks, the prompt and the MCP handoff.
+    let permits_prompt = allows_mcp_elicitation(call.config().approval_policy.value());
+    let conversation_store = if call.is_host_owned_apps()
+        && mode == AppToolApproval::Auto
+        && permits_prompt
+        && sess.live_thread().is_some()
+        && metadata
+            .connector_id
+            .as_ref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && metadata
+            .link_id
+            .as_ref()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        sess.services
+            .thread_extension_data
+            .get::<Arc<dyn McpToolApprovalStore>>()
+            .map(|store| Arc::clone(store.as_ref()))
+    } else {
+        None
+    };
+    Some(McpToolApprovalPolicy {
+        mode,
+        conversation_store,
+        encrypted_call,
+        // A saved app approval would resolve back to Auto under this host constraint.
+        allow_persistent: !(is_app && call.config().config_layer_stack.app_tool_preapproval_disabled())
+            // A bare server name cannot express the exact owner of a scoped tool.
+            && !call.is_selected_plugin_server()
+            && call
                 .config()
                 .mcp_server_catalog
                 .exposure()
                 .environment_id(call.server_key())
-                .is_some()
-        {
-            McpToolApprovalPolicy::for_selected_plugin(mode)
-        } else {
-            McpToolApprovalPolicy::for_server(mode)
-        },
-    )
+                .is_none(),
+    })
 }
 
 fn app_tool_policy(
@@ -2336,6 +2619,12 @@ fn build_mcp_tool_approval_elicitation_meta(
         MCP_TOOL_APPROVAL_KIND_KEY.to_string(),
         serde_json::Value::String(MCP_TOOL_APPROVAL_KIND_MCP_TOOL_CALL.to_string()),
     );
+    if prompt_options.allow_conversation_grant {
+        meta.insert(
+            CONVERSATION_GRANT_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
     match (
         prompt_options.allow_session_remember,
         prompt_options.allow_persistent_approval,
@@ -2468,6 +2757,34 @@ fn build_mcp_tool_approval_display_params(
     Some(display_params)
 }
 
+/// Decode an accepted MCP tool approval using the question ID from the pending request.
+/// The host must establish that the request is an MCP tool approval before calling this.
+pub fn mcp_tool_approval_decision_for_accept(
+    question_id: &str,
+    content: Option<&serde_json::Value>,
+    meta: Option<&serde_json::Value>,
+) -> ReviewDecision {
+    match meta
+        .and_then(serde_json::Value::as_object)
+        .and_then(|meta| meta.get(MCP_TOOL_APPROVAL_PERSIST_KEY))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(MCP_TOOL_APPROVAL_PERSIST_SESSION) => return ReviewDecision::ApprovedForSession,
+        Some(MCP_TOOL_APPROVAL_PERSIST_ALWAYS) => {
+            return ReviewDecision::ApprovedMcpPolicyAmendment;
+        }
+        _ => {}
+    }
+
+    match parse_mcp_tool_approval_response(
+        request_user_input_response_from_elicitation_content(content),
+        question_id,
+    ) {
+        ReviewDecision::Abort => ReviewDecision::Approved,
+        decision => decision,
+    }
+}
+
 fn parse_mcp_tool_approval_elicitation_response(
     response: Option<ElicitationResponse>,
     question_id: &str,
@@ -2476,31 +2793,11 @@ fn parse_mcp_tool_approval_elicitation_response(
         return ReviewDecision::Abort;
     };
     match response.action {
-        ElicitationAction::Accept => {
-            match response
-                .meta
-                .as_ref()
-                .and_then(serde_json::Value::as_object)
-                .and_then(|meta| meta.get(MCP_TOOL_APPROVAL_PERSIST_KEY))
-                .and_then(serde_json::Value::as_str)
-            {
-                Some(MCP_TOOL_APPROVAL_PERSIST_SESSION) => {
-                    return ReviewDecision::ApprovedForSession;
-                }
-                Some(MCP_TOOL_APPROVAL_PERSIST_ALWAYS) => {
-                    return ReviewDecision::ApprovedMcpPolicyAmendment;
-                }
-                _ => {}
-            }
-
-            match parse_mcp_tool_approval_response(
-                request_user_input_response_from_elicitation_content(response.content),
-                question_id,
-            ) {
-                ReviewDecision::Abort => ReviewDecision::Approved,
-                decision => decision,
-            }
-        }
+        ElicitationAction::Accept => mcp_tool_approval_decision_for_accept(
+            question_id,
+            response.content.as_ref(),
+            response.meta.as_ref(),
+        ),
         ElicitationAction::Decline => ReviewDecision::denied("user rejected MCP tool call"),
         ElicitationAction::Cancel => ReviewDecision::Abort,
         _ => ReviewDecision::Abort,
@@ -2508,7 +2805,7 @@ fn parse_mcp_tool_approval_elicitation_response(
 }
 
 fn request_user_input_response_from_elicitation_content(
-    content: Option<serde_json::Value>,
+    content: Option<&serde_json::Value>,
 ) -> Option<RequestUserInputResponse> {
     let Some(content) = content else {
         return Some(RequestUserInputResponse {

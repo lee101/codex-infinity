@@ -6,6 +6,9 @@ use super::*;
 use crate::bottom_pane::RestrictedInputMode;
 
 impl ChatWidget {
+    pub(crate) const RECONNECT_VIEW_ID: &str = "reconnect";
+    pub(crate) const RECONNECT_DISCARD_VIEW_ID: &str = "reconnect-discard";
+
     pub(crate) fn record_realtime_disconnect_failure(&mut self) {
         if matches!(
             self.realtime_conversation.phase,
@@ -140,7 +143,12 @@ impl ChatWidget {
                 .input_queue
                 .queued_user_messages
                 .iter()
-                .find(|message| matches!(message.delivery, MessageDelivery::Unconfirmed(_)))
+                .find(|message| {
+                    matches!(
+                        message.delivery,
+                        MessageDelivery::Unconfirmed(_) | MessageDelivery::HeldSteer { .. }
+                    )
+                })
         {
             let preview = user_message_preview_text(message, /*history_record*/ None);
             let preview = if preview.trim().is_empty() {
@@ -156,7 +164,20 @@ impl ChatWidget {
         self.update_task_running_state();
     }
 
-    pub(super) fn reconcile_recovered_messages(&mut self, confirmed_message_ids: &[String]) {
+    /// Only submissions in flight need conversion to confirmed or held input.
+    pub(crate) fn reconcile_cloud_input(&mut self, confirmed: &[String]) {
+        if (self.input_queue.user_turn_pending_start || !self.input_queue.pending_steers.is_empty())
+            && let Some(mut input) = self.capture_thread_input_state()
+        {
+            input.reconcile_confirmed_messages(confirmed);
+            input.reconnect_pending = true;
+            self.restore_reconnected_input(Some(input), confirmed);
+        } else {
+            self.reconcile_recovered_messages(confirmed);
+        }
+    }
+
+    pub(crate) fn reconcile_recovered_messages(&mut self, confirmed_message_ids: &[String]) {
         super::user_messages::remove_confirmed_queued_messages(
             &mut self.input_queue.queued_user_messages,
             &mut self.input_queue.queued_user_message_history_records,
@@ -195,6 +216,9 @@ impl ChatWidget {
         }
         self.input_queue.user_turn_pending_start = false;
         self.input_queue.recovered_queue = true;
+        if self.thread_stream_disconnected {
+            self.flush_answer_stream_with_separator();
+        }
         self.update_task_running_state();
         self.refresh_pending_input_preview();
     }
@@ -204,8 +228,18 @@ impl ChatWidget {
         key: KeyEvent,
         activation_key: Option<crate::key_hint::KeyBinding>,
     ) {
+        if key.kind == KeyEventKind::Repeat && self.active_view_is(Self::RECONNECT_DISCARD_VIEW_ID)
+        {
+            return;
+        }
         if crate::key_hint::ctrl(KeyCode::Char('c')).is_press(key) {
             let _ = self.cancel_active_disconnected_view();
+        } else if self.active_view_is(Self::RECONNECT_VIEW_ID)
+            && crate::key_hint::ctrl(KeyCode::Char('r')).is_press(key)
+            && self.bottom_pane.list_keymap().action_for(key).is_none()
+        {
+            self.bottom_pane.dismiss_view_by_id(Self::RECONNECT_VIEW_ID);
+            self.app_event_tx.send(AppEvent::RetryReconnect);
         } else {
             self.bottom_pane
                 .handle_key_event_with_activation_key(key, activation_key);
@@ -235,6 +269,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn cancel_cloud_handoff_input(&mut self) -> CancellationEvent {
+        if self.cloud_submission_freezes_composer() {
+            self.cancel_startup_submission();
+            return CancellationEvent::Handled;
+        }
         // Count buffered terminal input as part of the draft before deciding to quit.
         self.bottom_pane.flush_composer_paste_burst();
         let cancellation = self.bottom_pane.on_ctrl_c();
@@ -256,7 +294,10 @@ impl ChatWidget {
         if self.is_read_only_view() {
             return KeyEventAction::None;
         }
-        if mode == RestrictedInputMode::DraftHandoff {
+        if mode.is_handoff() {
+            if self.cloud_submission_pending() && self.handle_startup_submission_key(key) {
+                return KeyEventAction::None;
+            }
             // Buffered typing also belongs to the draft. Queue the usual quit only when
             // Ctrl+D has no draft or active input surface to edit.
             if Self::is_ctrl_d_press(key)
@@ -277,7 +318,11 @@ impl ChatWidget {
             if !protected && let Some(action) = self.image_paste_key_action(key, context) {
                 return action;
             }
-            self.bottom_pane.handle_restricted_key(key, mode);
+            let allow_submit = mode == RestrictedInputMode::CloudHandoff && !protected;
+            if self.bottom_pane.handle_draft_handoff_key(key, allow_submit) {
+                let draft = self.composer_draft_snapshot();
+                self.confirm_cloud_draft(draft);
+            }
             self.refresh_startup_recovery();
             return KeyEventAction::None;
         }
@@ -332,9 +377,31 @@ impl ChatWidget {
         self.bottom_pane.hide_status_indicator();
         self.set_disconnected_footer(can_retry);
         if can_retry {
-            self.add_error_message(
-                "Automatic reconnect failed. Check the server and press Ctrl+R to retry. Your draft is still editable. Copy it before quitting with Ctrl+C.".into(),
-            );
+            self.show_selection_view(SelectionViewParams {
+                view_id: Some(Self::RECONNECT_VIEW_ID),
+                title: Some("Couldn't reconnect to the app server".into()),
+                subtitle: Some(
+                    "Check that the server is running. Copy unsent work before exiting.".into(),
+                ),
+                allow_input_when_disconnected: true,
+                items: vec![
+                    SelectionItem {
+                        name: "Try again".into(),
+                        actions: vec![Box::new(|tx| tx.send(AppEvent::RetryReconnect))],
+                        dismiss_on_select: true,
+                        ..Default::default()
+                    },
+                    SelectionItem {
+                        name: "Exit".into(),
+                        actions: vec![Box::new(|tx| tx.send(AppEvent::ExitFromReconnect))],
+                        // Keep Ctrl+C in the picker until the confirmation replaces it.
+                        dismiss_on_select: false,
+                        require_explicit_confirmation: true,
+                        ..Default::default()
+                    },
+                ],
+                ..SelectionViewParams::picker()
+            });
             return;
         }
         self.add_error_message(

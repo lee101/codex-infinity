@@ -1,17 +1,17 @@
 //! Lay out paired conversations and handle pointer resizing for both workspace dividers.
 
 use super::App;
-use super::agents_overview::AGENTS_OVERVIEW_VIEW_ID;
-use super::side_companion::SideCompanion;
 use super::sidebar;
 use super::sidebar::PaneFocus;
 use super::sidebar::SidebarContent;
 use super::sidebar::SidebarLayout;
+use super::thread_views::ThreadView;
 use crate::bottom_pane::FooterLayout;
 use crate::bottom_pane::StatusLineFocus;
 use crate::custom_terminal::Frame;
 use crate::legacy_core::config::edit::ConfigEdit;
 use crate::legacy_core::config::edit::ConfigEditsBuilder;
+use crate::local_settings::LocalSettings;
 use crate::render::renderable::Renderable;
 use crate::tui::FrameRequester;
 use crate::tui::Tui;
@@ -28,7 +28,7 @@ use crossterm::event::MouseEventKind::Up;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::widgets::StatefulWidgetRef;
+use ratatui::widgets::WidgetRef;
 use std::time::Duration;
 
 pub(super) const GAP: u16 = 1;
@@ -170,16 +170,12 @@ pub(super) fn pair_layout(
     child: ThreadId,
     [parent, sidebar]: [Rect; 2],
 ) -> Option<SidePaneLayout> {
-    if parent.is_empty()
-        || app
-            .chat_widget
-            .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
-            .is_some()
-    {
+    if parent.is_empty() || app.agents_overview_present() {
         return None;
     }
     let active = app.current_displayed_thread_id()?;
     let owner = app
+        .threads
         .side_threads
         .get(&child)
         .map(|side| side.parent_thread_id)
@@ -194,9 +190,7 @@ pub(super) fn pair_layout(
     } else {
         (parent, sidebar, child)
     };
-    if !app.side_companions.contains_key(&passive_thread) {
-        return None;
-    }
+    app.view_for_thread(passive_thread)?;
     Some(SidePaneLayout {
         focused,
         passive,
@@ -541,14 +535,21 @@ impl SidePaneLayout {
     /// Paint the divider, retained transcript and draft without claiming the terminal cursor.
     pub(super) fn paint_companion(
         &self,
-        companion: &mut SideCompanion,
+        peer: &mut ThreadView,
         frame: &mut Frame<'_>,
-        collapse_turn_details: bool,
+        settings: &LocalSettings,
+        keymap: &crate::keymap::RuntimeKeymap,
         frames: &FrameRequester,
         watch_only: bool,
     ) {
-        companion.flush_answer();
-        let area = self.passive;
+        let area = Rect {
+            width: settings.conversation_width(self.passive.width),
+            ..self.passive
+        };
+        peer.resize_owned_conversation(area.width);
+        peer.sync_owned_transcript(area.width, settings, keymap);
+        let widget = &peer.chat_widget;
+        let view = &mut peer.transcript_view;
         // Keep the live composer's bottom hint row blank on the inactive side.
         let hint_rows = 1;
         let composer_height = if watch_only {
@@ -562,11 +563,7 @@ impl SidePaneLayout {
             hint_rows,
             /*priority_hint_rows*/ hint_rows,
         );
-        let status = companion
-            .display
-            .status_line
-            .as_ref()
-            .filter(|_| !watch_only);
+        let status = widget.status_line_content().filter(|_| !watch_only);
         let wanted_status = status.map_or(0, |status| {
             status.height(footer.status_bounds(area.width, available))
         });
@@ -576,8 +573,8 @@ impl SidePaneLayout {
             height: above.saturating_sub(1),
             ..area
         };
-        if let Some(work) = &companion.display.work {
-            let row = work.row.with_timer(&work.timer);
+        if let Some((indicator, timer)) = widget.side_work() {
+            let row = indicator.with_timer(timer);
             let height = row.desired_height(area.width).min(transcript.height);
             if height > 0 {
                 transcript.height -= height;
@@ -587,18 +584,9 @@ impl SidePaneLayout {
             }
         }
         crate::markdown_render::preferences::with_visible_local_paths(|| {
-            companion.view.render_parked(
-                transcript,
-                frame.buffer,
-                &companion.cells,
-                companion.display.active.as_deref(),
-                &companion.display.auxiliary,
-                collapse_turn_details,
-            );
+            view.render_passive(transcript, frame.buffer, &peer.transcript_cells);
         });
-        frame
-            .image_placements
-            .extend(companion.view.image_placements());
+        frame.image_placements.extend(view.image_placements());
 
         let composer = Rect {
             y: area.y + above,
@@ -615,15 +603,11 @@ impl SidePaneLayout {
             composer.width.saturating_sub(/*rhs*/ 2),
             composer_height - inset,
         );
+        let (prompt, textarea) = widget.side_draft();
         if !text_area.is_empty() {
-            frame.buffer[(composer.x, text_area.y)].set_symbol("›");
-            StatefulWidgetRef::render_ref(
-                &companion.display.draft.as_ref(),
-                text_area,
-                frame.buffer,
-                &mut Default::default(),
-            );
+            frame.buffer[(composer.x, text_area.y)].set_symbol(prompt);
         }
+        WidgetRef::render_ref(&textarea, text_area, frame.buffer);
         if let Some(status) = status {
             status.render(
                 footer.status_area(area),

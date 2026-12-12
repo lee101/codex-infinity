@@ -26,6 +26,9 @@ fn main() -> anyhow::Result<()> {
     arg0_dispatch_or_else(|arg0_paths: Arg0DispatchPaths| async move {
         let top_cli = TopCli::parse();
         let mut inner = top_cli.inner;
+        inner.shared.override_usage =
+            codex_utils_cli::OverrideUsage::capture(&top_cli.config_overrides)
+                .map_err(anyhow::Error::msg)?;
         inner
             .config_overrides
             .raw_overrides
@@ -45,10 +48,7 @@ fn main() -> anyhow::Result<()> {
             ExitReason::UserRequested | ExitReason::TurnInterrupted => false,
         };
 
-        let color_enabled = codex_tui::stdout_supports_color();
-        for line in exit_info.format_exit_messages(color_enabled) {
-            println!("{line}");
-        }
+        exit_info.print_exit_messages();
         if is_fatal {
             std::io::stdout().flush()?;
             std::process::exit(1);

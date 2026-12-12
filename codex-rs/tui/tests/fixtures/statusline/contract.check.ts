@@ -3,6 +3,9 @@ import type {
   ColElement,
   BoxElement,
   BadgeElement,
+  IconElement,
+  ListElement,
+  ListItemElement,
   SpacerElement,
   Color,
   RowElement,
@@ -44,7 +47,7 @@ export function render(state: StatuslineState): UiTree {
   if (children.length === 0) {
     return null;
   }
-  return { type: "row", props: { gap: 1, wrap: "wrap", justify: "between" }, children };
+  return { type: "row", props: { gap: 1, rowGap: 0, wrap: "wrap", justify: "between" }, children };
 }
 
 const indented: UiTree = { type: "text", props: { preserveWhitespace: true }, children: ["  ready"] };
@@ -57,12 +60,13 @@ const emptySpacer: SpacerElement = { ...spacer, children: [] };
 const invalidSpacer: SpacerElement = { ...spacer, children: ["x"] };
 
 const badge: BadgeElement = { type: "badge", children: ["queued"] };
-const passing: BadgeElement = { ...badge, props: { color: "success" }, children: ["passing"] };
+const check: IconElement = { type: "icon", props: { name: "check", inline: true } };
+const passing: BadgeElement = { ...badge, props: { color: "success" }, children: [check, "passing"] };
 // @ts-expect-error Badges accept semantic colors.
 const invalidBadge: BadgeElement = { ...badge, props: { color: "red" } };
 
 const stacked: BoxElement = { type: "box", props: { gap: 1 }, children: [summary, indented] };
-const horizontal: BoxElement = { ...stacked, props: { gap: 0, direction: "row", justify: "end" } };
+const horizontal: BoxElement = { ...stacked, props: { gap: 0, direction: "row", rowGap: 1, justify: "end" } };
 const responsive = (compact: boolean): BoxElement => ({
   ...stacked,
   props: { gap: 1, direction: compact ? "col" : "row" },
@@ -74,6 +78,8 @@ const implicitColumn: BoxElement["props"] = { gap: 1, justify: "end" };
 const invalidResponsive = (compact: boolean): BoxElement["props"] =>
   // @ts-expect-error The column branch cannot carry row-only props.
   ({ gap: 1, direction: compact ? "col" : "row", wrap: "wrap" });
+// @ts-expect-error Only horizontal boxes accept rowGap.
+const invalidColumnGap: BoxElement["props"] = { direction: "col", gap: 1, rowGap: 0 };
 // @ts-expect-error Boxes require a gap in either direction.
 const missingBoxGap: BoxElement = { ...stacked, props: { direction: "col" } };
 
@@ -99,3 +105,8 @@ const missingColGap: ColElement = { type: "col", props: {}, children: [] };
 const invalidColor: Color = "ff00bb";
 
 const groupedPositions: RowElement["props"]["justify"][] = ["center", "end"];
+
+const item: ListItemElement = { type: "list-item", children: ["ci ", passing] };
+const checks: ListElement = { type: "list", props: { marker: "number" }, children: ["build", item] };
+// @ts-expect-error Markers are limited to bullet, number, and none.
+const invalidList: ListElement = { ...checks, props: { marker: "check" } };

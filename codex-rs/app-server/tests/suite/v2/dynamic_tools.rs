@@ -45,6 +45,9 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 use wiremock::MockServer;
 
+#[path = "dynamic_tool_audio_tests.rs"]
+mod audio;
+
 const TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const INLINE_AUDIO_DATA_URL: &str = "data:audio/wav;base64,YXVkaW8=";
 const INVALID_AUDIO_URL_ERROR: &str = "audio URLs must use an inline data URL";
@@ -57,6 +60,61 @@ const REMOTE_IMAGE_URL_ERROR: &str =
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(not(any(target_os = "macos", windows)))]
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn goal_deferral_preserves_client_tool_search() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_once(&server, responses::sse_completed("resp-1")).await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_model("gpt-5.5")
+        .disable_feature(Feature::Collab)
+        .with_extra_config("[features.tool_registry]\nerror_on_tool_collisions = true")
+        .write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                name: "tool_search".into(),
+                description: "Search the client's tools".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
+                defer_loading: false,
+            })]),
+            ..Default::default()
+        })
+        .await?;
+    app.start_turn_and_wait_for_completion(TurnStartParams {
+        thread_id: thread.thread.id,
+        input: vec![V2UserInput::Text {
+            text: "Find a tool.".into(),
+            text_elements: vec![],
+        }],
+        ..Default::default()
+    })
+    .await?;
+    let request = mock.single_request().body_json();
+    let tools = request["tools"].as_array().expect("initial tools");
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["type"] == "function" && tool["name"] == "tool_search")
+    );
+    assert!(
+        responses::namespace_child_tool(&request, "message_user", "request_user_input").is_some()
+    );
+    for name in ["create_goal", "get_goal", "update_goal"] {
+        assert!(
+            responses::namespace_child_tool(&request, "goals", name).is_some(),
+            "missing {name}"
+        );
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn thread_start_normalizes_legacy_dynamic_tools_into_model_request() -> Result<()> {
@@ -198,6 +256,7 @@ async fn thread_start_rejects_hidden_dynamic_tools_without_namespace() -> Result
             "properties": {},
             "additionalProperties": false,
         }),
+        output_schema: None,
         defer_loading: true,
     });
 
@@ -403,12 +462,14 @@ async fn dynamic_tool_call_round_trip_sends_text_content_items_to_model() -> Res
                 name: tool_name.to_string(),
                 description: "Demo dynamic tool".to_string(),
                 input_schema: input_schema.clone(),
+                output_schema: None,
                 defer_loading: false,
             }),
             DynamicToolNamespaceTool::Function(DynamicToolFunctionSpec {
                 name: "lookup_status".to_string(),
                 description: "Look up ticket status".to_string(),
                 input_schema: status_schema.clone(),
+                output_schema: None,
                 defer_loading: false,
             }),
         ],
@@ -627,6 +688,7 @@ async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynami
             "required": ["city"],
             "additionalProperties": false,
         }),
+        output_schema: None,
         defer_loading: false,
     });
 
@@ -750,6 +812,7 @@ text(JSON.stringify(results));
                     "required": ["key"],
                     "additionalProperties": false
                 }),
+                output_schema: None,
                 defer_loading: false,
             })]),
             ..Default::default()

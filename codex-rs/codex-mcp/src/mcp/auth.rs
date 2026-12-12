@@ -319,6 +319,7 @@ async fn compute_auth_status(
             match crate::ema_auth::stored_ema_credentials(
                 registration.idp(),
                 &scope,
+                store_mode,
                 keyring_backend_kind,
             )
             .await?
@@ -368,6 +369,7 @@ async fn compute_auth_status(
             http_headers,
             env_http_headers,
             http_headers_helper,
+            ..
         } => {
             if http_headers_helper.is_some() {
                 // Status inspection must not execute an arbitrary local helper. Existing

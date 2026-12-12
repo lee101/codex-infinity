@@ -40,6 +40,21 @@ impl ChatComposer {
         if !metadata.is_file() {
             return Ok(None);
         }
+        // Dots accept HEIF files without a local decoder. The upload validates their bytes.
+        if self.dot_images
+            && path_buf.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif")
+            })
+        {
+            if metadata.len() > crate::dot::transport::MAX_IMAGE_BYTES {
+                return Err(std::io::Error::other("image exceeds 20 MiB"));
+            }
+            return self
+                .app_event_tx
+                .pasted_images
+                .copy(file, &path_buf)
+                .map(Some);
+        }
         let Ok(image_format) = image::ImageFormat::from_path(&path_buf) else {
             return Ok(None);
         };
@@ -52,17 +67,13 @@ impl ChatComposer {
                 tracing::debug!("image dimensions={}x{}", width, height);
                 let format = pasted_image_format(&path_buf);
                 tracing::debug!("attached image format={}", format.label());
-                let suffix = path_buf
-                    .extension()
-                    .map(|extension| format!(".{}", extension.to_string_lossy()))
-                    .unwrap_or_default();
                 if metadata.len() > crate::clipboard_paste::MAX_PASTED_IMAGE_BYTES {
                     return Err(std::io::Error::other("image exceeds the 1 GiB input limit"));
                 }
                 file.rewind()?;
                 self.app_event_tx
                     .pasted_images
-                    .copy(file, &suffix)
+                    .copy(file, &path_buf)
                     .map(Some)
             }
             Err(err) => {
@@ -119,6 +130,9 @@ impl ChatComposer {
         }
         let mut textarea = TextArea::new();
         textarea.set_text_with_elements(&snapshot.text, &snapshot.text_elements);
+        textarea.literal_slash = snapshot
+            .command_prefix
+            .and_then(|prefix| prefix.literal_slash);
         match pending {
             FlushResult::Typed(ch) if self.draft.textarea.is_vim_replace_mode() => {
                 textarea.set_cursor(snapshot.cursor);
@@ -144,6 +158,9 @@ impl ChatComposer {
             FlushResult::Paste(pasted) => textarea.insert_str_at(snapshot.cursor, &pasted),
             FlushResult::None => {}
         }
+        if let Some(prefix) = &mut snapshot.command_prefix {
+            prefix.literal_slash = textarea.literal_slash;
+        }
         snapshot.text = textarea.text().to_owned();
         snapshot.text_elements = textarea.text_elements();
         snapshot
@@ -152,9 +169,10 @@ impl ChatComposer {
     /// Classify an explicit paste before integrating text shared with the buffered key path.
     pub fn handle_paste(&mut self, pasted: String) -> bool {
         self.flush_pending_paste_burst();
-        if !self.draft.textarea.is_vim_enabled() {
-            self.finish_edit();
+        if self.draft.textarea.keymap_context() == crate::keymap::KeymapContext::VimNormal {
+            self.cancel_vim_count();
         }
+        self.finish_edit();
         self.note_sparkle_paste(&pasted);
         self.apply_paste(pasted)
     }
@@ -207,6 +225,35 @@ impl ChatComposer {
         }
     }
 
+    /// Hold special prefixes until classification, since typing them can replace the prompt
+    /// or a skill separator. A single ordinary character can already be shown on this draw.
+    pub(in crate::bottom_pane) fn prepare_typing_preview(&mut self, now: Instant) -> bool {
+        if self.draft.preview_started.is_some() {
+            return false;
+        }
+        let Some(ch) = self.draft.paste_burst.pending_char() else {
+            return false;
+        };
+        let textarea = &self.draft.textarea;
+        if (!ch.is_ascii_graphic() && ch != ' ')
+            || self.draft.skill_completion_space_for_char(ch).is_some()
+            || (ch == '!' && self.config.shell_commands_enabled && textarea.cursor() == 0)
+            || !textarea.can_preview_insertion()
+        {
+            return false;
+        }
+        self.draft.preview_started = Some(now);
+        true
+    }
+
+    pub(in crate::bottom_pane) fn finish_typing_preview(&mut self, now: Instant) {
+        if let Some(started) = self.draft.preview_started {
+            self.draft
+                .paste_burst
+                .exclude_preview_time(now.duration_since(started));
+        }
+    }
+
     /// Applies any due `PasteBurst` flush at time `now`.
     ///
     /// Converts [`PasteBurst::flush_if_due`] results into concrete textarea mutations.
@@ -218,7 +265,11 @@ impl ChatComposer {
     /// - Input handling via [`ChatComposer::handle_input_basic`], so a due burst does not lag.
     /// - Submission, before deciding whether Enter belongs to an active paste burst.
     pub(super) fn handle_paste_burst_flush(&mut self, now: Instant) -> bool {
-        match self.draft.paste_burst.flush_if_due(now) {
+        let result = self.draft.paste_burst.flush_if_due(now);
+        if self.draft.paste_burst.pending_char().is_none() {
+            self.draft.preview_started = None;
+        }
+        match result {
             FlushResult::Paste(pasted) => {
                 // A trailing Enter may still belong to this unmarked paste.
                 self.apply_paste_with_shell_prefix(pasted, ShellPrefixHandling::Interpret);

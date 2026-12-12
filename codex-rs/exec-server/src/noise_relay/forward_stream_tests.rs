@@ -62,7 +62,7 @@ async fn forwards_opaque_noise_payloads_and_drains_before_closing() -> Result<()
         physical_outgoing_tx,
         closed_stream_tx,
         executor_transport,
-        /*executor_registration*/ None,
+        super::NoiseStreamPeer::default(),
     );
     let (socket, _) = timeout(TEST_TIMEOUT, destination.accept()).await??;
     let mut socket = timeout(TEST_TIMEOUT, accept_async(socket)).await??;
@@ -91,7 +91,7 @@ async fn forwards_opaque_noise_payloads_and_drains_before_closing() -> Result<()
             tokio::select! {
                 biased;
                 Some(encoded) = physical_outgoing_rx.recv() => {
-                    let frame = decode_relay_message_frame(&encoded)?;
+                    let frame = decode_relay_message_frame(&encoded.encoded)?;
                     assert_eq!(frame.stream_id, "stream-1");
                     let data = frame.into_data()?;
                     assert_eq!(data.seq, next_seq);

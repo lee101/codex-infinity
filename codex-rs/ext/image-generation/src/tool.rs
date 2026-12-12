@@ -51,6 +51,7 @@ use codex_tools::default_namespace_description;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_image::PromptImageMode;
 use codex_utils_image::load_for_prompt_bytes;
+use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use schemars::JsonSchema;
 use schemars::r#gen::SchemaSettings;
@@ -82,6 +83,7 @@ pub(crate) struct ImageGenerationTool {
     thread_id: String,
     gif_enabled: bool,
     exposure: ToolExposure,
+    per_environment_context: bool,
 }
 
 impl ImageGenerationTool {
@@ -92,6 +94,7 @@ impl ImageGenerationTool {
         thread_id: String,
         gif_enabled: bool,
         exposure: ToolExposure,
+        per_environment_context: bool,
     ) -> Self {
         Self {
             backend,
@@ -99,13 +102,14 @@ impl ImageGenerationTool {
             thread_id,
             gif_enabled,
             exposure,
+            per_environment_context,
         }
     }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ImagegenArgs {
+struct ImagegenArgs<P = LegacyAppPathString> {
     prompt: String,
     /// Set this to create a simple looping GIF with 2–16 frames. Use {} for defaults.
     gif: Option<GifOptions>,
@@ -113,9 +117,35 @@ struct ImagegenArgs {
     #[serde(default)]
     transparent_background: bool,
     #[schemars(length(max = 5))]
-    referenced_image_paths: Option<Vec<AbsolutePathBuf>>,
+    referenced_image_paths: Option<Vec<P>>,
     #[schemars(range(min = 1, max = 5))]
     num_last_images_to_include: Option<usize>,
+}
+
+impl<P: serde::de::DeserializeOwned> ImagegenArgs<P> {
+    fn parse(arguments: &str) -> Result<Self, FunctionCallError> {
+        let args: Self = serde_json::from_str(arguments)
+            .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
+        if args
+            .referenced_image_paths
+            .as_ref()
+            .is_some_and(|paths| paths.len() > MAX_EDIT_IMAGES)
+        {
+            return Err(FunctionCallError::RespondToModel(format!(
+                "`referenced_image_paths` must contain at most {MAX_EDIT_IMAGES} paths"
+            )));
+        }
+        Ok(args)
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct QualifiedImagePath {
+    /// ID from <environment_context>. Required when more than one environment is attached.
+    environment_id: Option<String>,
+    /// Absolute path to the image on that environment.
+    path: LegacyAppPathString,
 }
 
 fn legacy_end_event(item: &ImageGenerationItem) -> EventMsg {
@@ -148,7 +178,33 @@ impl ToolExecutor for ImageGenerationTool {
 
     /// Advertises a rewritten prompt, background choice, and optional edit references.
     fn spec(&self) -> ToolSpec {
-        imagegen_tool_spec(self.gif_enabled)
+        imagegen_tool_spec(self.gif_enabled, self.per_environment_context)
+    }
+
+    // TODO(sayan): Allow choosing an environment for workspace saves.
+    fn uses_only_default_environment(&self) -> bool {
+        true
+    }
+
+    fn environment_arguments(
+        &self,
+        payload: &ToolPayload,
+    ) -> Result<Vec<(&'static str, Option<String>)>, FunctionCallError> {
+        if !self.per_environment_context {
+            return Ok(Vec::new());
+        }
+        let ToolPayload::Function { arguments } = payload else {
+            return Err(FunctionCallError::Fatal(
+                "expected imagegen arguments".into(),
+            ));
+        };
+        let args = ImagegenArgs::<QualifiedImagePath>::parse(arguments)?;
+        Ok(args
+            .referenced_image_paths
+            .into_iter()
+            .flatten()
+            .map(|image| ("referenced_image_paths", image.environment_id))
+            .collect())
     }
 
     fn exposure(&self) -> ToolExposure {
@@ -166,7 +222,21 @@ impl ImageGenerationTool {
         &self,
         call: ToolCall<'_>,
     ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
-        let args = parse_args(&call)?;
+        let args = if self.per_environment_context {
+            let args = ImagegenArgs::<QualifiedImagePath>::parse(call.function_arguments()?)?;
+            // Core resolves one filesystem per image, in input order.
+            ImagegenArgs {
+                prompt: args.prompt,
+                gif: args.gif,
+                transparent_background: args.transparent_background,
+                num_last_images_to_include: args.num_last_images_to_include,
+                referenced_image_paths: args
+                    .referenced_image_paths
+                    .map(|images| images.into_iter().map(|image| image.path).collect()),
+            }
+        } else {
+            ImagegenArgs::parse(call.function_arguments()?)?
+        };
         if args.gif.is_some() && !self.gif_enabled {
             return Err(FunctionCallError::RespondToModel(
                 "GIF output is unavailable in this session.".to_string(),
@@ -259,13 +329,10 @@ impl ImageGenerationTool {
             }
         };
         let result = data.b64_json;
-        // TODO(anp): Migrate image tool path arguments and saved-path events to PathUri so image
-        // operations can use the primary environment even when its paths are foreign to the host.
+        // TODO(anp): Support workspace saves when the environment uses foreign paths.
         let saved_path = save_image_generation_result(
             self.save_root.as_ref(),
-            call.environments
-                .iter()
-                .find(|environment| environment.cwd.to_abs_path().is_ok()),
+            call.environments.first().filter(|env| env.is_default),
             &self.thread_id,
             &call.call_id,
             &result,
@@ -520,11 +587,6 @@ async fn request_for_call_args(
         ImageBackground::Opaque
     };
     let paths = args.referenced_image_paths.as_deref().unwrap_or_default();
-    if paths.len() > MAX_EDIT_IMAGES {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "`referenced_image_paths` must contain at most {MAX_EDIT_IMAGES} paths"
-        )));
-    }
     let mut input_images = Vec::with_capacity(paths.len());
     let images = match (paths.is_empty(), args.num_last_images_to_include) {
         (true, None) => {
@@ -542,16 +604,19 @@ async fn request_for_call_args(
             });
         }
         (false, None) => {
-            let Some(environment) = environments
-                .iter()
-                .find(|environment| environment.cwd.to_abs_path().is_ok())
-            else {
-                return Err(FunctionCallError::RespondToModel(
-                    "referenced image paths are unavailable in this session".to_string(),
-                ));
-            };
             let mut images = Vec::with_capacity(paths.len());
-            for path in paths {
+            for (index, path) in paths.iter().enumerate() {
+                // Core supplies the default computer or one per named image, in input order.
+                let environment = match environments {
+                    [only] => Some(only),
+                    targets => targets.get(index),
+                };
+                let Some(environment) = environment else {
+                    return Err(FunctionCallError::RespondToModel(
+                        "referenced image paths are unavailable. Select a ready environment."
+                            .into(),
+                    ));
+                };
                 let input = load_input_image(path, environment).await?;
                 images.push(input.image);
                 input_images.push(input.identity);
@@ -666,26 +731,25 @@ fn output_images(output: &FunctionCallOutputPayload) -> impl Iterator<Item = &Im
 }
 
 async fn load_input_image(
-    path: &AbsolutePathBuf,
+    path: &LegacyAppPathString,
     environment: &ToolEnvironment<'_>,
 ) -> Result<LoadedInputImage, FunctionCallError> {
-    let path_uri = PathUri::from_abs_path(path);
+    let path_uri = environment.resolve_absolute_path(path)?;
     let bytes = environment
         .fs()
         .read_file(&path_uri, Default::default())
         .await
-        .map_err(|error| {
+        .map_err(|_| {
             FunctionCallError::RespondToModel(format!(
-                "unable to read referenced image at `{}`: {error}",
-                path.display()
+                "unable to read referenced image at `{path}`: check that the file exists and the selected environment has read access"
             ))
         })?;
     let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    // The decoder uses this name for errors; the bytes came from the selected computer.
     let image = load_for_prompt_bytes(path.as_path(), bytes, PromptImageMode::Original).map_err(
         |error| {
             FunctionCallError::RespondToModel(format!(
-                "unable to process referenced image at `{}`: {error}",
-                path.display()
+                "unable to process referenced image at `{path}`: {error}"
             ))
         },
     )?;
@@ -694,26 +758,23 @@ async fn load_input_image(
             image_url: image.into_data_url(),
         },
         identity: ImageGenerationInputImage {
-            path: path.clone(),
+            path: path_uri.into(),
             sha256,
         },
     })
 }
 
-/// Parses the strict model-facing arguments for an image-generation call.
-fn parse_args(call: &ToolCall<'_>) -> Result<ImagegenArgs, FunctionCallError> {
-    serde_json::from_str(call.function_arguments()?)
-        .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))
-}
-
 /// Builds the namespace function schema exposed to the model.
-fn imagegen_tool_spec(gif_enabled: bool) -> ToolSpec {
-    let mut schema_value = serde_json::to_value(
-        SchemaSettings::draft2019_09()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<ImagegenArgs>(),
-    )
+fn imagegen_tool_spec(gif_enabled: bool, per_environment_context: bool) -> ToolSpec {
+    let generator = SchemaSettings::draft2019_09()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator();
+    let mut schema_value = serde_json::to_value(if per_environment_context {
+        generator.into_root_schema_for::<ImagegenArgs<QualifiedImagePath>>()
+    } else {
+        // Preserve the original model-facing path schema, not host-native parsing.
+        generator.into_root_schema_for::<ImagegenArgs<AbsolutePathBuf>>()
+    })
     .unwrap_or_else(|err| panic!("imagegen schema should serialize: {err}"));
     let Value::Object(ref mut schema) = schema_value else {
         unreachable!("imagegen root schema must be an object");

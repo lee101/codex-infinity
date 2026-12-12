@@ -6,7 +6,9 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use pretty_assertions::assert_eq;
 
-fn thread_settings_for_test(
+const SAFETY_BUFFERING_HEADER_TEXT: &str = "Giving this request a little extra thought";
+
+pub(super) fn thread_settings_for_test(
     model: &str,
     thread_id: ThreadId,
 ) -> codex_app_server_protocol::ThreadSettingsUpdatedNotification {
@@ -59,7 +61,7 @@ pub(super) fn configured_thread_session(
                 roots: vec![test_path_buf("/tmp/thread-settings").abs().into()],
             },
         )),
-        primary_environment_cwd: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -123,16 +125,10 @@ async fn permission_status_follows_the_displayed_thread() {
     let (mut chat, _rx, _ops) = make_chatwidget_manual(Some("gpt-5.2")).await;
     chat.local_settings.tui.status_line = Some(vec!["permissions".into(), "approval-mode".into()]);
     let rendered = |chat: &mut ChatWidget| {
-        chat.add_status_output(
-            /*refreshing_rate_limits*/ false, /*request_id*/ None,
-        );
-        let card = chat
-            .transcript
-            .last_status_copy_targets
-            .as_ref()
-            .unwrap()
-            .handle
-            .copy_text();
+        chat.show_status(/*quota_request*/ None);
+        chat.handle_key_event(KeyCode::Right.into());
+        let card = render_bottom_popup(chat, /*width*/ 120);
+        chat.handle_key_event(KeyCode::Esc.into());
         let permissions = card
             .lines()
             .find_map(|line| line.split_once("Permissions:"))
@@ -188,15 +184,10 @@ async fn session_and_settings_sync_server_provider_id() {
     chat.refresh_status_line();
     assert_eq!(status_line_text(&chat), None);
     let status = |chat: &mut ChatWidget| {
-        chat.add_status_output(
-            /*refreshing_rate_limits*/ false, /*request_id*/ None,
-        );
-        chat.transcript
-            .last_status_copy_targets
-            .as_ref()
-            .expect("status")
-            .handle
-            .copy_text()
+        chat.show_status(/*quota_request*/ None);
+        let report = chat.active_status.upgrade().expect("status").copy_text();
+        chat.handle_key_event(KeyCode::Esc.into());
+        report
     };
     assert!(!status(&mut chat).contains("Model provider:"));
 
@@ -281,18 +272,20 @@ async fn session_and_settings_sync_server_provider_id() {
 fn start_safety_buffering_test_turn(
     chat: &mut ChatWidget,
     op_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Op>,
-) -> (ThreadId, &'static str) {
+) -> (ThreadId, &'static str, Op) {
     let thread_id = ThreadId::new();
     let turn_id = "turn-safety-buffering";
     chat.thread_id = Some(thread_id);
     chat.submit_user_message(UserMessage::from("Explain the request"));
     let turn = next_submit_op(op_rx);
     assert_matches!(&turn, Op::UserTurn { .. });
+    chat.record_safety_buffering_turn(turn_id.to_string(), &turn);
     chat.handle_server_notification(
         ServerNotification::TurnStarted(TurnStartedNotification {
             thread_id: thread_id.to_string(),
             turn: AppServerTurn {
                 id: turn_id.to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -305,13 +298,13 @@ fn start_safety_buffering_test_turn(
         }),
         /*replay_kind*/ None,
     );
-    (thread_id, turn_id)
+    (thread_id, turn_id, turn)
 }
 
 fn safety_buffering_notification(
     thread_id: ThreadId,
     turn_id: &str,
-    show_buffering_ui: bool,
+    faster_model: Option<&str>,
 ) -> ModelSafetyBufferingUpdatedNotification {
     ModelSafetyBufferingUpdatedNotification {
         thread_id: thread_id.to_string(),
@@ -319,80 +312,367 @@ fn safety_buffering_notification(
         model: "current-model".to_string(),
         use_cases: Vec::new(),
         reasons: Vec::new(),
-        show_buffering_ui,
-        faster_model: Some("faster-model".to_string()),
+        show_buffering_ui: true,
+        faster_model: faster_model.map(str::to_string),
+    }
+}
+
+fn open_safety_buffering_retry_confirmation(
+    chat: &mut ChatWidget,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) {
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    loop {
+        match rx.try_recv() {
+            Ok(AppEvent::ConfirmSafetyBufferedRetry {
+                thread_id,
+                turn_id,
+                model,
+                turn,
+                prompt,
+            }) => {
+                chat.confirm_safety_buffered_retry(thread_id, turn_id, model, turn, prompt);
+                break;
+            }
+            Ok(AppEvent::RetrySafetyBufferedTurn { .. }) => {
+                panic!("retry must wait for confirmation");
+            }
+            Ok(_) => continue,
+            Err(err) => panic!("expected safety-buffering confirmation event: {err}"),
+        }
+    }
+    assert!(chat.turn_lifecycle.agent_turn_running);
+    assert!(render_bottom_popup(chat, /*width*/ 80).contains("Stop this attempt and retry?"));
+}
+
+#[tokio::test]
+async fn safety_buffering_offers_one_retry_with_app_wording() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let mut preset = get_available_model(&chat, "gpt-5.5");
+    preset.model = "faster-model".to_string();
+    preset.display_name = "Faster Model".to_string();
+    set_test_model_catalog(&mut chat, vec![preset]);
+    let (thread_id, turn_id, _) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
+
+    let notification = safety_buffering_notification(thread_id, turn_id, Some("faster-model"));
+    chat.handle_server_notification(
+        ServerNotification::ModelSafetyBufferingUpdated(notification.clone()),
+        /*replay_kind*/ None,
+    );
+    chat.handle_server_notification(
+        ServerNotification::ModelSafetyBufferingUpdated(notification),
+        /*replay_kind*/ None,
+    );
+
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    assert_chatwidget_snapshot!("safety_buffering_retry_prompt", popup);
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    chat.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let opened_url = loop {
+        match rx.try_recv() {
+            Ok(AppEvent::OpenUrlInBrowser { url }) => break url,
+            Ok(_) => continue,
+            Err(err) => panic!("expected learn-more URL event: {err}"),
+        }
+    };
+    assert_eq!(opened_url, "https://help.openai.com/en/articles/20001326");
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains(SAFETY_BUFFERING_HEADER_TEXT));
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    open_safety_buffering_retry_confirmation(&mut chat, &mut rx);
+    // The modal covers the Working label but leaves its blinking indicator visible.
+    let confirmation = |width| {
+        let popup = render_bottom_popup(&chat, width);
+        match popup.strip_prefix('◦') {
+            Some(rest) => format!("•{rest}"),
+            None => popup,
+        }
+    };
+    assert_chatwidget_snapshot!(
+        "safety_buffering_retry_confirmation",
+        confirmation(/*width*/ 80)
+    );
+    assert_chatwidget_snapshot!(
+        "safety_buffering_retry_confirmation_narrow",
+        confirmation(/*width*/ 40)
+    );
+    assert!(op_rx.try_recv().is_err());
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AppEvent::RetrySafetyBufferedTurn { .. }));
+    }
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (event_thread_id, event_turn_id, model, turn, prompt) = loop {
+        match rx.try_recv() {
+            Ok(AppEvent::RetrySafetyBufferedTurn {
+                thread_id,
+                turn_id,
+                model,
+                turn,
+                prompt,
+            }) => break (thread_id, turn_id, model, turn, prompt),
+            Ok(_) => continue,
+            Err(err) => panic!("expected safety-buffering retry event: {err}"),
+        }
+    };
+    assert_eq!(event_thread_id, thread_id);
+    assert_eq!(event_turn_id, turn_id);
+    assert_eq!(model, "faster-model");
+    assert_matches!(turn, Op::UserTurn { .. });
+    assert_eq!(prompt, UserMessage::from("Explain the request"));
+    assert!(
+        !render_bottom_popup(&chat, /*width*/ 80)
+            .contains("Press enter to confirm or esc to go back")
+    );
+}
+
+#[tokio::test]
+async fn safety_buffering_retry_confirmation_can_keep_waiting() {
+    for key in [KeyCode::Enter, KeyCode::Esc] {
+        let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+        let (thread_id, turn_id, _) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
+        chat.handle_server_notification(
+            ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
+                thread_id,
+                turn_id,
+                Some("faster-model"),
+            )),
+            /*replay_kind*/ None,
+        );
+        open_safety_buffering_retry_confirmation(&mut chat, &mut rx);
+
+        chat.handle_key_event(KeyEvent::new(key, KeyModifiers::NONE));
+
+        assert!(!render_bottom_popup(&chat, /*width*/ 80).contains("Stop this attempt and retry?"));
+        assert!(chat.can_retry_safety_buffered_turn(turn_id));
+        assert!(op_rx.try_recv().is_err());
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, AppEvent::RetrySafetyBufferedTurn { .. }));
+        }
     }
 }
 
 #[tokio::test]
-async fn safety_buffering_does_not_show_interstitial_ui() {
+async fn safety_buffering_retry_confirmation_closes_when_turn_completes() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (thread_id, turn_id, turn) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
+    chat.handle_server_notification(
+        ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
+            thread_id,
+            turn_id,
+            Some("faster-model"),
+        )),
+        /*replay_kind*/ None,
+    );
+    open_safety_buffering_retry_confirmation(&mut chat, &mut rx);
+
+    handle_turn_completed(&mut chat, turn_id, /*duration_ms*/ None);
+    // A queued request to open the confirmation must not reopen it after completion.
+    chat.confirm_safety_buffered_retry(
+        thread_id,
+        turn_id.to_string(),
+        "faster-model".to_string(),
+        turn,
+        UserMessage::from("Explain the request"),
+    );
+
+    assert!(!render_bottom_popup(&chat, /*width*/ 80).contains("Stop this attempt and retry?"));
+    assert!(!chat.can_retry_safety_buffered_turn(turn_id));
+}
+
+#[tokio::test]
+async fn safety_buffering_retry_does_not_enable_daybreak() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    let (thread_id, turn_id) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
+    set_chatgpt_auth(&mut chat);
+    chat.set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
+    let mut faster = get_available_model(&chat, "gpt-5.5");
+    faster.model = "red-only".into();
+    faster.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
+        daybreak_availability: Default::default(),
+        cyber: vec![codex_protocol::turn_input::CyberAccessProgram::DaybreakRed],
+    });
+    set_test_model_catalog(&mut chat, vec![faster]);
+    let (thread_id, turn_id, turn) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
+    let notification = safety_buffering_notification(thread_id, turn_id, Some("red-only"));
+    for enabled in [false, true, false] {
+        chat.set_daybreak_enabled(enabled);
+        chat.handle_server_notification(
+            ServerNotification::ModelSafetyBufferingUpdated(notification.clone()),
+            /*replay_kind*/ None,
+        );
+        let popup = render_bottom_popup(&chat, /*width*/ 80);
+        assert!(popup.contains(SAFETY_BUFFERING_HEADER_TEXT));
+        assert_eq!(popup.contains("Retry with a faster model"), enabled);
+    }
+
+    // A confirmation queued while On must not survive the switch back to Off.
+    chat.confirm_safety_buffered_retry(
+        thread_id,
+        turn_id.into(),
+        "red-only".into(),
+        turn,
+        UserMessage::from("Explain the request"),
+    );
+    assert!(!render_bottom_popup(&chat, /*width*/ 80).contains("Stop this attempt and retry?"));
+}
+
+#[tokio::test]
+async fn safety_buffering_does_not_offer_retry_in_side_conversation() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.set_side_conversation_active(/*active*/ true);
+    let (thread_id, turn_id, _) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
 
     chat.handle_server_notification(
         ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
-            thread_id, turn_id, /*show_buffering_ui*/ true,
+            thread_id,
+            turn_id,
+            Some("faster-model"),
         )),
         /*replay_kind*/ None,
     );
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
-    assert!(!popup.contains("Our systems are thinking"));
-    assert!(!popup.contains("Retry with a faster model"));
-    assert!(!popup.contains("Keep waiting"));
-    assert!(!popup.contains("Learn more"));
-    assert!(!popup.contains("Press enter to confirm or esc to go back"));
-    assert!(chat.safety_buffering_is_waiting());
+    assert_chatwidget_snapshot!("safety_buffering_side_conversation_without_retry", popup);
+}
+
+#[tokio::test]
+async fn safety_buffering_retry_confirmation_closes_when_response_starts() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (thread_id, turn_id, _) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
+    chat.handle_server_notification(
+        ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
+            thread_id,
+            turn_id,
+            Some("faster-model"),
+        )),
+        /*replay_kind*/ None,
+    );
+    assert!(chat.can_retry_safety_buffered_turn(turn_id));
+    open_safety_buffering_retry_confirmation(&mut chat, &mut rx);
 
     chat.on_agent_message_delta("Visible response".to_string());
-    assert!(!chat.safety_buffering_is_waiting());
+
+    assert!(!chat.can_retry_safety_buffered_turn(turn_id));
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    assert!(!popup.contains("Stop this attempt and retry?"));
+    assert!(!popup.contains(SAFETY_BUFFERING_HEADER_TEXT));
+
+    for (show_buffering_ui, faster_model) in [
+        (true, Some("faster-model")),
+        (true, None),
+        (false, None),
+        (true, Some("faster-model")),
+    ] {
+        let mut notification = safety_buffering_notification(thread_id, turn_id, faster_model);
+        notification.show_buffering_ui = show_buffering_ui;
+        chat.handle_server_notification(
+            ServerNotification::ModelSafetyBufferingUpdated(notification),
+            /*replay_kind*/ None,
+        );
+        assert!(!chat.can_retry_safety_buffered_turn(turn_id));
+        assert_eq!(render_bottom_popup(&chat, /*width*/ 80), popup);
+    }
 
     handle_turn_completed(&mut chat, turn_id, /*duration_ms*/ None);
-    assert!(!chat.safety_buffering_is_waiting());
+
+    assert!(!render_bottom_popup(&chat, /*width*/ 80).contains(SAFETY_BUFFERING_HEADER_TEXT));
+}
+
+#[tokio::test]
+async fn safety_buffering_without_retry_shows_short_app_message() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (thread_id, turn_id, turn) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
+
+    chat.handle_server_notification(
+        ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
+            thread_id, turn_id, /*faster_model*/ None,
+        )),
+        /*replay_kind*/ None,
+    );
+
+    let render_popup = |chat: &ChatWidget| {
+        normalize_snapshot_paths(render_bottom_popup(chat, /*width*/ 80))
+    };
+    let popup = render_popup(&chat);
+    assert_chatwidget_snapshot!("safety_buffering_status_without_retry", popup,);
+
+    let notification = safety_buffering_notification(thread_id, turn_id, Some("faster-model"));
+    chat.record_safety_buffering_turn("other-turn".to_string(), &turn);
+    chat.handle_server_notification(
+        ServerNotification::ModelSafetyBufferingUpdated(notification.clone()),
+        /*replay_kind*/ None,
+    );
+    assert_eq!(render_popup(&chat), popup);
+
+    chat.record_safety_buffering_turn(turn_id.to_string(), &turn);
+    chat.handle_server_notification(
+        ServerNotification::ModelSafetyBufferingUpdated(notification),
+        Some(ReplayKind::ThreadSnapshot),
+    );
+    assert_eq!(render_popup(&chat), popup);
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !render_bottom_popup(&chat, /*width*/ 80)
+            .contains("Press enter to confirm or esc to go back")
+    );
 }
 
 #[tokio::test]
 async fn safety_buffering_ignores_hidden_stale_and_historical_updates() {
-    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    let (thread_id, turn_id) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (thread_id, turn_id, _) = start_safety_buffering_test_turn(&mut chat, &mut op_rx);
 
+    let mut hidden = safety_buffering_notification(thread_id, turn_id, Some("faster-model"));
+    hidden.show_buffering_ui = false;
     chat.handle_server_notification(
-        ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
-            thread_id, turn_id, /*show_buffering_ui*/ false,
-        )),
+        ServerNotification::ModelSafetyBufferingUpdated(hidden),
         /*replay_kind*/ None,
     );
     chat.handle_server_notification(
         ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
             thread_id,
             "stale-turn",
-            /*show_buffering_ui*/ true,
+            Some("faster-model"),
         )),
         /*replay_kind*/ None,
     );
     chat.handle_server_notification(
         ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
-            thread_id, turn_id, /*show_buffering_ui*/ true,
+            thread_id,
+            turn_id,
+            Some("faster-model"),
         )),
         Some(ReplayKind::ResumeInitialMessages),
     );
-    assert!(!chat.safety_buffering_is_waiting());
+    assert!(!render_bottom_popup(&chat, /*width*/ 80).contains(SAFETY_BUFFERING_HEADER_TEXT));
 
+    let mut hidden = safety_buffering_notification(thread_id, turn_id, Some("faster-model"));
     chat.handle_server_notification(
-        ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
-            thread_id, turn_id, /*show_buffering_ui*/ true,
-        )),
+        ServerNotification::ModelSafetyBufferingUpdated(hidden.clone()),
         /*replay_kind*/ None,
     );
-    assert!(chat.safety_buffering_is_waiting());
-
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains(SAFETY_BUFFERING_HEADER_TEXT));
+    open_safety_buffering_retry_confirmation(&mut chat, &mut rx);
+    hidden.show_buffering_ui = false;
     chat.handle_server_notification(
-        ServerNotification::ModelSafetyBufferingUpdated(safety_buffering_notification(
-            thread_id, turn_id, /*show_buffering_ui*/ false,
-        )),
+        ServerNotification::ModelSafetyBufferingUpdated(hidden),
         /*replay_kind*/ None,
     );
-    assert!(!chat.safety_buffering_is_waiting());
+
+    assert_eq!(
+        chat.bottom_pane
+            .status_widget()
+            .expect("status indicator should be visible")
+            .details(),
+        None
+    );
+    assert!(!render_bottom_popup(&chat, /*width*/ 80).contains(SAFETY_BUFFERING_HEADER_TEXT));
+    assert!(!render_bottom_popup(&chat, /*width*/ 80).contains("Stop this attempt and retry?"));
 }
 
 #[tokio::test]
@@ -507,20 +787,20 @@ async fn invalid_url_elicitation_is_declined() {
 }
 
 #[tokio::test]
-async fn statusline_workspace_follows_primary_executor_and_legacy_settings() {
+async fn statusline_workspace_follows_sole_executor_and_legacy_settings() {
     let (mut chat, _events, _ops) = make_chatwidget_manual(Some("gpt-5.2")).await;
     let id = ThreadId::new();
     chat.handle_thread_session(configured_thread_session(id));
     let mut update = thread_settings_for_test("gpt-5.2", id);
     let host = update.thread_settings.cwd.to_string();
     let remote = r"C:\executor\checkout";
-    let primary = codex_app_server_protocol::ThreadEnvironment {
+    let selection = codex_app_server_protocol::ThreadEnvironment {
         environment_id: "remote".into(),
         cwd: codex_utils_path_uri::LegacyAppPathString::from_string(remote),
         runtime_workspace_roots: Vec::new(),
     };
     for (environments, expected) in [
-        (Some(vec![primary]), remote),
+        (Some(vec![selection]), remote),
         (None, remote),
         (Some(vec![]), host.as_str()),
     ] {
@@ -915,6 +1195,7 @@ async fn live_app_server_turn_completed_clears_working_status_after_answer_item(
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -965,6 +1246,7 @@ async fn live_app_server_turn_completed_clears_working_status_after_answer_item(
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Summary,
                 items: vec![ThreadItem::untimed(item)],
@@ -1003,6 +1285,7 @@ async fn live_app_server_turn_started_sets_feedback_turn_id() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1636,6 +1919,7 @@ async fn live_app_server_failed_turn_does_not_duplicate_error_history() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1672,6 +1956,7 @@ async fn live_app_server_failed_turn_does_not_duplicate_error_history() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1857,6 +2142,7 @@ async fn live_app_server_stream_recovery_restores_previous_status_header() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1964,6 +2250,7 @@ async fn live_app_server_server_overloaded_error_renders_error() {
                 thread_id: "thread-1".to_string(),
                 turn: AppServerTurn {
                     id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items_view: codex_app_server_protocol::TurnItemsView::Full,
                     items: Vec::new(),
@@ -2016,6 +2303,7 @@ async fn live_app_server_cyber_policy_error_renders_dedicated_notice() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),

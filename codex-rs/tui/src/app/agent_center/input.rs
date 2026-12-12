@@ -85,7 +85,7 @@ impl AgentsOverviewView {
 
     pub(super) fn search_sort_key(&self, key: KeyEvent) -> bool {
         key.code == KeyCode::Tab
-            && key.modifiers.is_empty()
+            && KeyModifiers::SHIFT.contains(key.modifiers)
             && self.keymap.action_for(key).is_none()
             && !self.center_shortcut_keys.is_pressed(key)
     }
@@ -101,10 +101,27 @@ impl AgentsOverviewView {
                     && state.rename_target.is_none()
                     && state.connection_notice.is_none()
                 {
-                    state.search_sort = match state.search_sort {
-                        HistorySort::Updated => HistorySort::Created,
-                        HistorySort::Created => HistorySort::Updated,
+                    let choices = [
+                        HistorySort::Relevance,
+                        HistorySort::Created,
+                        HistorySort::Updated,
+                    ];
+                    let choices = if state.search.is_empty() {
+                        &choices[1..]
+                    } else {
+                        &choices[..]
                     };
+                    let current = state.effective_search_sort();
+                    let index = choices
+                        .iter()
+                        .position(|&sort| sort == current)
+                        .unwrap_or_default();
+                    let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        choices.len() - 1
+                    } else {
+                        1
+                    };
+                    state.search_sort = choices[(index + step) % choices.len()];
                     if let Some(search) = &mut state.history {
                         *search = HistorySearch {
                             id: search.id,
@@ -126,31 +143,35 @@ impl AgentsOverviewView {
             return false;
         }
         let mut state = self.state();
-        if state.help && self.keymap.action_for(key) == Some(ListAction::Cancel) {
-            state.help = false;
-            return true;
-        }
-        if state.help {
-            if key.code == KeyCode::Char('?')
-                && key.kind == KeyEventKind::Press
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            {
-                state.help = false;
+        let toggle_help = key.code == KeyCode::Char('?')
+            && key.kind == KeyEventKind::Press
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if let Some(top) = state.help_top {
+            let action = self.keymap.action_for(key);
+            if toggle_help || action == Some(ListAction::Cancel) {
+                state.help_top = None;
+                let area = state.list_area;
+                drop(state);
+                self.layout_task_viewport(area);
+            } else if let Some(action) = action {
+                state.help_top = Some(crate::bottom_pane::scroll_offset(
+                    top,
+                    state.scroll_limit,
+                    usize::from(state.help_area.height),
+                    action,
+                ));
             }
             return true;
         }
         if self.center_shortcut_keys.is_pressed(key) {
             return false;
         }
-        if key.code == KeyCode::Char('?')
-            && key.kind == KeyEventKind::Press
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            state.help = !state.help;
+        if toggle_help {
+            let area = state.help_area;
+            drop(state);
+            self.layout_center_help(area, /*top*/ 0);
             return true;
         }
         if key.code == KeyCode::Tab
@@ -163,10 +184,9 @@ impl AgentsOverviewView {
             } else {
                 1
             };
-            state.status_filter = (state.status_filter + step) % TASK_FILTERS.len();
-            state.scroll = 0;
+            let filter = (state.status_filter + step) % TASK_FILTERS.len();
             drop(state);
-            self.reconcile_command_center_selection();
+            self.select_filter(filter);
             return true;
         }
         false

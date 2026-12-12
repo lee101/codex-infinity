@@ -14,6 +14,7 @@ impl ThreadEventStore {
         if let ServerNotification::AgentMessageDelta(delta) = notification.as_ref()
             && delta.delta.len() > MAX_BUFFERED_AGENT_MESSAGE_DELTA_BYTES
         {
+            self.buffer_truncated = true;
             return;
         }
 
@@ -75,6 +76,7 @@ impl ThreadEventStore {
             }
             match removed {
                 ThreadBufferedEvent::Notification(notification) => {
+                    self.buffer_truncated = true;
                     if let ServerNotification::AgentMessageDelta(delta) = notification.as_ref() {
                         self.buffered_agent_message_delta_bytes = self
                             .buffered_agent_message_delta_bytes
@@ -85,6 +87,7 @@ impl ThreadEventStore {
                         self.evicted_active_turn = Some(Box::new(started.turn));
                     }
                 }
+                ThreadBufferedEvent::InterruptFailure(_) => self.buffer_truncated = true,
                 ThreadBufferedEvent::Request(request) => self
                     .pending_interactive_replay
                     .note_evicted_server_request(request.as_ref()),

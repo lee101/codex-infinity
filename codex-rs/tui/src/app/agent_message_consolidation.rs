@@ -9,52 +9,120 @@
 //! resize re-renders. The retained view preserves its displayed revision before that
 //! replacement, then repaints without replaying terminal scrollback.
 
+use ratatui::style::Style;
 use std::ops::Range;
 use std::sync::Arc;
 
-use color_eyre::eyre::Result;
-
-use super::App;
+use super::ThreadView;
+use super::view_history::HistoryOutput;
+use super::view_history::HistoryPrint;
 use crate::app_event::ConsolidationScrollbackReflow;
 use crate::history_cell;
 use crate::history_cell::HistoryCell;
 use crate::pager_overlay::Overlay;
-use crate::tui;
+use crate::terminal_hyperlinks::bidi;
 
-impl App {
-    pub(super) fn handle_consolidate_agent_message(
+impl ThreadView {
+    pub(super) fn consolidate_agent_message(
         &mut self,
-        tui: &mut tui::Tui,
+        output: &mut HistoryOutput<'_>,
         source: history_cell::AgentMarkdownCell,
         emitted_cells: usize,
-        scrollback_reflow: ConsolidationScrollbackReflow,
+        mut scrollback_reflow: ConsolidationScrollbackReflow,
         deferred_history_cell: Option<Box<dyn HistoryCell>>,
-    ) -> Result<()> {
+    ) -> Option<ConsolidationScrollbackReflow> {
         // Some finalize paths must preserve a last provisional stream cell long
         // enough for queue ordering, then fold it into the canonical
         // source-backed cell during consolidation.
+        let mut append_table = false;
+        let printed_width = self.native_history.streamed_width.take();
         if let Some(cell) = deferred_history_cell {
             let cell: Arc<dyn HistoryCell> = cell.into();
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
+            if let Some(Overlay::Transcript(t)) = &mut output.overlay {
                 t.insert_cell(cell.clone());
             }
-            if !tui.is_owned_screen() {
-                self.native_history.defer(&cell);
+            if output.native_width.is_some() {
+                if scrollback_reflow == ConsolidationScrollbackReflow::VerifyTableRows
+                    && output.overlay.is_none()
+                    && self.initial_history_replay_buffer.is_none()
+                    && !self.transcript_reflow.has_pending_reflow()
+                {
+                    append_table = !self.native_history.insert(&cell);
+                } else {
+                    self.native_history.defer(&cell);
+                }
             }
             self.transcript_cells.push(cell);
         }
 
+        let (range, fragments) = self.group_stream_fragments::<history_cell::AgentMessageCell>(
+            output,
+            emitted_cells,
+            |cell| cell.as_any().is::<history_cell::AgentMarkdownCell>(),
+        );
+        // The deferred fragment hasn't been printed. Only append the final
+        // render's suffix if the rows already in scrollback are still correct.
+        if append_table
+            && let Some(width) = output.native_width
+            && fragments == emitted_cells
+            && range.len() == fragments
+            && !range.is_empty()
+            && (fragments == 1 || printed_width.is_some())
+        {
+            let mode = self.chat_widget.history_render_mode();
+            let mut lines = if fragments == 1 {
+                self.display_lines_for_history_insert(&source, width)
+            } else {
+                source.scrollback_lines(width, mode)
+            };
+            let printed_width = printed_width.unwrap_or(width);
+            let mut printed = self.transcript_cells[range.start..range.end - 1]
+                .iter()
+                .flat_map(|cell| cell.scrollback_lines(printed_width, mode))
+                .collect::<Vec<_>>();
+            if let Some(prefix) = lines.get_mut(..printed.len()) {
+                // Compare direction before terminal wrapping splits logical rows.
+                if self.chat_widget.bidi_layout {
+                    bidi::resolve_paragraphs(&mut printed);
+                    bidi::resolve_paragraphs(prefix);
+                }
+                // Wrapping can move a line's style onto its spans and indent blank rows.
+                if printed.iter().zip(prefix).all(|(row, line)| {
+                    row.hyperlinks == line.hyperlinks
+                        && bidi::row_levels(row) == bidi::row_levels(line)
+                        && (row
+                            .line
+                            .styled_graphemes(Style::default())
+                            .eq(line.line.styled_graphemes(Style::default()))
+                            || (line.line.spans.is_empty()
+                                && row.line.to_string().trim().is_empty()))
+                }) {
+                    lines.drain(..printed.len());
+                    output.print = Some(HistoryPrint::Lines(lines));
+                    scrollback_reflow = ConsolidationScrollbackReflow::IfResizeReflowRan;
+                }
+            }
+        }
+
+        self.replace_agent_message(output, range, fragments, source, scrollback_reflow)
+    }
+
+    pub(super) fn group_stream_fragments<Fragment: 'static>(
+        &mut self,
+        output: &mut HistoryOutput<'_>,
+        emitted_cells: usize,
+        is_boundary: impl Fn(&dyn HistoryCell) -> bool,
+    ) -> (Range<usize>, usize) {
         // A notice may follow the last fragment or separate two fragments. Bound
         // the walk by what this controller emitted so an empty stream never
         // claims a previous interrupted answer.
-        let is_fragment =
-            |cell: &Arc<dyn HistoryCell>| cell.as_any().is::<history_cell::AgentMessageCell>();
+        let is_fragment = |cell: &Arc<dyn HistoryCell>| cell.as_any().is::<Fragment>();
         let mut start = self.transcript_cells.len();
         let mut end = start;
         let mut fragments = 0;
         for (index, cell) in self.transcript_cells.iter().enumerate().rev() {
             if fragments == emitted_cells
-                || cell.as_any().is::<history_cell::AgentMarkdownCell>()
+                || is_boundary(cell.as_ref())
                 || cell.as_any().is::<history_cell::UserHistoryCell>()
                 || cell.as_any().is::<history_cell::FinalMessageSeparator>()
             {
@@ -73,7 +141,7 @@ impl App {
         }
 
         if end - start > fragments {
-            if tui.is_owned_screen() {
+            if output.native_width.is_none() {
                 self.transcript_view
                     .retain_before_regroup(&self.transcript_cells, start..end);
             }
@@ -81,17 +149,17 @@ impl App {
             // preserves their identities in the native output queue.
             self.transcript_cells[start..end].sort_by_key(|cell| !is_fragment(cell));
         }
-        self.replace_agent_message(tui, start..end, fragments, source, scrollback_reflow)
+        (start..end, fragments)
     }
 
     pub(super) fn replace_agent_message(
         &mut self,
-        tui: &mut tui::Tui,
+        output: &mut HistoryOutput<'_>,
         range: Range<usize>,
         fragments: usize,
         source: history_cell::AgentMarkdownCell,
         mut scrollback_reflow: ConsolidationScrollbackReflow,
-    ) -> Result<()> {
+    ) -> Option<ConsolidationScrollbackReflow> {
         let start = range.start;
         let end = start + fragments;
         if start < end {
@@ -99,19 +167,15 @@ impl App {
                 "ConsolidateAgentMessage: replacing cells [{start}..{end}] with AgentMarkdownCell"
             );
             let consolidated: Arc<dyn HistoryCell> = Arc::new(source);
-            self.native_history
-                .consolidate(&self.transcript_cells[start..end], &consolidated);
+            self.consolidate_history_range(output, start..end, &consolidated);
             let notices = &self.transcript_cells[end..range.end];
             // Replaying native scrollback clears the terminal's history. Hidden
             // diagnostics and entirely queued answers never split the printed output.
             if !notices.is_empty()
-                && !tui.is_owned_screen()
+                && let Some(width) = output.native_width
                 && scrollback_reflow == ConsolidationScrollbackReflow::IfResizeReflowRan
                 && !self.native_history.contains(&consolidated)
             {
-                let width = self
-                    .chat_widget
-                    .history_wrap_width(tui.terminal.last_known_screen_size.width);
                 let mode = self.chat_widget.history_render_mode();
                 if notices.iter().any(|notice| {
                     !notice
@@ -121,61 +185,29 @@ impl App {
                     scrollback_reflow = ConsolidationScrollbackReflow::Required;
                 }
             }
-            if tui.is_owned_screen() {
-                self.transcript_view.replace_group(
-                    &self.transcript_cells,
-                    start..end,
-                    &consolidated,
-                );
-            } else {
-                self.transcript_view.replace_range(
-                    &self.transcript_cells,
-                    start..end,
-                    &consolidated,
-                );
-            }
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                t.regroup_answer(
+            if let Some(Overlay::Transcript(t)) = &mut output.overlay {
+                t.regroup_stream(
                     range.start,
                     &self.transcript_cells[range],
                     fragments,
                     consolidated.clone(),
                 );
-                tui.frame_requester().schedule_frame();
             }
             self.transcript_cells.splice(start..end, [consolidated]);
-
-            self.finish_agent_message_consolidation(tui, scrollback_reflow)?;
         } else {
             tracing::debug!(
                 "ConsolidateAgentMessage: no cells to consolidate(start={start}, end={end})",
             );
-            self.maybe_finish_stream_reflow(tui)?;
+            if scrollback_reflow != ConsolidationScrollbackReflow::Preserve {
+                return Some(ConsolidationScrollbackReflow::IfResizeReflowRan);
+            }
         }
-
-        Ok(())
-    }
-
-    fn finish_agent_message_consolidation(
-        &mut self,
-        tui: &mut tui::Tui,
-        scrollback_reflow: ConsolidationScrollbackReflow,
-    ) -> Result<()> {
-        if tui.is_owned_screen() {
+        if output.native_width.is_none() {
             self.transcript_reflow.clear_pending_reflow();
             self.transcript_reflow.clear_stream_flags();
-            tui.frame_requester().schedule_frame();
-            return Ok(());
+            output.redraw = true;
+            return None;
         }
-        match scrollback_reflow {
-            ConsolidationScrollbackReflow::IfResizeReflowRan => {
-                self.maybe_finish_stream_reflow(tui)?;
-            }
-            ConsolidationScrollbackReflow::Required => {
-                self.finish_required_stream_reflow(tui)?;
-            }
-        }
-
-        Ok(())
+        Some(scrollback_reflow)
     }
 }

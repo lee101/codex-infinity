@@ -61,6 +61,8 @@ fn turn_diff_notifications_render_only_changes() -> anyhow::Result<()> {
         @@ -1 +1 @@
         -value=1
         +value=2
+        codex
+        Still working
         turn-2
         @@ -1 +1 @@
         -value=1
@@ -70,6 +72,7 @@ fn turn_diff_notifications_render_only_changes() -> anyhow::Result<()> {
     }
 
     let mut processor = EventProcessorWithHumanOutput {
+        output: Default::default(),
         bold: Style::new(),
         cyan: Style::new(),
         dimmed: Style::new(),
@@ -100,11 +103,16 @@ fn turn_diff_notifications_render_only_changes() -> anyhow::Result<()> {
         ),
         ("turn-2", vec![first, first]),
     ] {
+        if turn_id == "turn-2" {
+            // The previous completion recovered a message missing from the stream.
+            processor.final_message = Some("Still working".to_string());
+        }
         processor.process_server_notification(ServerNotification::TurnStarted(
             codex_app_server_protocol::TurnStartedNotification {
                 thread_id: "thread-1".to_string(),
                 turn: Turn {
                     id: turn_id.to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items_view: codex_app_server_protocol::TurnItemsView::Full,
                     items: Vec::new(),
@@ -406,6 +414,7 @@ fn final_message_from_turn_items_falls_back_to_latest_plan() {
 #[test]
 fn turn_completed_recovers_final_message_from_turn_items() {
     let mut processor = EventProcessorWithHumanOutput {
+        output: Default::default(),
         bold: Style::new(),
         cyan: Style::new(),
         dimmed: Style::new(),
@@ -430,6 +439,7 @@ fn turn_completed_recovers_final_message_from_turn_items() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(ThreadItemPayload::AgentMessage {
@@ -460,6 +470,7 @@ fn turn_completed_recovers_final_message_from_turn_items() {
 #[test]
 fn turn_completed_overwrites_stale_final_message_from_turn_items() {
     let mut processor = EventProcessorWithHumanOutput {
+        output: Default::default(),
         bold: Style::new(),
         cyan: Style::new(),
         dimmed: Style::new(),
@@ -484,6 +495,7 @@ fn turn_completed_overwrites_stale_final_message_from_turn_items() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(ThreadItemPayload::AgentMessage {
@@ -515,6 +527,7 @@ fn turn_completed_overwrites_stale_final_message_from_turn_items() {
 #[test]
 fn turn_completed_preserves_streamed_final_message_when_turn_items_are_empty() {
     let mut processor = EventProcessorWithHumanOutput {
+        output: Default::default(),
         bold: Style::new(),
         cyan: Style::new(),
         dimmed: Style::new(),
@@ -539,6 +552,7 @@ fn turn_completed_preserves_streamed_final_message_when_turn_items_are_empty() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -562,6 +576,7 @@ fn turn_completed_preserves_streamed_final_message_when_turn_items_are_empty() {
 #[test]
 fn turn_failed_clears_stale_final_message() {
     let mut processor = EventProcessorWithHumanOutput {
+        output: Default::default(),
         bold: Style::new(),
         cyan: Style::new(),
         dimmed: Style::new(),
@@ -586,6 +601,7 @@ fn turn_failed_clears_stale_final_message() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -610,6 +626,7 @@ fn turn_failed_clears_stale_final_message() {
 #[test]
 fn turn_interrupted_clears_stale_final_message() {
     let mut processor = EventProcessorWithHumanOutput {
+        output: Default::default(),
         bold: Style::new(),
         cyan: Style::new(),
         dimmed: Style::new(),
@@ -634,6 +651,7 @@ fn turn_interrupted_clears_stale_final_message() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
