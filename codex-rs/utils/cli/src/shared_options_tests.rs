@@ -28,3 +28,17 @@ fn applies_worktree_subcommand_override_without_clearing_root_choice() {
     options.apply_subcommand_overrides(SharedCliOptions::default());
     assert!(options.worktree);
 }
+
+#[test]
+fn full_auto_is_an_alias_for_approve_for_me() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[clap(flatten)]
+        shared: SharedCliOptions,
+    }
+
+    let cli = Cli::try_parse_from(["codex", "--full-auto"]).expect("--full-auto should parse");
+    assert!(cli.shared.auto_review);
+}

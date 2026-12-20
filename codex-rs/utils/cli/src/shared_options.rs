@@ -89,7 +89,8 @@ pub struct SharedCliOptions {
     /// Route approval requests through automatic review using the workspace-write sandbox.
     #[arg(
         long = "approve-for-me",
-        alias = "not-so-yolo",
+        // `--full-auto` is kept for Codex Infinity docs, scripts and muscle memory.
+        aliases = ["not-so-yolo", "full-auto"],
         default_value_t = false,
         conflicts_with_all = ["sandbox_mode", "dangerously_bypass_approvals_and_sandbox"]
     )]

@@ -98,7 +98,7 @@ codex-infinity -m cerebras/zai-glm-4.7 "explain this bug"
 | `--auto-next-steps` | Auto-continue with next logical steps after each response |
 | `--auto-next-idea` | Auto-brainstorm and implement new improvement ideas |
 | `--auto-next-goal` | Auto-generate and start a new `/goal` after the current goal completes |
-| `--full-auto` | Low-friction sandboxed automatic execution |
+| `--full-auto` | Alias for `--approve-for-me`: workspace-write sandbox, approvals auto-reviewed |
 | `--yolo` | Skip approvals and sandbox (dangerous) |
 | `--yolo2` | Like yolo + disable command timeouts |
 | `--yolo3` | Like yolo2 + pass full host environment |
