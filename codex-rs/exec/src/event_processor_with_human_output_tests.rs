@@ -89,6 +89,7 @@ fn turn_diff_notifications_render_only_changes() -> anyhow::Result<()> {
         emit_final_message_on_shutdown: false,
         last_total_token_usage: None,
         last_turn_diff: String::new(),
+        reported_warnings: Default::default(),
         stream_command_output_directly: false,
     };
     let first = "@@ -1 +1 @@\n-value=1\n+value=2";
@@ -432,6 +433,7 @@ fn turn_completed_recovers_final_message_from_turn_items() {
         last_total_token_usage: None,
         stream_command_output_directly: false,
         last_turn_diff: String::new(),
+        reported_warnings: Default::default(),
     };
 
     let status = processor.process_server_notification(ServerNotification::TurnCompleted(
@@ -488,6 +490,7 @@ fn turn_completed_overwrites_stale_final_message_from_turn_items() {
         last_total_token_usage: None,
         stream_command_output_directly: false,
         last_turn_diff: String::new(),
+        reported_warnings: Default::default(),
     };
 
     let status = processor.process_server_notification(ServerNotification::TurnCompleted(
@@ -545,6 +548,7 @@ fn turn_completed_preserves_streamed_final_message_when_turn_items_are_empty() {
         last_total_token_usage: None,
         stream_command_output_directly: false,
         last_turn_diff: String::new(),
+        reported_warnings: Default::default(),
     };
 
     let status = processor.process_server_notification(ServerNotification::TurnCompleted(
@@ -594,6 +598,7 @@ fn turn_failed_clears_stale_final_message() {
         last_total_token_usage: None,
         stream_command_output_directly: false,
         last_turn_diff: String::new(),
+        reported_warnings: Default::default(),
     };
 
     let status = processor.process_server_notification(ServerNotification::TurnCompleted(
@@ -644,6 +649,7 @@ fn turn_interrupted_clears_stale_final_message() {
         last_total_token_usage: None,
         stream_command_output_directly: false,
         last_turn_diff: String::new(),
+        reported_warnings: Default::default(),
     };
 
     let status = processor.process_server_notification(ServerNotification::TurnCompleted(

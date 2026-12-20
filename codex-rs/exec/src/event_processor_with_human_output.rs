@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::io::Write;
 use std::path::PathBuf;
@@ -43,6 +44,8 @@ pub(crate) struct EventProcessorWithHumanOutput {
     last_total_token_usage: Option<ThreadTokenUsage>,
     stream_command_output_directly: bool,
     last_turn_diff: String,
+    // Startup config warnings can arrive both as config and thread warnings.
+    reported_warnings: HashSet<String>,
 }
 
 impl EventProcessorWithHumanOutput {
@@ -72,6 +75,7 @@ impl EventProcessorWithHumanOutput {
             last_total_token_usage: None,
             stream_command_output_directly,
             last_turn_diff: String::new(),
+            reported_warnings: HashSet::new(),
         }
     }
 
@@ -289,13 +293,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                     .details
                     .map(|details| format!(" ({details})"))
                     .unwrap_or_default();
-                self.output.stderr(format_args!(
-                    "{} {}{}",
-                    "warning:".style(self.yellow).style(self.bold),
-                    notification.summary,
-                    details
-                ));
-                CodexStatus::Running
+                self.process_warning(format!("{}{details}", notification.summary))
             }
             ServerNotification::Warning(notification) => self.process_warning(notification.message),
             ServerNotification::AuthRecoveryStarted(notification) => {
@@ -461,6 +459,9 @@ impl EventProcessor for EventProcessorWithHumanOutput {
     }
 
     fn process_warning(&mut self, message: String) -> CodexStatus {
+        if !self.reported_warnings.insert(message.clone()) {
+            return CodexStatus::Running;
+        }
         self.output.stderr(format_args!(
             "{} {message}",
             "warning:".style(self.yellow).style(self.bold)

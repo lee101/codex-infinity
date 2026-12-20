@@ -80,6 +80,8 @@ pub struct EventProcessorWithJsonOutput {
     final_message: Option<String>,
     last_agent_message_id: Option<String>,
     emit_final_message_on_shutdown: bool,
+    // Startup config warnings can arrive both as config and thread warnings.
+    reported_warnings: HashSet<String>,
 }
 
 // Call IDs are scoped to their output kind. Local shell uses function outputs.
@@ -124,6 +126,7 @@ impl EventProcessorWithJsonOutput {
             final_message: None,
             last_agent_message_id: None,
             emit_final_message_on_shutdown: false,
+            reported_warnings: HashSet::new(),
         }
     }
 
@@ -595,6 +598,12 @@ impl EventProcessorWithJsonOutput {
     }
 
     pub fn collect_warning(&mut self, message: String) -> CollectedThreadEvents {
+        if !self.reported_warnings.insert(message.clone()) {
+            return CollectedThreadEvents {
+                events: Vec::new(),
+                status: CodexStatus::Running,
+            };
+        }
         CollectedThreadEvents {
             events: vec![ThreadEvent::ItemCompleted(ItemCompletedEvent {
                 item: ExecThreadItem {
