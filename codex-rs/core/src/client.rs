@@ -368,8 +368,9 @@ pub(crate) struct QuoteGuardianReplies;
 /// (auth, provider selection, thread id, and transport fallback state).
 ///
 /// After a temporary HTTP fallback, the next foreground request past the cooldown starts
-/// with a fresh WebSocket. An upgrade rejected with HTTP 426 disables WebSockets for the
-/// rest of the session.
+/// with a fresh WebSocket. An upgrade rejected with HTTP 426, or with 404/405 because the
+/// endpoint has no WebSocket route (common for OpenAI-compatible gateways), disables
+/// WebSockets for the rest of the session.
 ///
 /// Turn-scoped settings (model selection, reasoning controls, telemetry context, and turn
 /// metadata) are passed explicitly to the relevant methods to keep turn lifetime visible at the
@@ -2092,7 +2093,8 @@ impl ModelClientSession {
         Ok(false)
     }
 
-    /// Returns no connection if fallback invalidated this session or the upgrade was rejected with 426.
+    /// Returns no connection if fallback invalidated this session or the upgrade was rejected
+    /// because the endpoint does not serve WebSockets (426, 404 or 405).
     #[instrument(
         name = "model_client.websocket_connection",
         level = "info",
@@ -2188,7 +2190,16 @@ impl ModelClientSession {
             let new_conn = match result {
                 Ok(connection) => connection,
                 Err(err) => {
-                    if api_error_http_status(&err) != Some(StatusCode::UPGRADE_REQUIRED.as_u16()) {
+                    let upgrade_unsupported = matches!(
+                        api_error_http_status(&err)
+                            .and_then(|code| StatusCode::from_u16(code).ok()),
+                        Some(
+                            StatusCode::UPGRADE_REQUIRED
+                                | StatusCode::NOT_FOUND
+                                | StatusCode::METHOD_NOT_ALLOWED
+                        )
+                    );
+                    if !upgrade_unsupported {
                         return Err(err);
                     }
                     self.force_http_fallback(

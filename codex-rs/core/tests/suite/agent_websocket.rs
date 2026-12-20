@@ -1125,6 +1125,38 @@ async fn request_country_survives_websocket_to_http_fallback() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn websocket_upgrade_not_found_falls_back_to_http_without_retrying() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = core_test_support::responses::start_mock_server().await;
+    // OpenAI-compatible gateways often serve POST /responses but have no WebSocket route.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1/responses"))
+        .respond_with(wiremock::ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let fallback = core_test_support::responses::mount_sse_once(
+        &server,
+        core_test_support::responses::sse_completed("fallback"),
+    )
+    .await;
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::ResponsesWebsocketsV2)
+                .unwrap();
+            config.model_provider.supports_websockets = true;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_text_turn("Continue over HTTP.").await?;
+    assert_eq!(fallback.requests().len(), 1);
+    Ok(())
+}
+
 async fn gated_websocket(requests: Vec<Vec<Value>>) -> (WebSocketTestServer, oneshot::Sender<()>) {
     let (release, gate) = oneshot::channel();
     let server = core_test_support::responses::start_websocket_server_with_handshake_gate(

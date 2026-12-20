@@ -119,6 +119,7 @@ async fn websocket_fallback_switches_to_http_after_retries_exhausted() -> Result
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
+    mount_retryable_websocket_upgrade_failure(&server).await;
     let response_mock = mount_sse_once(
         &server,
         sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
@@ -214,6 +215,7 @@ async fn websocket_fallback_hides_first_websocket_retry_stream_error() -> Result
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
+    mount_retryable_websocket_upgrade_failure(&server).await;
     let response_mock = mount_sse_once(
         &server,
         sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
@@ -355,4 +357,14 @@ async fn websocket_fallback_retries_on_a_later_turn_after_cooldown(compact: bool
     assert_eq!(response_mock.requests().len(), 4);
 
     Ok(())
+}
+
+/// A 404 upgrade means "no WebSocket route" and falls back immediately, so retry-path tests
+/// need an explicitly retryable upgrade failure.
+async fn mount_retryable_websocket_upgrade_failure(server: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1/responses"))
+        .respond_with(wiremock::ResponseTemplate::new(503))
+        .mount(server)
+        .await;
 }
