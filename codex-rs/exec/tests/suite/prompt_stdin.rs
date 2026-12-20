@@ -169,3 +169,53 @@ fn exec_dash_prompt_rejects_empty_piped_stdin() {
         .code(1)
         .stderr(contains("No prompt provided via stdin."));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_with_prompt_argument_does_not_block_on_non_pipe_stdin() -> anyhow::Result<()> {
+    let test = test_codex_exec();
+    let server = responses::start_mock_server().await;
+    let body = responses::sse(vec![
+        responses::ev_response_created("resp1"),
+        responses::ev_assistant_message("m1", "fixture hello"),
+        responses::ev_completed("resp1"),
+    ]);
+    let response_mock = responses::mount_sse_once(&server, body).await;
+
+    // Harnesses often hand exec a non-TTY character device that never reaches EOF.
+    // /dev/zero models that: reading it to the end would never finish.
+    let mut cmd = std::process::Command::new(codex_utils_cargo_bin::cargo_bin("codex-exec")?);
+    cmd.current_dir(test.cwd_path())
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("CODEX_HOME", test.home_path())
+        .env("CODEX_SQLITE_HOME", test.home_path())
+        .env("CODEX_API_KEY", "dummy")
+        .arg("-c")
+        .arg(format!("openai_base_url=\"{}/v1\"", server.uri()))
+        .arg("--skip-git-repo-check")
+        .arg("-C")
+        .arg(test.cwd_path())
+        .arg("-m")
+        .arg("gpt-5.1")
+        .arg("Summarize this concisely")
+        .stdin(std::fs::File::open("/dev/zero")?);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::task::spawn_blocking(move || cmd.output()),
+    )
+    .await???;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "exec failed: {stderr}");
+    assert!(
+        !stderr.contains("Reading additional input from stdin"),
+        "exec should not wait on non-pipe stdin: {stderr}"
+    );
+
+    let request = response_mock.single_request();
+    assert!(
+        request.has_message_with_input_texts("user", |texts| texts
+            == ["Summarize this concisely".to_string()]),
+        "request should use only the prompt argument when stdin is not a pipe or file"
+    );
+
+    Ok(())
+}

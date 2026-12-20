@@ -14,6 +14,7 @@ pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
 mod mcp_log_filter;
 mod remote;
+mod stdin_source;
 mod worktree;
 
 pub use cli::Cli;
@@ -178,10 +179,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::IsTerminal;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use stdin_source::StdinPromptBehavior;
 use supports_color::Stream;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -211,18 +212,6 @@ enum InitialOperation {
     Review {
         review_request: ReviewRequest,
     },
-}
-
-enum StdinPromptBehavior {
-    /// Read stdin only when there is no positional prompt, which is the legacy
-    /// `codex exec` behavior for `codex exec` with piped input.
-    RequiredIfPiped,
-    /// Always treat stdin as the prompt, used for the explicit `codex exec -`
-    /// sentinel and similar forced-stdin call sites.
-    Forced,
-    /// If stdin is piped alongside a positional prompt, treat stdin as
-    /// additional context to append rather than as the primary prompt.
-    OptionalAppend,
 }
 
 struct RequestIdSequencer {
@@ -2941,17 +2930,23 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
             eprintln!("Reading prompt from stdin...");
         }
         StdinPromptBehavior::Forced => {}
-        StdinPromptBehavior::OptionalAppend if stdin_is_terminal => return None,
+        StdinPromptBehavior::OptionalAppend
+            if stdin_is_terminal || !stdin_source::optional_stdin_can_carry_context() =>
+        {
+            return None;
+        }
         StdinPromptBehavior::OptionalAppend => {
             eprintln!("Reading additional input from stdin...");
         }
     }
 
-    let mut bytes = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut bytes) {
-        eprintln!("Failed to read prompt from stdin: {e}");
-        std::process::exit(1);
-    }
+    let bytes = match stdin_source::read_stdin_to_end(&behavior) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("Failed to read prompt from stdin: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let buffer = match decode_prompt_bytes(&bytes) {
         Ok(s) => s,
