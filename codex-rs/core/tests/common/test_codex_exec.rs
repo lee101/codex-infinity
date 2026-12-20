@@ -19,7 +19,9 @@ impl TestCodexExecBuilder {
             .env("TOKIO_WORKER_THREADS", "2")
             .env("CODEX_HOME", self.home.path())
             .env("CODEX_SQLITE_HOME", self.home.path())
-            .env(CODEX_API_KEY_ENV_VAR, "dummy");
+            .env(CODEX_API_KEY_ENV_VAR, "dummy")
+            // A developer's key would auto-add the hosted Infinity MCP server to every run.
+            .env_remove("CODEX_INFINITY_API_KEY");
         cmd
     }
     pub fn cmd_with_server(&self, server: &MockServer) -> assert_cmd::Command {
