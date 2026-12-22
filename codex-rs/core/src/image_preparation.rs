@@ -10,6 +10,8 @@ use crate::original_image_detail::can_request_original_image_detail;
 use codex_analytics::ImageDetailSetting;
 use codex_analytics::ImagePreparationMetadata;
 use codex_attachment_store::AttachmentStore;
+use codex_attachment_store::PreparedImageInfo;
+use codex_attachment_store::SanitizedImageColor;
 use codex_attachment_store::UploadContent;
 use codex_attachment_store::UploadRequest;
 use codex_attachment_store::UploadResult;
@@ -295,7 +297,7 @@ fn replay_image_url<'a>(
             }
             source.prepared_url_digest == digest
         })
-        .map(|source| source.original_data_url.as_str())
+        .map(|source| source.original_data_url.as_ref())
 }
 
 async fn prepare_tool_output(
@@ -456,15 +458,42 @@ async fn prepare_image(
             data: prepared.encoded.bytes.to_vec(),
         },
     };
-    let prepared_image = match preparation.image_store.upload(request).await {
+    let info = PreparedImageInfo {
+        width: prepared.encoded.width,
+        height: prepared.encoded.height,
+        sanitized_color: prepared.encoded.sanitized_color.map(|color| match color {
+            image::ColorType::Rgb8 => SanitizedImageColor::Rgb8,
+            image::ColorType::Rgba8 => SanitizedImageColor::Rgba8,
+            image::ColorType::L8 => SanitizedImageColor::L8,
+            image::ColorType::La8 => SanitizedImageColor::La8,
+            _ => SanitizedImageColor::Other,
+        }),
+    };
+    let prepared_image = match preparation
+        .image_store
+        .upload_prepared_image(request, info)
+        .await
+    {
         Ok(UploadResult::Inline { bytes }) => ImageReference::Inline {
-            image_url: data_url_from_bytes(&prepared.encoded.mime, &bytes),
+            image_url: Arc::from(data_url_from_bytes(&prepared.encoded.mime, &bytes)),
         },
-        Ok(UploadResult::File { file_id }) => ImageReference::File { file_id },
+        Ok(UploadResult::File { file_id }) => {
+            if *detail == Some(ImageDetail::Original) {
+                preparation
+                    .history
+                    .get_or_insert_default()
+                    .prepared_file_image_dimensions
+                    .insert(
+                        file_id.clone(),
+                        (prepared.encoded.width, prepared.encoded.height),
+                    );
+            }
+            ImageReference::File { file_id }
+        }
         Err(error) => {
             warn!(kind = ?error.kind(), "failed to upload prepared image");
             ImageReference::Inline {
-                image_url: prepared.into_data_url(),
+                image_url: Arc::from(prepared.into_data_url()),
             }
         }
     };
@@ -487,9 +516,11 @@ async fn prepare_image(
             .push(ImageReplaySource {
                 prepared_url_digest: sha1_digest(prepared_url.as_bytes()).to_vec(),
                 detail: *detail,
-                original_data_url: Arc::new(format!(
-                    "{REPLAY_IMAGE_DATA_URL_PREFIX}{source_payload}"
-                )),
+                original_data_url: if image_url.starts_with(REPLAY_IMAGE_DATA_URL_PREFIX) {
+                    Arc::clone(image_url)
+                } else {
+                    Arc::from(format!("{REPLAY_IMAGE_DATA_URL_PREFIX}{source_payload}"))
+                },
             });
     }
     *image = prepared_image;

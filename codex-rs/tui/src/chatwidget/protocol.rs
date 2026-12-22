@@ -38,6 +38,22 @@ impl ChatWidget {
         notification: ServerNotification,
         replay_kind: Option<ReplayKind>,
     ) {
+        // A history page can overlap buffered events. Do not restart a settled
+        // turn or finish a newer one. The latest completion can still fill in
+        // missing final text and timing from a partial page.
+        if replay_kind == Some(ReplayKind::ThreadSnapshot)
+            && match &notification {
+                ServerNotification::TurnStarted(n) => self.turn_lifecycle.is_settled(&n.turn.id),
+                ServerNotification::TurnCompleted(n) => {
+                    self.turn_lifecycle.is_settled(&n.turn.id)
+                        && self.turn_lifecycle.question_status(&n.turn.id).is_none()
+                }
+                _ => false,
+            }
+        {
+            return;
+        }
+
         // Reject misrouted child updates before shared notification handling mutates parent state.
         if let ServerNotification::McpServerStatusUpdated(notification) = &notification
             && let (Some(notification_thread_id), Some(thread_id)) =
@@ -59,20 +75,25 @@ impl ChatWidget {
                 ServerNotification::TurnStarted(_) | ServerNotification::ItemStarted(_)
             )
         {
-            self.dismiss_empty_state();
+            self.dismiss_turn_welcome(replay_kind);
         }
         self.thread_usage.replaying_turn_completion = replay_kind.is_some();
         let from_replay = replay_kind.is_some();
         let is_resume_initial_replay =
             matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages));
-        let is_retry_error = matches!(
+        // A rename or a goal refresh on resume says nothing about the pending retry.
+        let preserve_retry_status = matches!(
             &notification,
             ServerNotification::Error(ErrorNotification {
                 will_retry: true,
                 ..
-            })
+            }) | ServerNotification::ThreadNameUpdated(_)
+                | ServerNotification::ThreadGoalCleared(_)
+                | ServerNotification::ThreadGoalUpdated(
+                    codex_app_server_protocol::ThreadGoalUpdatedNotification { turn_id: None, .. }
+                )
         );
-        if !is_resume_initial_replay && !is_retry_error {
+        if !is_resume_initial_replay && !preserve_retry_status {
             self.restore_retry_status_header_if_present();
         }
         match notification {
@@ -133,6 +154,16 @@ impl ChatWidget {
                         .clone()
                         .zip(self.bottom_pane.status_elapsed());
                     self.reset_review_mode();
+                    self.flush_interrupt_activity();
+                    self.finish_mcp_calls();
+                    // Computer actions live in the active cell instead of a shared MCP group.
+                    if let Some(computer) = self.transcript.active_cell.as_mut().and_then(|cell| {
+                        cell.as_any_mut()
+                            .downcast_mut::<history_cell::ComputerActivityCell>()
+                    }) {
+                        computer.mark_failed();
+                    }
+                    self.flush_completed_tool_activity();
                     self.turn_lifecycle.finish();
                     self.update_task_running_state();
                     self.request_redraw();
@@ -173,6 +204,10 @@ impl ChatWidget {
                         MisalignmentTurnSource::ServerNotification,
                     );
                 }
+                if let Some(editor) = &mut self.bottom_pane.questions {
+                    editor.expire_before_turn(&notification.turn.id);
+                }
+                self.turn_lifecycle.record_question_turn(&notification.turn);
                 self.turn_lifecycle.last_turn_id = Some(notification.turn.id);
                 self.last_non_retry_error = None;
                 if !matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages)) {
@@ -195,10 +230,30 @@ impl ChatWidget {
                     self.pending_cloud_status = None;
                 }
                 self.restore_realtime_transcripts_before_turn(&notification.turn.id);
+                if replay_kind == Some(ReplayKind::ThreadSnapshot)
+                    || self.last_turn_id() == Some(notification.turn.id.as_str())
+                {
+                    self.turn_lifecycle
+                        .record_question_completion(&notification.turn);
+                }
+                // The saved editor is detached. Retire any buffered pages that
+                // arrived before their terminal boundary, not a newer turn's.
+                if replay_kind == Some(ReplayKind::ThreadSnapshot)
+                    && notification.turn.status != TurnStatus::InProgress
+                    && self
+                        .turn_lifecycle
+                        .question_status(&notification.turn.id)
+                        .is_some()
+                {
+                    self.retire_questions();
+                }
                 self.handle_turn_completed_notification(notification, replay_kind);
             }
             ServerNotification::ItemStarted(notification) => {
                 self.handle_item_started_notification(notification, replay_kind);
+            }
+            ServerNotification::McpToolCallProgress(progress) => {
+                self.handle_mcp_progress_now(progress);
             }
             ServerNotification::ItemCompleted(notification) => {
                 self.handle_item_completed_notification(notification, replay_kind);
@@ -309,6 +364,17 @@ impl ChatWidget {
                         self.on_stream_error(message, error.additional_details);
                     }
                 } else if from_replay || !safety_recourse::defer_error(self, &notification) {
+                    // Drafts are restored after replay. A rejected steer leaves the turn running.
+                    if !matches!(
+                        notification.error.codex_error_info,
+                        Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. })
+                    ) {
+                        self.turn_lifecycle
+                            .fail_question_turn(&notification.turn_id);
+                        if !from_replay && self.owns_questions(&notification.turn_id) {
+                            self.retire_questions();
+                        }
+                    }
                     self.last_non_retry_error = Some((
                         notification.turn_id.clone(),
                         notification.error.message.clone(),
@@ -486,7 +552,6 @@ impl ChatWidget {
             | ServerNotification::ThreadSampleTextDelta(_)
             | ServerNotification::McpServerEventStream(_)
             | ServerNotification::FileChangePatchUpdated(_)
-            | ServerNotification::McpToolCallProgress(_)
             | ServerNotification::AppListUpdated(_)
             | ServerNotification::EnvironmentConnected(_)
             | ServerNotification::EnvironmentDisconnected(_)
@@ -543,13 +608,26 @@ impl ChatWidget {
         // this TUI already rendered locally. Once that turn ends, another
         // client can submit the same text and it still needs its own user cell.
         self.last_rendered_user_message_display = None;
-        let mut question_drafts = None;
+        let finish_questions = replay_kind.is_none() && self.owns_questions(&notification.turn.id);
+        if matches!(
+            notification.turn.status,
+            TurnStatus::Interrupted | TurnStatus::Failed
+        ) {
+            if finish_questions {
+                self.retire_questions();
+            }
+            self.turn_lifecycle.defer_completion(&notification.turn);
+        }
         let live_turn =
             replay_kind.is_none() && self.last_turn_id() == Some(notification.turn.id.as_str());
         let mut recourse = self.safety_recourse.take_if(|_| live_turn);
         let was_replaying_turn_completion = self.thread_usage.replaying_turn_completion;
         self.thread_usage.replaying_turn_completion = replay_kind.is_some();
-        // A transport gap can omit item/completed for a command already on screen.
+        let previous_completion = self
+            .turn_lifecycle
+            .completing_turn_id
+            .replace(notification.turn.id.clone());
+        // A transport gap can omit item/completed for a tool already on screen.
         // Finish its existing row before processing the turn's final answer.
         if replay_kind.is_none() && notification.turn.status != TurnStatus::InProgress {
             for item in notification.turn.item_payloads() {
@@ -559,6 +637,8 @@ impl ChatWidget {
                     && !self.interrupts.has_item_completion(id)
                 {
                     self.on_command_execution_completed(item.clone());
+                } else if self.completes_pending_mcp_call(item, &notification.turn.id) {
+                    self.on_mcp_tool_call_completed(item.clone());
                 }
             }
         }
@@ -587,8 +667,8 @@ impl ChatWidget {
                 {
                     self.speak_completed_realtime_delegation(&notification.turn.id, item);
                 }
-                if replay_kind.is_none() {
-                    question_drafts = self.take_question_drafts();
+                if finish_questions {
+                    self.finish_async_questions(&notification.turn.id);
                 }
                 self.last_non_retry_error = None;
                 self.flush_generated_images(&notification.turn.id);
@@ -600,9 +680,6 @@ impl ChatWidget {
                 );
             }
             TurnStatus::Interrupted => {
-                if replay_kind.is_none() {
-                    question_drafts = self.take_question_drafts();
-                }
                 self.last_non_retry_error = None;
                 self.flush_generated_images(&notification.turn.id);
                 let reason = if self
@@ -616,9 +693,6 @@ impl ChatWidget {
                 self.on_interrupted_server_turn(reason, &notification.turn.id);
             }
             TurnStatus::Failed => {
-                if replay_kind.is_none() {
-                    question_drafts = self.take_question_drafts();
-                }
                 self.flush_generated_images(&notification.turn.id);
                 let error = notification
                     .turn
@@ -658,17 +732,10 @@ impl ChatWidget {
             }
             TurnStatus::InProgress => {}
         }
-        if let Some(drafts) = question_drafts
-            && !self.has_misalignment_policy_violation()
-        {
-            // Interruption can restore queued input into the composer during finalization.
-            self.bottom_pane.append_question_drafts(&drafts);
-            self.refresh_pending_input_preview();
-            self.request_redraw();
-        }
         if replay_kind.is_none() {
             self.finish_realtime_turn(&notification.turn.id);
         }
+        self.turn_lifecycle.completing_turn_id = previous_completion;
         self.thread_usage.replaying_turn_completion = was_replaying_turn_completion;
     }
 
@@ -773,9 +840,11 @@ impl ChatWidget {
                 self.on_command_execution_started(item, ThreadItemRenderSource::Live)
             }
             ThreadItemPayload::FileChange { id: _, changes, .. } => {
-                self.on_patch_apply_begin(file_update_changes_to_display(changes));
+                self.on_patch_apply_begin(changes);
             }
-            item @ ThreadItemPayload::McpToolCall { .. } => self.on_mcp_tool_call_started(item),
+            item @ ThreadItemPayload::McpToolCall { .. } => {
+                self.on_mcp_tool_call_started(item, notification.turn_id)
+            }
             item @ ThreadItemPayload::DynamicToolCall { .. } => self.on_dynamic_tool_item(item),
             ThreadItemPayload::WebSearch(item) => {
                 self.on_web_search_begin(item.id);
@@ -828,8 +897,9 @@ impl ChatWidget {
         {
             return;
         }
-        // Buffered live notifications can introduce questions; historical turn replay cannot.
+        // Buffered items can introduce questions only while their turn is still open.
         if replay_kind == Some(ReplayKind::ThreadSnapshot)
+            && !self.turn_lifecycle.is_settled(&notification.turn_id)
             && let ThreadItemPayload::AgentMessage {
                 id,
                 questions: Some(questions),

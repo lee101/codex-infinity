@@ -1,11 +1,16 @@
+use super::session::Session;
+use super::turn_context::TurnContext;
 use crate::agent::api::AgentControl;
 use crate::agent_communication::PENDING_MAILBOX_MESSAGES;
 use crate::state::ActiveTurn;
-use crate::state::MailboxDeliveryPhase;
+use crate::state::RunningTask;
 use crate::state::TurnState;
 use codex_diagnostics::GaugeGuard;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::ThreadId;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
+use codex_protocol::items::FunctionCallOutputKind;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::turn_input::TurnStartOptions;
@@ -13,13 +18,19 @@ use codex_user_input::ResolvedUserInput;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::sync::Weak;
 use tokio::sync::Mutex;
+use tokio::sync::MutexGuard as AsyncMutexGuard;
 use tokio::sync::Notify;
+use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 
 /// Host capture metadata belonging to one input, including steers within another turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +67,15 @@ pub enum TurnInput {
         #[serde(flatten)]
         metadata: UserInputMetadata,
     },
-    FunctionCallOutput(#[serde(with = "turn_input_response_item")] ResponseItemEnvelope),
+    FunctionCallOutput {
+        // Keep the output kind with this input, separate from the model's item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<FunctionCallOutputKind>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_steer: bool,
+        #[serde(flatten, with = "turn_input_response_item")]
+        item: ResponseItemEnvelope,
+    },
     // Preserve the existing serialized format while carrying injection API metadata
     // through the in-memory queue.
     ResponseItem(#[serde(with = "turn_input_response_item")] ResponseItemEnvelope),
@@ -75,6 +94,8 @@ pub(super) struct PendingInputInFlight;
 pub(crate) struct InputQueueEntry {
     pub(crate) input: TurnInput,
     pub(crate) additional_context: Option<SubmittedAdditionalContext>,
+    /// Automatic turns queue their opening submission alongside later input.
+    pub(super) is_initial_submission: bool,
 }
 
 impl InputQueueEntry {
@@ -88,6 +109,7 @@ impl From<TurnInput> for InputQueueEntry {
         Self {
             input,
             additional_context: None,
+            is_initial_submission: false,
         }
     }
 }
@@ -139,7 +161,9 @@ impl TurnInput {
                 item: ResponseItem::AgentMessage { .. },
                 ..
             }) => true,
-            Self::UserInput { .. } | Self::FunctionCallOutput(_) | Self::ResponseItem(_) => false,
+            Self::UserInput { .. } | Self::FunctionCallOutput { .. } | Self::ResponseItem(_) => {
+                false
+            }
         }
     }
 
@@ -150,26 +174,32 @@ impl TurnInput {
                 item: ResponseItem::AgentMessage { .. },
                 ..
             }) => InputQueueActivity::Mailbox,
-            Self::UserInput { .. } | Self::FunctionCallOutput(_) | Self::ResponseItem(_) => {
+            Self::UserInput { .. } | Self::FunctionCallOutput { .. } | Self::ResponseItem(_) => {
                 InputQueueActivity::Steer
             }
         }
     }
 }
 
-/// Turn-local pending input storage owned by the input queue flow.
+/// Admission, sampling and the final handoff all use the active turn lock.
 #[derive(Default)]
 pub(crate) struct TurnInputQueue {
-    items: Vec<InputQueueEntry>,
+    pub(super) items: Vec<InputQueueEntry>,
+    pub(super) queued_steer: Option<Arc<crate::elicitation::QueuedSteer>>,
     /// Activity from notifying writes. Passive response items do not wake a wait.
     notified_activity: Option<InputQueueActivity>,
+    /// A terminal answer leaves mail for the next turn until a steer or tool call reopens this one.
+    mail_deferred: bool,
+    /// Only the current sampling request listens for user input.
+    preempt: Weak<CancellationToken>,
 }
 
 /// Session-scoped pending input storage and active-turn mailbox delivery coordination.
 pub(crate) struct InputQueue {
     activity_tx: watch::Sender<InputQueueActivity>,
     controller: Option<(ThreadId, Arc<dyn AgentControl>, watch::Receiver<bool>)>,
-    mailbox_pending_mails: Mutex<VecDeque<PendingMailboxCommunication>>,
+    mailbox_pending_mails: StdMutex<VecDeque<PendingMailboxCommunication>>,
+    publication: Semaphore,
     pub(super) pending_work_wake: Notify,
 }
 
@@ -191,13 +221,43 @@ impl PendingMailboxCommunication {
     }
 }
 
+impl Session {
+    /// Check and publish against one live turn. Never wait for the second lock
+    /// with the turn locked, so cancellation and teardown can still proceed.
+    pub(super) async fn lock_active_with<'a, T>(
+        &'a self,
+        other: &'a Mutex<T>,
+    ) -> (
+        AsyncMutexGuard<'a, Option<ActiveTurn>>,
+        AsyncMutexGuard<'a, T>,
+    ) {
+        // Keep competing publishers from repeatedly queuing behind each other.
+        let _permit = self
+            .input_queue
+            .publication
+            .acquire()
+            .await
+            .unwrap_or_else(|_| unreachable!("input publication remains open"));
+        loop {
+            {
+                let active = self.active_turn.lock().await;
+                if let Ok(guard) = other.try_lock() {
+                    return (active, guard);
+                }
+            }
+            drop(other.lock().await);
+        }
+    }
+}
+
 impl InputQueue {
     pub(crate) fn new() -> Self {
         let (activity_tx, _) = watch::channel(InputQueueActivity::Mailbox);
         Self {
             activity_tx,
             controller: None,
-            mailbox_pending_mails: Mutex::new(VecDeque::new()),
+            mailbox_pending_mails: StdMutex::new(VecDeque::new()),
+            publication: Semaphore::new(/*permits*/ 1),
             pending_work_wake: Notify::new(),
         }
     }
@@ -220,6 +280,14 @@ impl InputQueue {
         self.activity_tx.send_replace(InputQueueActivity::Mailbox);
     }
 
+    /// The sampler can hold `active_turn` here. Keep mailbox work synchronous
+    /// and release this guard before acquiring `active_turn`.
+    fn lock_mailbox(&self) -> MutexGuard<'_, VecDeque<PendingMailboxCommunication>> {
+        self.mailbox_pending_mails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn read_mailbox(&self, pending: &mut VecDeque<PendingMailboxCommunication>) {
         if let Some((thread_id, control, _)) = &self.controller {
             pending.extend(
@@ -233,35 +301,16 @@ impl InputQueue {
         }
     }
 
-    pub(crate) async fn subscribe_activity(
-        &self,
-        turn_state: Option<&Mutex<TurnState>>,
-    ) -> (
-        watch::Receiver<InputQueueActivity>,
-        Option<InputQueueActivity>,
-    ) {
-        let activity_rx = self.activity_tx.subscribe();
-        let turn_activity = if let Some(turn_state) = turn_state {
-            turn_state.lock().await.pending_input.pending_activity()
-        } else {
-            None
-        };
-        let pending_activity = if let Some(activity) = turn_activity {
-            Some(activity)
-        } else if self.has_pending_mailbox_items().await {
-            Some(InputQueueActivity::Mailbox)
-        } else {
-            None
-        };
-        (activity_rx, pending_activity)
+    pub(super) fn subscribe_activity(&self) -> watch::Receiver<InputQueueActivity> {
+        self.activity_tx.subscribe()
     }
 
-    pub(crate) async fn enqueue_mailbox_communication(
+    pub(crate) fn enqueue_mailbox_communication(
         &self,
         communication: crate::PendingAgentMessage,
         start_options: TurnStartOptions,
     ) {
-        let mut pending = self.mailbox_pending_mails.lock().await;
+        let mut pending = self.lock_mailbox();
         // Mail retained while unloaded precedes new submissions to the loaded session.
         self.read_mailbox(&mut pending);
         pending.push_back(PendingMailboxCommunication::new(
@@ -273,26 +322,27 @@ impl InputQueue {
 
     /// Turn-local input drains before the mailbox. Keep queue-only mail behind a
     /// pending task, even if that task has to wait for the next turn.
-    pub(super) async fn try_enqueue_after_followup(
-        &self,
-        items: &mut Vec<ResponseItemEnvelope>,
-    ) -> bool {
-        let mut pending = self.mailbox_pending_mails.lock().await;
+    pub(super) fn try_enqueue_after_followup(&self, items: &mut Vec<ResponseItemEnvelope>) -> bool {
+        let mut pending = self.lock_mailbox();
         if pending.iter().any(|mail| mail.communication.trigger_turn)
             && items.iter().all(|item| item.metadata.is_none())
             && super::inject::plaintext_agent_messages(items.iter().map(|item| &item.item))
                 .is_some()
         {
             // Between turns the mailbox is the only owner of these IDs.
-            items.retain(|item| {
-                let Some(id) = item.item.id() else {
-                    return true;
-                };
-                !pending
-                    .iter()
-                    .flat_map(|mail| &mail.injected_after)
-                    .any(|queued| queued.item.id() == Some(id))
-            });
+            let mut queued_ids = pending
+                .iter()
+                .flat_map(|mail| &mail.injected_after)
+                .filter_map(|queued| queued.item.id());
+            if items.len() > 1 && items.iter().any(|item| item.item.id().is_some()) {
+                let queued_ids = queued_ids.collect::<HashSet<_>>();
+                items.retain(|item| item.item.id().is_none_or(|id| !queued_ids.contains(id)));
+            } else if let [item] = items.as_slice()
+                && let Some(id) = item.item.id()
+                && queued_ids.any(|queued| queued == id)
+            {
+                items.clear();
+            }
             if !items.is_empty()
                 && let Some(tail) = pending.back_mut()
             {
@@ -305,72 +355,43 @@ impl InputQueue {
         false
     }
 
-    pub(super) async fn take_injected_mail(&self) -> Vec<ResponseItemEnvelope> {
-        self.mailbox_pending_mails
-            .lock()
-            .await
+    pub(super) fn take_injected_mail(&self) -> Vec<ResponseItemEnvelope> {
+        self.lock_mailbox()
             .iter_mut()
             .flat_map(|mail| std::mem::take(&mut mail.injected_after))
             .collect()
     }
 
-    pub(crate) async fn has_pending_mailbox_items(&self) -> bool {
-        !self.mailbox_pending_mails.lock().await.is_empty()
+    pub(crate) fn has_pending_mailbox_items(&self) -> bool {
+        !self.lock_mailbox().is_empty()
             || self
                 .controller
                 .as_ref()
                 .is_some_and(|(_, _, updates)| *updates.borrow())
     }
 
-    /// Native and injected mail qualify only while the matching turn still accepts mail.
-    pub(crate) async fn should_preempt_sampling_for_mail(
-        &self,
-        active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
-    ) -> bool {
-        let native_mail_pending = self.has_pending_mailbox_items().await;
-        let Some(turn_state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
-            return false;
-        };
-        let turn_state = turn_state.lock().await;
-        turn_state.accepts_mailbox_delivery_for_current_turn()
-            && (native_mail_pending
-                || turn_state.pending_input.items.iter().any(|entry| {
-                    matches!(
-                        &entry.input,
-                        TurnInput::ResponseItem(ResponseItemEnvelope {
-                            item: ResponseItem::AgentMessage { .. },
-                            ..
-                        })
-                    )
-                }))
-    }
-
-    pub(crate) async fn has_trigger_turn_mailbox_items(&self) -> bool {
+    pub(crate) fn has_trigger_turn_mailbox_items(&self) -> bool {
         self.has_mailbox_items_matching(|mail| mail.trigger_turn)
-            .await
     }
 
-    pub(crate) async fn has_mailbox_items_matching(
+    pub(crate) fn has_mailbox_items_matching(
         &self,
         predicate: impl Fn(&crate::PendingAgentMessage) -> bool,
     ) -> bool {
-        self.mailbox_pending_mails
-            .lock()
-            .await
+        self.lock_mailbox()
             .iter()
             .any(|mail| predicate(&mail.communication))
     }
 
-    pub(crate) async fn drain_mailbox(&self) -> Vec<PendingMailboxCommunication> {
-        let mut pending = self.mailbox_pending_mails.lock().await;
+    pub(crate) fn drain_mailbox(&self) -> Vec<PendingMailboxCommunication> {
+        let mut pending = self.lock_mailbox();
         self.read_mailbox(&mut pending);
         pending.drain(..).collect()
     }
 
-    pub(crate) async fn pending_wake_options(&self) -> Option<TurnStartOptions> {
-        let mut mails = self.mailbox_pending_mails.lock().await;
-        self.read_mailbox(&mut mails);
+    pub(crate) fn pending_wake_options(&self) -> Option<TurnStartOptions> {
+        // Controller mail never triggers a turn. Leave it for the session that takes delivery.
+        let mails = self.lock_mailbox();
         let mut options = Self::trigger_turn_options(&mails)?;
         if let Some(mail) = mails.iter().find(|mail| mail.communication.trigger_turn) {
             options.initiating_agent_path = Some(mail.communication.author.clone());
@@ -408,82 +429,35 @@ impl InputQueue {
         Some(start_options)
     }
 
-    pub(crate) async fn drain_mailbox_input_items(&self) -> (Vec<TurnInput>, TurnStartOptions) {
-        let mut pending_mails = self.mailbox_pending_mails.lock().await;
+    pub(crate) fn drain_mailbox_input_items(&self) -> Vec<TurnInput> {
+        let mut pending_mails = self.lock_mailbox();
         self.read_mailbox(&mut pending_mails);
-        let start_options = Self::trigger_turn_options(&pending_mails).unwrap_or_default();
-        let items = pending_mails
+        pending_mails
             .drain(..)
             .flat_map(|mail| {
                 std::iter::once(TurnInput::InterAgentCommunication(mail.communication))
                     .chain(mail.injected_after.into_iter().map(TurnInput::ResponseItem))
             })
-            .collect();
-        (items, start_options)
+            .collect()
     }
 
-    pub(crate) async fn turn_state_for_sub_id(
+    /// Clear the stopped task's waiters. Return unread results to the mailbox.
+    pub(crate) async fn clear_pending(
         &self,
-        active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
-    ) -> Option<Arc<Mutex<TurnState>>> {
-        let active = active_turn.lock().await;
-        active.as_ref().and_then(|active_turn| {
-            active_turn
-                .task
-                .as_ref()
-                .is_some_and(|task| task.turn_context.sub_id == sub_id)
-                .then(|| Arc::clone(&active_turn.turn_state))
-        })
-    }
-
-    pub(crate) async fn has_pending_user_input(
-        &self,
-        active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
-    ) -> bool {
-        let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
-            return false;
-        };
-        state.lock().await.pending_input.has_user_input()
-    }
-
-    /// Signal once a user message is queued for this sampling request.
-    pub(crate) async fn watch_user_input(
-        &self,
-        active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
-        interrupt: CancellationToken,
-    ) -> Option<AbortOnDropHandle<()>> {
-        let turn_state = self.turn_state_for_sub_id(active_turn, sub_id).await?;
-        // Subscribe before inspecting the queue so an arrival cannot be missed.
-        let mut activity = self.activity_tx.subscribe();
-        Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            loop {
-                if turn_state.lock().await.pending_input.has_user_input() {
-                    interrupt.cancel();
-                    return;
-                }
-                if activity.changed().await.is_err() {
-                    return;
-                }
-            }
-        })))
-    }
-
-    /// Clear any pending waiters and input buffered for the current turn.
-    pub(crate) async fn clear_pending(&self, active_turn: &ActiveTurn) {
+        state: &Mutex<TurnState>,
+        prompts: &super::prompts::Prompts,
+        pending: TurnInputQueue,
+    ) {
         // Pending mail can own extension attachments whose destructors need the lock released.
         let pending_input = {
-            let mut turn_state = active_turn.turn_state.lock().await;
-            active_turn.prompts.clear();
+            let mut turn_state = state.lock().await;
+            prompts.clear();
             turn_state.clear_pending_waiters();
-            std::mem::take(&mut turn_state.pending_input)
+            pending.into_items()
         };
         // A terminal result still in the queue has no writer yet. Keep it available
         // to the next turn or to the source writer during a graceful drain.
         let results: Vec<_> = pending_input
-            .items
             .into_iter()
             .filter_map(|entry| match entry.input {
                 TurnInput::InterAgentCommunication(message) => message.into_unread_result(),
@@ -491,7 +465,7 @@ impl InputQueue {
             })
             .collect();
         if !results.is_empty() {
-            let mut pending = self.mailbox_pending_mails.lock().await;
+            let mut pending = self.lock_mailbox();
             for communication in results.into_iter().rev() {
                 pending.push_front(PendingMailboxCommunication::new(
                     communication,
@@ -501,161 +475,208 @@ impl InputQueue {
         }
     }
 
-    pub(crate) async fn defer_mailbox_delivery_to_next_turn(
+    pub(super) fn enqueue_and_notify(
         &self,
-        active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
+        queue: &mut TurnInputQueue,
+        input: impl IntoIterator<Item = impl Into<InputQueueEntry>>,
     ) {
-        let turn_state = self.turn_state_for_sub_id(active_turn, sub_id).await;
-        let Some(turn_state) = turn_state else {
-            return;
-        };
-        let mut turn_state = turn_state.lock().await;
-        // Explicit same-turn work still needs a follow-up. Queue-only agent mail does not: keep
-        // it pending so task completion records it for the next turn without sampling again.
-        if turn_state
-            .pending_input
-            .items
-            .iter()
-            .any(|entry| !entry.input.is_queue_only_mail())
-        {
-            return;
+        let start = queue.items.len();
+        queue.extend(input);
+        let added = &queue.items[start..];
+        if added.is_empty() || added.iter().any(|entry| !entry.input.is_queue_only_mail()) {
+            queue.mail_deferred = false;
         }
-        turn_state.set_mailbox_delivery_phase(MailboxDeliveryPhase::NextTurn);
-    }
-
-    pub(crate) async fn accept_mailbox_delivery_for_current_turn(
-        &self,
-        active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
-    ) {
-        let turn_state = self.turn_state_for_sub_id(active_turn, sub_id).await;
-        let Some(turn_state) = turn_state else {
-            return;
-        };
-        self.accept_mailbox_delivery_for_turn_state(turn_state.as_ref())
-            .await;
-    }
-
-    pub(super) async fn accept_mailbox_delivery_for_turn_state(
-        &self,
-        turn_state: &Mutex<TurnState>,
-    ) {
-        turn_state
-            .lock()
-            .await
-            .accept_mailbox_delivery_for_current_turn();
-    }
-
-    pub(super) async fn extend_pending_input_and_notify_for_turn_state(
-        &self,
-        turn_state: &Mutex<TurnState>,
-        input: Vec<impl Into<InputQueueEntry>>,
-    ) {
-        let input: Vec<InputQueueEntry> = input.into_iter().map(Into::into).collect();
-        let activity = input.iter().map(|entry| entry.input.wait_activity()).max();
-        let queue_only_mail =
-            !input.is_empty() && input.iter().all(|entry| entry.input.is_queue_only_mail());
+        if let Some(preempt) = queue.preempt.upgrade()
+            && added
+                .iter()
+                .any(|entry| matches!(entry.input, TurnInput::UserInput { .. }))
         {
-            let mut turn_state = turn_state.lock().await;
-            turn_state.pending_input.notified_activity =
-                turn_state.pending_input.notified_activity.max(activity);
-            turn_state.pending_input.items.extend(input);
-            if !queue_only_mail {
-                turn_state.accept_mailbox_delivery_for_current_turn();
-            }
+            preempt.cancel();
         }
+        let activity = added.iter().map(|entry| entry.input.wait_activity()).max();
+        queue.notified_activity = queue.notified_activity.max(activity);
         self.activity_tx
             .send_replace(activity.unwrap_or(InputQueueActivity::Steer));
     }
 
-    pub(crate) async fn extend_pending_input_for_turn_state(
-        &self,
-        turn_state: &Mutex<TurnState>,
-        input: Vec<impl Into<InputQueueEntry>>,
-    ) {
-        let input = input.into_iter().map(Into::into);
-        turn_state.lock().await.pending_input.items.extend(input);
-    }
-
-    pub(crate) async fn take_pending_input_for_turn_state(
-        &self,
-        turn_state: &Mutex<TurnState>,
-    ) -> Vec<InputQueueEntry> {
-        std::mem::take(&mut turn_state.lock().await.pending_input).items
-    }
-
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
-    pub(crate) async fn get_pending_input(
-        &self,
-        active_turn: &Mutex<Option<ActiveTurn>>,
-    ) -> (Vec<InputQueueEntry>, TurnStartOptions) {
-        let (pending_input, accepts_mailbox_delivery) = {
-            let mut active = active_turn.lock().await;
-            match active.as_mut() {
-                Some(active_turn) => {
-                    let mut turn_state = active_turn.turn_state.lock().await;
-                    let accepts_mailbox_delivery =
-                        turn_state.accepts_mailbox_delivery_for_current_turn();
-                    let pending_input = if accepts_mailbox_delivery {
-                        // Claim the batch under the same lock that suspension checks.
-                        if let Some(task) = &active_turn.task
-                            && task.turn_context.config.multi_agent_v2.disable_native_tools
-                        {
-                            task.turn_context
-                                .extension_data
-                                .insert(PendingInputInFlight);
-                        }
-                        std::mem::take(&mut turn_state.pending_input).items
-                    } else {
-                        Vec::new()
-                    };
-                    (pending_input, accepts_mailbox_delivery)
-                }
-                None => (Vec::new(), true),
-            }
-        };
-        if !accepts_mailbox_delivery {
-            return (pending_input, TurnStartOptions::default());
+    fn take_eligible(&self, task: &mut RunningTask) -> Vec<InputQueueEntry> {
+        if task.pending_input.mail_deferred {
+            return Vec::new();
         }
-        let (mailbox_items, start_options) = self.drain_mailbox_input_items().await;
-        let mut pending_input = pending_input;
+        let mailbox_items = self.drain_mailbox_input_items();
+        if task.turn_context.config.multi_agent_v2.disable_native_tools {
+            task.turn_context
+                .extension_data
+                .insert(PendingInputInFlight);
+        }
+        let mut pending_input = task.pending_input.take();
         pending_input.extend(mailbox_items.into_iter().map(InputQueueEntry::from));
-        (pending_input, start_options)
+        pending_input
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state reads must remain atomic"
-    )]
-    pub(crate) async fn has_pending_input(&self, active_turn: &Mutex<Option<ActiveTurn>>) -> bool {
-        let (has_turn_pending_input, accepts_mailbox_delivery) = {
-            let active = active_turn.lock().await;
-            match active.as_ref() {
-                Some(active_turn) => {
-                    let turn_state = active_turn.turn_state.lock().await;
-                    (
-                        !turn_state.pending_input.is_empty(),
-                        turn_state.accepts_mailbox_delivery_for_current_turn(),
-                    )
-                }
-                None => (false, true),
-            }
+    fn pending_activity(
+        &self,
+        turn_activity: Option<InputQueueActivity>,
+    ) -> Option<InputQueueActivity> {
+        if turn_activity.is_some() {
+            turn_activity
+        } else if self.has_pending_mailbox_items() {
+            Some(InputQueueActivity::Mailbox)
+        } else {
+            None
+        }
+    }
+}
+
+impl Session {
+    pub(crate) async fn subscribe_input_activity(
+        &self,
+        matches: impl FnOnce(&TurnContext) -> bool,
+    ) -> (
+        watch::Receiver<InputQueueActivity>,
+        Option<InputQueueActivity>,
+    ) {
+        let (activity, pending) = {
+            let active = self.active_turn.lock().await;
+            let activity = self.input_queue.subscribe_activity();
+            let pending = active
+                .as_ref()
+                .and_then(ActiveTurn::task)
+                .filter(|task| matches(&task.turn_context))
+                .and_then(|task| task.pending_input.pending_activity());
+            (activity, pending)
         };
-        if !accepts_mailbox_delivery {
+        (activity, self.input_queue.pending_activity(pending))
+    }
+
+    /// A delayed callback must not change the task that recovered the same turn ID.
+    pub(crate) async fn turn_state_for(
+        &self,
+        context: &TurnContext,
+    ) -> Option<Arc<Mutex<TurnState>>> {
+        let active = self.active_turn.lock().await;
+        let turn = active.as_ref()?;
+        turn.task_for(context)?;
+        Some(Arc::clone(&turn.turn_state))
+    }
+
+    /// Only the worker still serving this turn can plan a follow-up step.
+    pub(crate) async fn has_input_for_sampling(&self, context: &TurnContext) -> CodexResult<bool> {
+        let active = self.active_turn.lock().await;
+        let task = active
+            .as_ref()
+            .and_then(|turn| turn.task_for(context))
+            .ok_or(CodexErr::TurnAborted)?;
+        if task.pending_input.mail_deferred {
+            return Ok(false);
+        }
+        if !task.pending_input.is_empty() {
+            return Ok(true);
+        }
+        Ok(self.input_queue.has_pending_mailbox_items())
+    }
+
+    /// A replaced worker can still reach the next sampling step during cancellation.
+    pub(super) async fn take_for_sampling(
+        &self,
+        ctx: &TurnContext,
+    ) -> CodexResult<Vec<InputQueueEntry>> {
+        let mut active = self.active_turn.lock().await;
+        let task = active
+            .as_mut()
+            .and_then(|turn| turn.task_for_mut(ctx))
+            .ok_or(CodexErr::TurnAborted)?;
+        Ok(self.input_queue.take_eligible(task))
+    }
+
+    /// Native and injected mail qualify only while the matching turn still accepts mail.
+    pub(super) async fn should_preempt_sampling_for_mail(&self, context: &TurnContext) -> bool {
+        let native_mail_pending = self.input_queue.has_pending_mailbox_items();
+        let active = self.active_turn.lock().await;
+        let Some(task) = active.as_ref().and_then(|turn| turn.task_for(context)) else {
             return false;
+        };
+        !task.pending_input.mail_deferred
+            && (native_mail_pending
+                || task.pending_input.items.iter().any(|entry| {
+                    matches!(
+                        &entry.input,
+                        TurnInput::ResponseItem(ResponseItemEnvelope {
+                            item: ResponseItem::AgentMessage { .. },
+                            ..
+                        })
+                    )
+                }))
+    }
+
+    pub(super) async fn has_pending_user_input(&self, context: &TurnContext) -> bool {
+        let active = self.active_turn.lock().await;
+        active
+            .as_ref()
+            .and_then(|turn| turn.task_for(context))
+            .is_some_and(|task| task.pending_input.has_user_input())
+    }
+
+    /// Only one request samples this turn at a time. Dropping the returned handle
+    /// stops listening even if a tool keeps a clone of the token.
+    pub(super) async fn watch_user_input(
+        &self,
+        context: &TurnContext,
+        interrupt: CancellationToken,
+    ) -> Option<Arc<CancellationToken>> {
+        let mut active = self.active_turn.lock().await;
+        let task = active
+            .as_mut()
+            .and_then(|turn| turn.task_for_mut(context))?;
+        if task.pending_input.has_user_input() {
+            interrupt.cancel();
+            return None;
         }
-        if has_turn_pending_input {
-            return true;
+        let interrupt = Arc::new(interrupt);
+        task.pending_input.preempt = Arc::downgrade(&interrupt);
+        Some(interrupt)
+    }
+
+    pub(crate) async fn accept_mailbox_delivery_for_current_turn(&self, context: &TurnContext) {
+        let mut active = self.active_turn.lock().await;
+        if let Some(task) = active.as_mut().and_then(|turn| turn.task_for_mut(context)) {
+            task.pending_input.mail_deferred = false;
         }
-        self.has_pending_mailbox_items().await
+    }
+
+    pub(crate) async fn defer_mailbox_delivery_to_next_turn(&self, context: &TurnContext) {
+        let mut active = self.active_turn.lock().await;
+        let Some(task) = active.as_mut().and_then(|turn| turn.task_for_mut(context)) else {
+            return;
+        };
+        // Explicit same-turn work still needs a follow-up. Queue-only agent mail does not: keep
+        // it pending so task completion records it for the next turn without sampling again.
+        task.pending_input.mail_deferred = task
+            .pending_input
+            .items
+            .iter()
+            .all(|entry| entry.input.is_queue_only_mail());
     }
 }
 
 impl TurnInputQueue {
+    pub(crate) fn extend(&mut self, input: impl IntoIterator<Item = impl Into<InputQueueEntry>>) {
+        self.items
+            .extend(input.into_iter().map(Into::<InputQueueEntry>::into));
+    }
+
+    pub(crate) fn has_follow_up(&self) -> bool {
+        !self.mail_deferred && !self.is_empty()
+    }
+
+    pub(crate) fn into_items(self) -> Vec<InputQueueEntry> {
+        self.items
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<InputQueueEntry> {
+        std::mem::take(self).into_items()
+    }
+
     pub(crate) fn has_user_input(&self) -> bool {
         self.items
             .iter()
@@ -688,6 +709,23 @@ mod tests {
     use codex_user_input::ResolvedUserInput;
     use pretty_assertions::assert_eq;
 
+    impl InputQueue {
+        pub(crate) async fn get_pending_input(
+            &self,
+            active_turn: &Mutex<Option<ActiveTurn>>,
+        ) -> Vec<InputQueueEntry> {
+            let mut active = active_turn.lock().await;
+            if let Some(task) = active.as_mut().and_then(ActiveTurn::task_mut) {
+                self.take_eligible(task)
+            } else {
+                self.drain_mailbox_input_items()
+                    .into_iter()
+                    .map(InputQueueEntry::from)
+                    .collect()
+            }
+        }
+    }
+
     #[test]
     fn user_input_extension_data_round_trips_without_changing_legacy_input() {
         let legacy = serde_json::json!({"UserInput": {"content": [], "client_id": "m"}});
@@ -701,7 +739,11 @@ mod tests {
     }
 
     #[test_case::test_case("ResponseItem", TurnInput::ResponseItem)]
-    #[test_case::test_case("FunctionCallOutput", TurnInput::FunctionCallOutput)]
+    #[test_case::test_case("FunctionCallOutput", |item| TurnInput::FunctionCallOutput {
+        item,
+        kind: None,
+        is_steer: false,
+    })]
     fn response_item_serde_preserves_legacy_shape_and_rejects_metadata(
         variant: &str,
         wrap: fn(ResponseItemEnvelope) -> TurnInput,
@@ -730,7 +772,8 @@ mod tests {
                 "metadata": {"client_authored": true}
             }
         });
-        let (TurnInput::ResponseItem(envelope) | TurnInput::FunctionCallOutput(envelope)) =
+        let (TurnInput::ResponseItem(envelope)
+        | TurnInput::FunctionCallOutput { item: envelope, .. }) =
             serde_json::from_value(forged).unwrap()
         else {
             panic!("expected response item");
@@ -744,12 +787,28 @@ mod tests {
                 "metadata": {"harness_authored_configuration": true}
             }
         });
-        let (TurnInput::ResponseItem(envelope) | TurnInput::FunctionCallOutput(envelope)) =
+        let (TurnInput::ResponseItem(envelope)
+        | TurnInput::FunctionCallOutput { item: envelope, .. }) =
             serde_json::from_value(forged_configuration).unwrap()
         else {
             panic!("expected response item");
         };
         assert!(envelope.metadata.is_none());
+    }
+
+    #[test_case::test_case("delegation")]
+    #[test_case::test_case("automation")]
+    #[test_case::test_case("toolResult")]
+    fn queued_output_preserves_kind(kind: &str) {
+        let value = serde_json::json!({"FunctionCallOutput": {
+            "type": "function_call_output",
+            "name": "example",
+            "output": "hello",
+            "kind": kind,
+            "is_steer": true,
+        }});
+        let input = serde_json::from_value::<TurnInput>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap(), value);
     }
 
     fn make_mail(
@@ -770,8 +829,8 @@ mod tests {
     #[tokio::test]
     async fn input_queue_notifies_mailbox_subscribers() {
         let input_queue = InputQueue::new();
-        let (mut activity_rx, pending_activity) =
-            input_queue.subscribe_activity(/*turn_state*/ None).await;
+        let mut activity_rx = input_queue.subscribe_activity();
+        let pending_activity = input_queue.pending_activity(/*turn_activity*/ None);
         assert_eq!(pending_activity, None);
 
         let mail_one = make_mail(
@@ -780,18 +839,14 @@ mod tests {
             "one",
             /*trigger_turn*/ false,
         );
-        input_queue
-            .enqueue_mailbox_communication(mail_one.into(), Default::default())
-            .await;
+        input_queue.enqueue_mailbox_communication(mail_one.into(), Default::default());
         let mail_two = make_mail(
             AgentPath::root(),
             AgentPath::try_from("/root/worker").expect("agent path"),
             "two",
             /*trigger_turn*/ false,
         );
-        input_queue
-            .enqueue_mailbox_communication(mail_two.into(), Default::default())
-            .await;
+        input_queue.enqueue_mailbox_communication(mail_two.into(), Default::default());
 
         activity_rx.changed().await.expect("mailbox update");
         assert_eq!(
@@ -803,21 +858,19 @@ mod tests {
     #[tokio::test]
     async fn input_queue_distinguishes_new_agent_input_from_pending_steering() {
         let input_queue = InputQueue::new();
-        let turn_state = Mutex::new(TurnState::default());
-        let (mut activity_rx, pending_activity) =
-            input_queue.subscribe_activity(Some(&turn_state)).await;
+        let mut queue = TurnInputQueue::default();
+        let mut activity_rx = input_queue.subscribe_activity();
+        let pending_activity = input_queue.pending_activity(queue.pending_activity());
         assert_eq!(pending_activity, None);
 
-        input_queue
-            .extend_pending_input_and_notify_for_turn_state(
-                &turn_state,
-                vec![TurnInput::UserInput {
-                    metadata: Default::default(),
-                    content: vec![ResolvedUserInput::text("steer".to_string())],
-                    client_id: None,
-                }],
-            )
-            .await;
+        input_queue.enqueue_and_notify(
+            &mut queue,
+            [TurnInput::UserInput {
+                metadata: Default::default(),
+                content: vec![ResolvedUserInput::text("steer".to_string())],
+                client_id: None,
+            }],
+        );
 
         activity_rx.changed().await.expect("steer update");
         assert_eq!(*activity_rx.borrow_and_update(), InputQueueActivity::Steer);
@@ -828,94 +881,58 @@ mod tests {
             "follow-up",
             /*trigger_turn*/ true,
         );
-        input_queue
-            .extend_pending_input_and_notify_for_turn_state(
-                &turn_state,
-                vec![TurnInput::InterAgentCommunication(mail.into())],
-            )
-            .await;
+        input_queue.enqueue_and_notify(
+            &mut queue,
+            [TurnInput::InterAgentCommunication(mail.into())],
+        );
         activity_rx.changed().await.expect("mailbox update");
         assert_eq!(
             *activity_rx.borrow_and_update(),
             InputQueueActivity::Mailbox
         );
-        assert_eq!(
-            input_queue.subscribe_activity(Some(&turn_state)).await.1,
-            Some(InputQueueActivity::Steer)
-        );
+        assert_eq!(queue.pending_activity(), Some(InputQueueActivity::Steer));
     }
 
-    #[tokio::test]
-    async fn input_queue_reports_already_pending_steer() {
+    #[test]
+    fn input_queue_reports_already_pending_steer() {
         let input_queue = InputQueue::new();
-        let turn_state = Mutex::new(TurnState::default());
+        let mut queue = TurnInputQueue::default();
         let passive_output: TurnInput = serde_json::from_value(serde_json::json!({
             "ResponseItem": {"type": "function_call_output", "name": "notify", "output": "passive"}
         }))
         .unwrap();
-        input_queue
-            .extend_pending_input_for_turn_state(&turn_state, vec![passive_output.clone()])
-            .await;
-        assert_eq!(
-            input_queue.subscribe_activity(Some(&turn_state)).await.1,
-            None
-        );
-        input_queue
-            .extend_pending_input_and_notify_for_turn_state(
-                &turn_state,
-                vec![passive_output.clone()],
-            )
-            .await;
-        assert_eq!(
-            input_queue.subscribe_activity(Some(&turn_state)).await.1,
-            Some(InputQueueActivity::Steer)
-        );
+        queue.extend([passive_output.clone()]);
+        assert_eq!(queue.pending_activity(), None);
+        input_queue.enqueue_and_notify(&mut queue, [passive_output.clone()]);
+        assert_eq!(queue.pending_activity(), Some(InputQueueActivity::Steer));
         // Consuming the injection must not make later passive context wake a wait.
-        input_queue
-            .take_pending_input_for_turn_state(&turn_state)
-            .await;
-        input_queue
-            .extend_pending_input_for_turn_state(&turn_state, vec![passive_output])
-            .await;
-        assert_eq!(
-            input_queue.subscribe_activity(Some(&turn_state)).await.1,
-            None
-        );
+        queue.take();
+        queue.extend([passive_output]);
+        assert_eq!(queue.pending_activity(), None);
         let communication = make_mail(
             AgentPath::root(),
             AgentPath::try_from("/root/worker").expect("agent path"),
             "already pending mail",
             /*trigger_turn*/ false,
         );
-        input_queue
-            .extend_pending_input_for_turn_state(
-                &turn_state,
-                vec![TurnInput::InterAgentCommunication(communication.into())],
-            )
-            .await;
-        assert_eq!(
-            input_queue.subscribe_activity(Some(&turn_state)).await.1,
-            Some(InputQueueActivity::Mailbox)
+        queue.extend([TurnInput::InterAgentCommunication(communication.into())]);
+        assert_eq!(queue.pending_activity(), Some(InputQueueActivity::Mailbox));
+        input_queue.enqueue_and_notify(
+            &mut queue,
+            [TurnInput::UserInput {
+                metadata: Default::default(),
+                content: vec![ResolvedUserInput::text("already pending".to_string())],
+                client_id: None,
+            }],
         );
-        input_queue
-            .extend_pending_input_and_notify_for_turn_state(
-                &turn_state,
-                vec![TurnInput::UserInput {
-                    metadata: Default::default(),
-                    content: vec![ResolvedUserInput::text("already pending".to_string())],
-                    client_id: None,
-                }],
-            )
-            .await;
 
-        let (_activity_rx, pending_activity) =
-            input_queue.subscribe_activity(Some(&turn_state)).await;
+        let pending_activity = input_queue.pending_activity(queue.pending_activity());
 
         assert_eq!(pending_activity, Some(InputQueueActivity::Steer));
     }
 
-    #[tokio::test]
-    async fn input_queue_drains_mailbox_in_delivery_order() {
+    #[test]
+    fn input_queue_drains_mailbox_in_delivery_order() {
         let input_queue = InputQueue::new();
         let mail_one = make_mail(
             AgentPath::root(),
@@ -930,25 +947,21 @@ mod tests {
             /*trigger_turn*/ true,
         );
 
-        input_queue
-            .enqueue_mailbox_communication(mail_one.clone().into(), Default::default())
-            .await;
-        input_queue
-            .enqueue_mailbox_communication(mail_two.clone().into(), Default::default())
-            .await;
+        input_queue.enqueue_mailbox_communication(mail_one.clone().into(), Default::default());
+        input_queue.enqueue_mailbox_communication(mail_two.clone().into(), Default::default());
 
         assert_eq!(
-            input_queue.drain_mailbox_input_items().await.0,
+            input_queue.drain_mailbox_input_items(),
             vec![
                 TurnInput::InterAgentCommunication(mail_one.into()),
                 TurnInput::InterAgentCommunication(mail_two.into())
             ]
         );
-        assert!(!input_queue.has_pending_mailbox_items().await);
+        assert!(!input_queue.has_pending_mailbox_items());
     }
 
-    #[tokio::test]
-    async fn input_queue_uses_unambiguous_trigger_parent_and_first_root() {
+    #[test]
+    fn input_queue_uses_unambiguous_trigger_parent_and_first_root() {
         let (parent, peer, root, root2) = (Some("a"), Some("b"), Some("r"), Some("s"));
         for (pending_mails, expected_parent_turn_id, expected_root_turn_id) in [
             (Vec::new(), None, None),
@@ -974,19 +987,16 @@ mod tests {
         ] {
             let input_queue = InputQueue::new();
             for (trigger_turn, parent_turn_id, root_turn_id) in pending_mails {
-                input_queue
-                    .enqueue_mailbox_communication(
-                        make_mail(AgentPath::root(), AgentPath::root(), "task", trigger_turn)
-                            .into(),
-                        TurnStartOptions {
-                            parent_turn_id: parent_turn_id.map(str::to_string),
-                            root_turn_id: root_turn_id.map(str::to_string),
-                            ..Default::default()
-                        },
-                    )
-                    .await;
+                input_queue.enqueue_mailbox_communication(
+                    make_mail(AgentPath::root(), AgentPath::root(), "task", trigger_turn).into(),
+                    TurnStartOptions {
+                        parent_turn_id: parent_turn_id.map(str::to_string),
+                        root_turn_id: root_turn_id.map(str::to_string),
+                        ..Default::default()
+                    },
+                );
             }
-            let (_, start_options) = input_queue.drain_mailbox_input_items().await;
+            let start_options = input_queue.pending_wake_options().unwrap_or_default();
             assert_eq!(
                 start_options.parent_turn_id.as_deref(),
                 expected_parent_turn_id
@@ -995,8 +1005,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn input_queue_uses_latest_followup_choice_and_ignores_queue_only_mail() {
+    #[test]
+    fn input_queue_uses_latest_followup_choice_and_ignores_queue_only_mail() {
         use codex_protocol::turn_input::CyberAccessProgram;
 
         for latest in [Some(CyberAccessProgram::Standard), None] {
@@ -1006,24 +1016,21 @@ mod tests {
                 (true, latest),
                 (false, Some(CyberAccessProgram::DaybreakRed)),
             ] {
-                input_queue
-                    .enqueue_mailbox_communication(
-                        make_mail(AgentPath::root(), AgentPath::root(), "task", trigger_turn)
-                            .into(),
-                        TurnStartOptions {
-                            cyber_access_program: program,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
+                input_queue.enqueue_mailbox_communication(
+                    make_mail(AgentPath::root(), AgentPath::root(), "task", trigger_turn).into(),
+                    TurnStartOptions {
+                        cyber_access_program: program,
+                        ..Default::default()
+                    },
+                );
             }
-            let (_, start_options) = input_queue.drain_mailbox_input_items().await;
+            let start_options = input_queue.pending_wake_options().unwrap_or_default();
             assert_eq!(start_options.cyber_access_program, latest);
         }
     }
 
-    #[tokio::test]
-    async fn input_queue_tracks_pending_trigger_turn_mail() {
+    #[test]
+    fn input_queue_tracks_pending_trigger_turn_mail() {
         let input_queue = InputQueue::new();
 
         let queued_mail = make_mail(
@@ -1032,10 +1039,8 @@ mod tests {
             "queued",
             /*trigger_turn*/ false,
         );
-        input_queue
-            .enqueue_mailbox_communication(queued_mail.into(), Default::default())
-            .await;
-        assert!(!input_queue.has_trigger_turn_mailbox_items().await);
+        input_queue.enqueue_mailbox_communication(queued_mail.into(), Default::default());
+        assert!(!input_queue.has_trigger_turn_mailbox_items());
 
         let trigger_mail = make_mail(
             AgentPath::root(),
@@ -1043,9 +1048,7 @@ mod tests {
             "wake",
             /*trigger_turn*/ true,
         );
-        input_queue
-            .enqueue_mailbox_communication(trigger_mail.into(), Default::default())
-            .await;
-        assert!(input_queue.has_trigger_turn_mailbox_items().await);
+        input_queue.enqueue_mailbox_communication(trigger_mail.into(), Default::default());
+        assert!(input_queue.has_trigger_turn_mailbox_items());
     }
 }

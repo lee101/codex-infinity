@@ -32,6 +32,8 @@ pub(crate) struct MessageHistoryMetadata {
 /// A profile name does not imply that we know the profile's full definition.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ConfirmedPermissions {
+    /// The legacy projection cannot verify that a directory fork preserves read denials.
+    pub(crate) block_directory_fork: bool,
     pub(crate) profile: PermissionProfile,
     pub(crate) active: Option<ActivePermissionProfile>,
     pub(crate) policy: AskForApproval,
@@ -58,16 +60,18 @@ impl ConfirmedPermissions {
         previous: Option<&Self>,
     ) -> Arc<Self> {
         // TODO(anp): Track confirmed permissions and workspace roots per environment.
-        let roots = match &settings.environments {
-            Some(environments) => environments
-                .first()
-                .map(|env| {
-                    env.runtime_workspace_roots
-                        .iter()
-                        .cloned()
-                        .map(PathUri::try_from)
-                        .collect::<Result<Vec<_>, _>>()
-                        .unwrap_or_default()
+        let roots = match settings.environments.as_deref() {
+            Some(envs) => envs
+                .iter()
+                .find(|env| {
+                    envs.len() == 1 || env.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
+                })
+                .and_then(|env| {
+                    crate::app_server_session::decode_workspace_roots(
+                        &env.runtime_workspace_roots,
+                        env.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID,
+                    )
+                    .ok()
                 })
                 .unwrap_or_default(),
             None => previous
@@ -76,6 +80,8 @@ impl ConfirmedPermissions {
                 .unwrap_or_default(),
         };
         Arc::new(Self {
+            // Core preserves read denials across in-thread profile changes.
+            block_directory_fork: previous.is_some_and(|p| p.block_directory_fork),
             profile: profile.clone(),
             active: settings.active_permission_profile.clone().map(Into::into),
             policy: settings.approval_policy,

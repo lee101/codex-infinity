@@ -3,6 +3,8 @@ use codex_client::TransportError;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::AudioInputErrorKind;
 use codex_protocol::error::CodexErrorSubreason;
+use codex_protocol::error::CyberFallbackPolicy;
+use codex_protocol::error::CyberPolicyContext;
 use codex_protocol::error::ResponseIncompleteError;
 use codex_protocol::error::SpendLimitScope;
 use codex_protocol::protocol::MisalignmentErrorDetails;
@@ -51,6 +53,8 @@ pub enum ApiError {
     #[error("{message}")]
     AccessProgramNotEnabled { message: String },
     #[error("{message}")]
+    StrongSessionRequired { message: String },
+    #[error("{message}")]
     InvalidAudioInput {
         message: String,
         kind: AudioInputErrorKind,
@@ -71,7 +75,10 @@ pub enum ApiError {
         status: Option<StatusCode>,
     },
     #[error("cyber policy: {message}")]
-    CyberPolicy { message: String },
+    CyberPolicy {
+        message: String,
+        context: Box<CyberPolicyContext>,
+    },
     #[error("bio policy: {message}")]
     BioPolicy { message: String },
     #[error("misalignment policy violation: {message}")]
@@ -129,6 +136,35 @@ fn audio_input_error_kind(code: &str, message: Option<&str>) -> AudioInputErrorK
         return AudioInputErrorKind::Recording;
     }
     AudioInputErrorKind::UnknownSizeLimit
+}
+
+pub(crate) const STRONG_SESSION_REQUIRED: &str = "daybreak_red_strong_session_required";
+pub(crate) const STRONG_SESSION_GUIDANCE: &str =
+    "Sign in again with a passkey or SSO, then reconnect the app and retry.";
+
+/// HTTP errors and status-bearing WebSocket errors have the same envelope.
+/// Preserve an explicit response ID so stale failures cannot look anonymous.
+pub(crate) fn parse_http_provider_error(body: &Value, status: StatusCode) -> Option<ApiError> {
+    let mut error = parse_terminal_provider_error(body.get("error"), Some(status))?;
+    error.bind_cyber_failure(
+        body.get("response_id"),
+        body.get("daybreak_recovery").is_some() || body.get("response").is_some(),
+    );
+    Some(error)
+}
+
+impl ApiError {
+    pub(crate) fn bind_cyber_failure(&mut self, id: Option<&Value>, ambiguous: bool) {
+        if let Self::CyberPolicy { context, .. } = self {
+            context.response_id = id
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned);
+            if ambiguous || (id.is_some() && context.response_id.is_none()) {
+                context.fallback = None;
+            }
+        }
+    }
 }
 
 pub(crate) fn parse_terminal_provider_error(
@@ -195,10 +231,17 @@ pub(crate) fn parse_terminal_provider_error(
                 status,
             })
         }
-        ("cyber_policy", None) => Some(ApiError::CyberPolicy {
+        ("cyber_policy", None | Some(StatusCode::BAD_REQUEST)) => Some(ApiError::CyberPolicy {
             message: message
                 .unwrap_or("This request has been flagged for possible cybersecurity risk.")
                 .to_owned(),
+            context: Box::new(CyberPolicyContext {
+                fallback: (error.get("codex_cyber_fallback").and_then(Value::as_str)
+                    == Some(CyberFallbackPolicy::DaybreakBlueV1.as_str())
+                    && error.get("daybreak_recovery").is_none())
+                .then_some(CyberFallbackPolicy::DaybreakBlueV1),
+                ..Default::default()
+            }),
         }),
         ("bio_policy", None) => Some(ApiError::BioPolicy {
             message: message
@@ -206,6 +249,9 @@ pub(crate) fn parse_terminal_provider_error(
                 .to_owned(),
         }),
         // HTTP 403s retain their request ID and headers in the API bridge.
+        (STRONG_SESSION_REQUIRED, None) => Some(ApiError::StrongSessionRequired {
+            message: message.unwrap_or(STRONG_SESSION_GUIDANCE).to_owned(),
+        }),
         ("access_program_not_enabled", None) => Some(ApiError::AccessProgramNotEnabled {
             message: message
                 .unwrap_or("The requested access program is not enabled.")

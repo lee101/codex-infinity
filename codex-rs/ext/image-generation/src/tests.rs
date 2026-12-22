@@ -3,8 +3,10 @@ use codex_api::ImageBackground;
 use codex_api::ImageEditRequest;
 use codex_api::ImageGenerationRequest;
 use codex_api::ImageQuality;
+use codex_config::types::ImageGenerationPromptGuidance;
 use codex_exec_server::FileSystemEnvironmentAccessor;
 use codex_exec_server::LOCAL_FS;
+use codex_extension_api::ConversationHistory;
 use codex_extension_api::ToolOutput;
 use codex_extension_api::ToolPayload;
 use codex_extension_api::ToolSpec;
@@ -23,11 +25,13 @@ use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolEnvironment;
+use codex_tools::ToolExposure;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use pretty_assertions::assert_eq;
 use sha2::Digest;
 use sha2::Sha256;
+use std::sync::Arc;
 
 use super::GeneratedImageOutput;
 use super::ImageRequest;
@@ -35,6 +39,7 @@ use super::ImagegenArgs;
 use super::PreparedImageRequest;
 use super::imagegen_tool_spec;
 use super::request_for_call_args;
+use super::save_image_generation_result;
 use super::usage_limit_failure;
 use crate::IMAGE_GEN_NAMESPACE;
 use crate::IMAGEGEN_TOOL_NAME;
@@ -42,6 +47,10 @@ use crate::artifact::image_generation_artifact_path;
 use crate::artifact::image_generation_output_hint;
 
 const RESULT: &str = "cG5n";
+
+fn unread_history() -> ConversationHistory {
+    ConversationHistory::new_deferred(|| panic!("this request should not read history"))
+}
 
 #[test]
 fn test_usage_limit_failure_without_an_exhausted_window_reset() {
@@ -115,10 +124,10 @@ async fn referenced_files_record_the_exact_bytes_read_for_each_request() {
                 images: inputs
                     .iter()
                     .map(|(_, bytes)| ImageReference::Inline {
-                        image_url: format!(
+                        image_url: Arc::from(format!(
                             "data:image/png;base64,{}",
                             base64::engine::general_purpose::STANDARD.encode(bytes)
-                        ),
+                        )),
                     })
                     .collect(),
                 prompt: args.prompt.clone(),
@@ -131,13 +140,20 @@ async fn referenced_files_record_the_exact_bytes_read_for_each_request() {
             input_images: inputs
                 .iter()
                 .map(|(path, bytes)| ImageGenerationInputImage {
+                    path_uri: Some(
+                        codex_utils_path_uri::EnvironmentPathUri::new(
+                            environment.environment_id.clone(),
+                            PathUri::from_abs_path(path),
+                        )
+                        .expect("valid registered file"),
+                    ),
                     path: (*path).clone().into(),
                     sha256: format!("{:x}", Sha256::digest(bytes)),
                 })
                 .collect(),
         };
         assert_eq!(
-            request_for_call_args(&args, &[], std::slice::from_ref(&environment))
+            request_for_call_args(&args, unread_history(), std::slice::from_ref(&environment))
                 .await
                 .expect("edit request"),
             expected
@@ -163,7 +179,7 @@ async fn unreadable_or_invalid_reference_does_not_build_an_edit_request() {
             num_last_images_to_include: None,
         };
         assert!(
-            request_for_call_args(&args, &[], std::slice::from_ref(&environment))
+            request_for_call_args(&args, unread_history(), std::slice::from_ref(&environment))
                 .await
                 .is_err()
         );
@@ -191,7 +207,10 @@ fn artifact_path_sanitizes_session_and_call_ids() {
 #[test]
 fn uses_reserved_image_gen_namespace() {
     let ToolSpec::Namespace(spec) = imagegen_tool_spec(
-        /*gif_enabled*/ false, /*per_environment_context*/ false,
+        /*gif_enabled*/ false,
+        /*per_environment_context*/ false,
+        ToolExposure::Direct,
+        ImageGenerationPromptGuidance::Control,
     ) else {
         panic!("imagegen should advertise a namespace tool");
     };
@@ -202,10 +221,65 @@ fn uses_reserved_image_gen_namespace() {
     assert_eq!(function.name, IMAGEGEN_TOOL_NAME);
 }
 
+/// Only the deferred description changes, including for GIF and environment-aware calls.
+#[test]
+fn guidance_only_changes_the_deferred_description() {
+    for gif in [false, true] {
+        for environments in [false, true] {
+            let spec = |exposure, prompt_guidance| {
+                imagegen_tool_spec(gif, environments, exposure, prompt_guidance)
+            };
+            let control = ImageGenerationPromptGuidance::Control;
+            let direct = spec(ToolExposure::Direct, control);
+            assert_eq!(spec(ToolExposure::Deferred, control), direct);
+            let base = super::IMAGEGEN_DESCRIPTION;
+            let gif_suffix = if gif {
+                format!("\n{}", super::IMAGEGEN_GIF_DESCRIPTION)
+            } else {
+                String::new()
+            };
+            for (variant, guidance) in [
+                (
+                    ImageGenerationPromptGuidance::Contextual,
+                    super::CONTEXTUAL_PROMPT_GUIDANCE,
+                ),
+                (
+                    ImageGenerationPromptGuidance::MinimalRewrite,
+                    super::MINIMAL_REWRITE_PROMPT_GUIDANCE,
+                ),
+            ] {
+                assert_eq!(spec(ToolExposure::Direct, variant), direct);
+                let deferred = spec(ToolExposure::Deferred, variant);
+                let line = format!("- {guidance}\n\n{}", super::REAL_WORLD_DETAILS_GUIDANCE);
+                let definitions = codex_tools::collect_code_mode_tool_definitions(
+                    [&deferred],
+                    Default::default(),
+                    Default::default(),
+                );
+                assert!(definitions[0].description.contains(&line));
+
+                let mut expected = direct.clone();
+                let ToolSpec::Namespace(ns) = &mut expected else {
+                    panic!("expected an ImageGen namespace");
+                };
+                let ResponsesApiNamespaceTool::Function(function) = &mut ns.tools[0] else {
+                    panic!("expected an ImageGen function");
+                };
+                assert_eq!(function.description, format!("{base}{gif_suffix}"));
+                function.description = format!("{base}{line}\n{gif_suffix}");
+                assert_eq!(deferred, expected);
+            }
+        }
+    }
+}
+
 #[test]
 fn imagegen_code_mode_declaration_describes_generated_image_result() {
     let spec = imagegen_tool_spec(
-        /*gif_enabled*/ false, /*per_environment_context*/ true,
+        /*gif_enabled*/ false,
+        /*per_environment_context*/ true,
+        ToolExposure::Direct,
+        ImageGenerationPromptGuidance::Control,
     );
     let definitions = codex_tools::collect_code_mode_tool_definitions(
         [&spec],
@@ -232,7 +306,10 @@ fn imagegen_code_mode_declaration_describes_generated_image_result() {
 #[test]
 fn imagegen_output_schema_does_not_change_direct_api_serialization() {
     let spec = imagegen_tool_spec(
-        /*gif_enabled*/ false, /*per_environment_context*/ false,
+        /*gif_enabled*/ false,
+        /*per_environment_context*/ false,
+        ToolExposure::Direct,
+        ImageGenerationPromptGuidance::Control,
     );
     let mut without_output_schema = spec.clone();
     let ToolSpec::Namespace(namespace) = &mut without_output_schema else {
@@ -260,7 +337,7 @@ async fn omitted_references_generate_with_fixed_defaults() {
                 referenced_image_paths: None,
                 num_last_images_to_include: None,
             },
-            &[],
+            unread_history(),
             &[],
         )
         .await
@@ -339,7 +416,7 @@ async fn recent_image_fallback_selects_newest_images_in_chronological_order() {
             id: Some(ResponseItemId::with_suffix("ig", "generated-call")),
             status: "completed".to_string(),
             revised_prompt: None,
-            result: "generated".to_string(),
+            result: Arc::from("generated"),
             internal_chat_message_metadata_passthrough: None,
         },
         ResponseItem::FunctionCallOutput {
@@ -361,7 +438,7 @@ async fn recent_image_fallback_selects_newest_images_in_chronological_order() {
                 referenced_image_paths: None,
                 num_last_images_to_include: Some(5),
             },
-            &history,
+            ConversationHistory::new(history),
             &[],
         )
         .await
@@ -386,7 +463,7 @@ async fn recent_image_fallback_passes_file_backed_image_to_edit_request() {
             referenced_image_paths: None,
             num_last_images_to_include: Some(1),
         },
-        &[ResponseItem::Message {
+        ConversationHistory::new(vec![ResponseItem::Message {
             status: None,
             encrypted_content: None,
             id: None,
@@ -402,7 +479,7 @@ async fn recent_image_fallback_passes_file_backed_image_to_edit_request() {
             ],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
-        }],
+        }]),
         &[],
     )
     .await
@@ -439,7 +516,7 @@ async fn recent_image_fallback_passes_file_backed_tool_output_to_edit_request() 
             referenced_image_paths: None,
             num_last_images_to_include: Some(1),
         },
-        &[
+        ConversationHistory::new(vec![
             ResponseItem::FunctionCallOutput {
                 id: None,
                 call_id: Some("older-inline-output".to_string()),
@@ -462,7 +539,7 @@ async fn recent_image_fallback_passes_file_backed_tool_output_to_edit_request() 
                 ]),
                 internal_chat_message_metadata_passthrough: None,
             },
-        ],
+        ]),
         &[],
     )
     .await
@@ -500,7 +577,7 @@ async fn conflicting_image_selectors_return_tool_error() {
             ]),
             num_last_images_to_include: Some(1),
         },
-        &[],
+        unread_history(),
         &[],
     )
     .await
@@ -536,7 +613,7 @@ async fn recent_image_fallback_requires_requested_count() {
             referenced_image_paths: None,
             num_last_images_to_include: Some(2),
         },
-        &[ResponseItem::Message {
+        ConversationHistory::new(vec![ResponseItem::Message {
             status: None,
             encrypted_content: None,
             id: None,
@@ -544,7 +621,7 @@ async fn recent_image_fallback_requires_requested_count() {
             content: vec![input_image("only-image")],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
-        }],
+        }]),
         &[],
     )
     .await
@@ -558,10 +635,9 @@ async fn recent_image_fallback_requires_requested_count() {
 
 #[test]
 fn generated_output_returns_image_input_and_output_hint() {
-    let output_hint =
-        image_generation_output_hint("/tmp", "/tmp/call-1.png").expect("hint should fit");
+    let output_hint = image_generation_output_hint("/tmp/call-1.png").expect("hint should fit");
     let output = GeneratedImageOutput {
-        result: RESULT.to_string(),
+        result: Arc::from(RESULT),
         output_hint: Some(output_hint.clone()),
     };
 
@@ -580,7 +656,7 @@ fn generated_output_returns_image_input_and_output_hint() {
         vec![
             FunctionCallOutputContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: format!("data:image/png;base64,{RESULT}")
+                    image_url: Arc::from(format!("data:image/png;base64,{RESULT}"))
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
@@ -592,7 +668,7 @@ fn generated_output_returns_image_input_and_output_hint() {
 #[test]
 fn generated_output_returns_generated_image_helper_input_in_code_mode() {
     let output = GeneratedImageOutput {
-        result: RESULT.to_string(),
+        result: Arc::from(RESULT),
         output_hint: Some("generated image save hint".to_string()),
     };
 
@@ -609,8 +685,8 @@ fn generated_output_returns_generated_image_helper_input_in_code_mode() {
 fn generated_output_omits_oversized_output_hint() {
     let long_path = "x".repeat(1024);
     let output = GeneratedImageOutput {
-        result: RESULT.to_string(),
-        output_hint: image_generation_output_hint("/tmp", long_path),
+        result: Arc::from(RESULT),
+        output_hint: image_generation_output_hint(long_path),
     };
 
     assert_eq!(
@@ -634,7 +710,7 @@ fn generated_output_omits_oversized_output_hint() {
         content_items,
         vec![FunctionCallOutputContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: format!("data:image/png;base64,{RESULT}")
+                image_url: Arc::from(format!("data:image/png;base64,{RESULT}"))
             },
             detail: Some(DEFAULT_IMAGE_DETAIL),
         }]
@@ -644,7 +720,7 @@ fn generated_output_omits_oversized_output_hint() {
 fn input_image(image: &str) -> ContentItem {
     ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: format!("data:image/png;base64,{image}"),
+            image_url: Arc::from(format!("data:image/png;base64,{image}")),
         },
         detail: None,
     }
@@ -653,7 +729,7 @@ fn input_image(image: &str) -> ContentItem {
 fn image_output(image: &str) -> FunctionCallOutputPayload {
     FunctionCallOutputPayload::from_content_items(vec![FunctionCallOutputContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: format!("data:image/png;base64,{image}"),
+            image_url: Arc::from(format!("data:image/png;base64,{image}")),
         },
         detail: None,
     }])
@@ -665,7 +741,7 @@ fn expected_edit_request(prompt: &str, images: &[&str]) -> ImageEditRequest {
         images: images
             .iter()
             .map(|image| ImageReference::Inline {
-                image_url: format!("data:image/png;base64,{image}"),
+                image_url: Arc::from(format!("data:image/png;base64,{image}")),
             })
             .collect(),
         prompt: prompt.to_string(),
@@ -680,5 +756,46 @@ fn expected_edit_request(prompt: &str, images: &[&str]) -> ImageEditRequest {
 fn function_payload() -> ToolPayload {
     ToolPayload::Function {
         arguments: "{}".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn saved_image_hint_requires_access_to_the_actual_output_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = AbsolutePathBuf::from_absolute_path(directory.path()).unwrap();
+    let access = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
+    let cwd = PathUri::from_abs_path(&root);
+    let remote = ToolEnvironment::new("build".into(), cwd, &access);
+    // A configured output directory is local, even on a remote turn.
+    for (save_root, owner) in [(Some(&root), "local"), (None, "build")] {
+        let saved =
+            save_image_generation_result(save_root, Some(&remote), "session", owner, RESULT)
+                .await
+                .unwrap();
+        assert_eq!(std::fs::read(&saved.path).unwrap(), b"png");
+        let (native, uri) = saved.paths();
+        assert_eq!(uri.unwrap().environment_id(), owner);
+        let hint = saved.output_hint(Some("build"), Some("env731"));
+        assert!(hint.contains(saved.path.to_str().unwrap()));
+        assert_eq!(hint.contains("env731"), owner == "local");
+        assert_eq!(
+            saved.output_hint(Some("other"), /*local_name*/ None),
+            super::IMAGE_DISPLAY_HINT
+        );
+        assert_eq!(native.unwrap().as_str(), saved.path.to_str().unwrap());
+    }
+
+    let custom = super::SavedImage {
+        owner: "ccarenv_b64_AbC".into(),
+        path: root.join("result.png"),
+    };
+    assert_eq!(custom.paths(), (Some(custom.path.into()), None));
+    #[cfg(unix)]
+    {
+        let remote = super::SavedImage {
+            owner: "build".into(),
+            path: AbsolutePathBuf::from_absolute_path("/C:/work/image.png").unwrap(),
+        };
+        assert_eq!(remote.paths(), (Some(remote.path.into()), None));
     }
 }

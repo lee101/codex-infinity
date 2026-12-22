@@ -13,7 +13,7 @@ use crate::hook_runtime::run_pre_tool_use_hooks;
 use crate::memory_usage::emit_metric_for_tool_read;
 use crate::memory_usage::shell_script_for_invocation;
 use crate::session::session::Session;
-use crate::session::turn_context::TurnContext;
+use crate::session::step_context::StepContext;
 use crate::tools::context::AbortedToolOutput;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolCallSource;
@@ -24,6 +24,7 @@ use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::control_tool_analytics::ControlToolCallGuard;
 use crate::tools::flat_tool_name;
+use crate::tools::handlers::mcp_resource_spec::mcp_resource_tool_namespace;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
 use crate::tools::handlers::request_tool_namespace;
 use crate::tools::hook_names::HookToolName;
@@ -168,7 +169,7 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         };
 
         Some(PreToolUsePayload {
-            tool_name: function_hook_tool_name(invocation),
+            tool_name: function_hook_tool_name(&invocation.tool_name),
             tool_input: function_hook_tool_input(arguments),
         })
     }
@@ -306,7 +307,7 @@ fn preserve_hook_selector(
 /// derived from partial tool input.
 pub(crate) trait ToolArgumentDiffConsumer: Send {
     /// Consume the next argument diff for a tool call.
-    fn consume_diff(&mut self, turn: &TurnContext, call_id: String, diff: &str)
+    fn consume_diff(&mut self, step: &StepContext, call_id: String, diff: &str)
     -> Option<EventMsg>;
 
     /// Finish consuming argument diffs before the tool call completes.
@@ -808,7 +809,11 @@ impl ToolRegistry {
             &state.invocation
         } else {
             standalone = crate::agent::host::InvocationReservation::default();
-            standalone.reserve(&invocation.session, &invocation.turn, &invocation.call_id)?;
+            standalone.reserve(
+                &invocation.session,
+                &invocation.step_context.turn,
+                &invocation.call_id,
+            )?;
             &standalone
         };
         let cancellation_token = invocation.cancellation_token.clone();
@@ -818,10 +823,21 @@ impl ToolRegistry {
             .step_context
             .session_telemetry
             .clone()
-            .with_product_sku(invocation.turn.config.apps_mcp_product_sku.as_deref());
+            .with_product_sku(
+                invocation
+                    .step_context
+                    .turn
+                    .config
+                    .apps_mcp_product_sku
+                    .as_deref(),
+            );
         // TODO(anp): Reconcile these tags with TurnEnvironment::sandbox_context
         // instead of reporting the thread-wide backend for environment-scoped tools.
-        let sandbox_tags = invocation.turn.turn_metadata_state.sandbox_tags;
+        let sandbox_tags = invocation
+            .step_context
+            .turn
+            .turn_metadata_state
+            .sandbox_tags;
 
         {
             let mut active = invocation
@@ -978,7 +994,7 @@ impl ToolRegistry {
                 event.name = "codex.guardian_probe_comparison",
                 stage = "tool",
                 thread_id = %invocation.session.thread_id,
-                turn_id = %invocation.turn.sub_id,
+                turn_id = %invocation.step_context.turn.sub_id,
                 call_id = %invocation.call_id,
                 model = %invocation.step_context.settings.model_info.slug,
                 guardian_context_mode = crate::context::GuardianContextMode::from_history(conversation_history.as_ref()).as_str(),
@@ -1217,7 +1233,12 @@ async fn handle_any_tool(
     };
     super::user_messaging::capture_delivery(registered_tool, &invocation, &result, call_state);
     if result.result.contains_external_context()
-        && invocation.turn.config.memories.disable_on_external_context
+        && invocation
+            .step_context
+            .turn
+            .config
+            .memories
+            .disable_on_external_context
     {
         state_db::mark_thread_memory_mode_polluted(
             invocation.session.services.state_db.as_deref(),
@@ -1300,7 +1321,7 @@ async fn apply_post_tool_use(
     .await?;
     record_additional_contexts(
         &invocation.session,
-        &invocation.turn,
+        &invocation.step_context.turn,
         outcome.additional_contexts.clone(),
     )
     .or_cancel_tool(&invocation.cancellation_token)
@@ -1319,10 +1340,10 @@ fn function_post_tool_use_payload(
     if !result.success_for_logging() {
         return None;
     }
-    let tool_name = function_hook_tool_name(invocation);
+    let tool_name = function_hook_tool_name(&invocation.tool_name);
     let hooks = with_tool_environment_hooks(
         &invocation.session,
-        &invocation.turn,
+        &invocation.step_context.turn,
         &invocation.step_context.environments,
         &invocation.environments.hook_ids(),
         /*tool_cwd*/ None,
@@ -1358,26 +1379,28 @@ fn function_post_tool_use_payload(
     })
 }
 
-fn function_hook_tool_name(invocation: &ToolInvocation) -> HookToolName {
-    // Preserve hook names across request tool namespace moves.
-    if let Some(namespace) = request_tool_namespace(&invocation.tool_name.name)
-        && invocation.tool_name.namespace.as_deref() == Some(namespace)
+pub(crate) fn function_hook_tool_name(tool_name: &ToolName) -> HookToolName {
+    // Preserve hook names for built-ins moved out of the default namespace.
+    let name = &tool_name.name;
+    if let Some(namespace) =
+        request_tool_namespace(name).or_else(|| mcp_resource_tool_namespace(name))
+        && tool_name.namespace.as_deref() == Some(namespace)
     {
-        return HookToolName::new(invocation.tool_name.name.as_str());
+        return HookToolName::new(name.as_str());
     }
-    if invocation.tool_name.name == "spawn_agent"
-        && (invocation.tool_name.is_default_namespace()
-            || invocation.tool_name.namespace.as_deref() == Some(MULTI_AGENT_V1_NAMESPACE))
+    if name == "spawn_agent"
+        && (tool_name.is_default_namespace()
+            || tool_name.namespace.as_deref() == Some(MULTI_AGENT_V1_NAMESPACE))
     {
         return HookToolName::spawn_agent();
     }
 
     // Goal hooks predate the goals namespace. Keep their matchers and payload names stable.
-    if is_goal_tool(&invocation.tool_name) {
-        return HookToolName::new(invocation.tool_name.name.as_str());
+    if is_goal_tool(tool_name) {
+        return HookToolName::new(name.as_str());
     }
 
-    HookToolName::new(flat_tool_name(&invocation.tool_name).into_owned())
+    HookToolName::new(flat_tool_name(tool_name).into_owned())
 }
 
 fn function_hook_tool_input(arguments: &str) -> Value {

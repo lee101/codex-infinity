@@ -1,6 +1,8 @@
+use super::feedback_rollout_attachment::prepare_feedback_rollout_attachments;
 use super::feedback_thread_index::FeedbackThreadIndex;
 use super::*;
 use crate::error_code::OVERLOADED_ERROR_CODE;
+use codex_app_server_protocol::FeedbackParams;
 use codex_app_server_protocol::FeedbackSaveParams;
 use codex_app_server_protocol::FeedbackSaveResponse;
 use codex_connectors::ConnectorDirectoryCacheContext;
@@ -14,7 +16,7 @@ use codex_feedback::GUARDIAN_MESSAGE_BOARD_ATTACHMENT_FILENAME;
 #[cfg(target_os = "windows")]
 use codex_feedback::WINDOWS_SANDBOX_LOG_ATTACHMENT_FILENAME;
 use codex_feedback::guardian_review_failures;
-use codex_rollout::RolloutRecorder;
+use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
 use sha2::Digest;
@@ -22,15 +24,22 @@ use sha2::Sha256;
 use std::path::Path;
 use tokio::sync::Semaphore;
 
+mod model_request_share;
+use model_request_share::ModelRequestShare;
+
+const MAX_CONCURRENT_UPLOADS: usize = 3;
+
 #[derive(Clone)]
 pub(crate) struct FeedbackRequestProcessor {
     auth_manager: Arc<AuthManager>,
     thread_manager: Arc<ThreadManager>,
     config: Arc<Config>,
+    config_manager: ConfigManager,
     feedback: CodexFeedback,
     log_db: Option<LogDbLayer>,
     state_db: Option<StateDbHandle>,
     uploads: Arc<Semaphore>,
+    share_setups: Arc<Semaphore>,
 }
 
 impl FeedbackRequestProcessor {
@@ -38,6 +47,7 @@ impl FeedbackRequestProcessor {
         auth_manager: Arc<AuthManager>,
         thread_manager: Arc<ThreadManager>,
         config: Arc<Config>,
+        config_manager: ConfigManager,
         feedback: CodexFeedback,
         log_db: Option<LogDbLayer>,
         state_db: Option<StateDbHandle>,
@@ -46,10 +56,12 @@ impl FeedbackRequestProcessor {
             auth_manager,
             thread_manager,
             config,
+            config_manager,
             feedback,
             log_db,
             state_db,
-            uploads: Arc::new(Semaphore::new(/*permits*/ 3)),
+            uploads: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            share_setups: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
         }
     }
 
@@ -79,9 +91,11 @@ impl FeedbackRequestProcessor {
         let save_path = AbsolutePathBuf::try_from(params.save_path)
             .map_err(|error| invalid_request(format!("invalid feedback savePath: {error}")))?;
         let saved_path = LegacyAppPathString::from_abs_path(&save_path);
-        let response = self
-            .feedback_response(params.feedback, Some(save_path))
-            .await?;
+        let params = FeedbackUploadParams {
+            feedback: params.feedback,
+            model_request_share: None,
+        };
+        let response = self.feedback_response(params, Some(save_path)).await?;
         Ok(Some(
             FeedbackSaveResponse {
                 saved_path,
@@ -109,14 +123,14 @@ impl FeedbackRequestProcessor {
                 data: None,
             })?;
 
-        let FeedbackUploadParams {
+        let FeedbackParams {
             classification,
             reason,
             thread_id,
             include_logs,
             extra_log_files,
             tags,
-        } = params;
+        } = params.feedback;
         let mut upload_tags = tags.unwrap_or_default();
 
         let conversation_id = match thread_id.as_deref() {
@@ -135,6 +149,24 @@ impl FeedbackRequestProcessor {
             && let Some(removed) = thread.last_sampling_cot_removed().await
         {
             upload_tags.insert("cot_removed".to_string(), removed.to_string());
+        }
+        let share = if include_logs
+            && let (Some(account), Some(id), Some(turn_id)) = (
+                &params.model_request_share,
+                conversation_id,
+                upload_tags.get_mut("turn_id"),
+            )
+            && let Ok(selected) = uuid::Uuid::parse_str(turn_id)
+        {
+            *turn_id = selected.to_string();
+            ModelRequestShare::prepare(self, auth.as_ref(), account, id, turn_id).await
+        } else {
+            None
+        };
+        if let Some(share) = &share
+            && Some(ThreadId::from(share.session_id)) != conversation_id
+        {
+            upload_tags.insert("root_session_id".into(), share.session_id.to_string());
         }
         let turn_metadata = if let Some(conversation_id) = conversation_id
             && let Some(rollout_path) = self
@@ -238,6 +270,7 @@ impl FeedbackRequestProcessor {
         };
         let thread_id = snapshot.thread_id.clone();
 
+        let mut rollout_paths = Vec::new();
         let mut attachment_paths = Vec::new();
         let mut seen_attachment_paths = HashSet::new();
         // Keep actor/reviewer pairs together: reported thread, recent failed-review
@@ -259,7 +292,7 @@ impl FeedbackRequestProcessor {
                     thread.rollout_filename = codex_rollout::plain_rollout_path(&rollout_path)
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned());
-                    attachment_paths.push(FeedbackAttachmentPath {
+                    rollout_paths.push(FeedbackAttachmentPath {
                         path: rollout_path,
                         attachment_filename_override: None,
                     });
@@ -271,7 +304,7 @@ impl FeedbackRequestProcessor {
                 {
                     let filename = auto_review_rollout_filename(thread.thread_id);
                     thread.guardian_rollout_filename = Some(filename.clone());
-                    attachment_paths.push(FeedbackAttachmentPath {
+                    rollout_paths.push(FeedbackAttachmentPath {
                         path: guardian_rollout_path,
                         attachment_filename_override: Some(filename),
                     });
@@ -302,16 +335,18 @@ impl FeedbackRequestProcessor {
                 }
             }
         }
-        if let Some(extra_log_files) = extra_log_files {
-            for extra_log_file in extra_log_files {
-                if seen_attachment_paths.insert(extra_log_file.clone()) {
-                    attachment_paths.push(FeedbackAttachmentPath {
-                        path: extra_log_file,
+        let mut explicit = extra_log_files
+            .into_iter()
+            .flatten()
+            .filter_map(|path| {
+                seen_attachment_paths
+                    .insert(path.clone())
+                    .then_some(FeedbackAttachmentPath {
+                        path,
                         attachment_filename_override: None,
-                    });
-                }
-            }
-        }
+                    })
+            })
+            .collect::<Vec<_>>();
 
         if include_logs {
             let doctor_cwd = feedback_cwd(
@@ -330,17 +365,36 @@ impl FeedbackRequestProcessor {
                     upload_tags.entry(key).or_insert(value);
                 }
             }
-            extra_attachments.extend(
-                super::feedback_rollout_history::history_base_attachments(
-                    &self.config.codex_home,
-                    &attachment_paths,
-                )
-                .await,
-            );
+        }
+        let history_bases = super::feedback_rollout_history::history_base_prefixes(
+            self.config.codex_home.as_path(),
+            &mut rollout_paths,
+            &mut explicit,
+            include_logs,
+        )
+        .await;
+        attachment_paths.extend(explicit);
+        let mut rollouts = codex_feedback::FeedbackRollouts::default();
+        let prepared = prepare_feedback_rollout_attachments(
+            self.config.codex_home.as_path(),
+            rollout_paths,
+            history_bases,
+            &mut rollouts,
+            save_path.is_none().then_some(&mut attachment_paths),
+            codex_feedback::MAX_DECODED_UPLOAD_BYTES,
+        )
+        .await;
+        if save_path.is_some() {
+            prepared.map_err(|error| {
+                internal_error(format!(
+                    "failed to save feedback: could not prepare selected attachment: {error}"
+                ))
+            })?;
         }
 
         let session_source = self.thread_manager.session_source();
         let runtime_handle = tokio::runtime::Handle::current();
+        let origin = AuthStorageOriginator::current();
         let codex_home = self.config.codex_home.clone();
 
         let operation = if save_path.is_some() {
@@ -348,8 +402,9 @@ impl FeedbackRequestProcessor {
         } else {
             "upload"
         };
+        let share_setups = Arc::clone(&self.share_setups);
         let upload_result = tokio::task::spawn_blocking(move || {
-            // Cancelling the RPC waiter must not release a still-running upload's slot.
+            // Both uploads can outlive the RPC waiter. Hold the slot until both finish.
             let _permit = permit;
             if include_logs {
                 extra_attachments
@@ -361,28 +416,32 @@ impl FeedbackRequestProcessor {
                 reason: reason.as_deref(),
                 tags,
                 include_logs,
+                rollouts,
                 extra_attachments,
                 extra_attachment_paths: &attachment_paths,
                 session_source: Some(session_source),
                 logs_override: sqlite_feedback_logs,
             };
-            match save_path {
+            let mut publication = None;
+            let result = match save_path {
                 Some(path) => snapshot.save_feedback(options, path.as_path()),
-                None => {
-                    runtime_handle.block_on(snapshot.upload_feedback(options, &http_client_factory))
-                }
+                None => runtime_handle.block_on(snapshot.upload_feedback(
+                    options,
+                    &http_client_factory,
+                    |report_id| {
+                        publication = share.map(|share| {
+                            tokio::spawn(origin.scope(share.publish(report_id, share_setups)))
+                        });
+                    },
+                )),
+            };
+            if let Some(job) = publication {
+                let _ = runtime_handle.block_on(job);
             }
+            result
         })
-        .await;
-
-        let upload_result = match upload_result {
-            Ok(result) => result,
-            Err(join_err) => {
-                return Err(internal_error(format!(
-                    "failed to {operation} feedback: {join_err}"
-                )));
-            }
-        };
+        .await
+        .map_err(|err| internal_error(format!("failed to {operation} feedback: {err}")))?;
 
         upload_result
             .map_err(|err| internal_error(format!("failed to {operation} feedback: {err:#}")))?;
@@ -452,62 +511,86 @@ async fn feedback_cwd(
 }
 
 #[derive(Debug, PartialEq)]
-struct FeedbackTurnMetadata {
-    model: String,
-    effort: Option<ReasoningEffort>,
+struct FeedbackRolloutMetadata {
+    model_and_effort: Option<(String, Option<ReasoningEffort>)>,
     prompt_hash: Option<String>,
 }
 
 fn apply_feedback_turn_metadata(
     upload_tags: &mut BTreeMap<String, String>,
-    turn_metadata: Option<FeedbackTurnMetadata>,
+    turn_metadata: Option<FeedbackRolloutMetadata>,
 ) {
-    // These are reserved tags derived from the persisted rollout rather than
-    // accepted from the feedback request.
+    // These reserved tags come from the persisted rollout, not the feedback request.
     upload_tags.remove("prompt_hash");
     upload_tags.remove("prompt_version");
 
-    if let Some(FeedbackTurnMetadata {
-        model,
-        effort,
-        prompt_hash,
-    }) = turn_metadata
-    {
+    let Some(metadata) = turn_metadata else {
+        return;
+    };
+    if let Some((model, effort)) = metadata.model_and_effort {
         upload_tags.insert("model".to_string(), model);
         upload_tags.insert("effort".to_string(), format!("{effort:?}"));
-        if let Some(prompt_hash) = prompt_hash {
-            upload_tags.insert("prompt_hash".to_string(), prompt_hash);
-        }
+    }
+    if let Some(prompt_hash) = metadata.prompt_hash {
+        upload_tags.insert("prompt_hash".to_string(), prompt_hash);
     }
 }
 
 async fn feedback_turn_metadata_from_rollout(
     rollout_path: &Path,
     turn_id: Option<&str>,
-) -> Option<FeedbackTurnMetadata> {
-    let (items, _, _) = RolloutRecorder::load_rollout_items(rollout_path)
-        .await
-        .ok()?;
-    let prompt_hash = items.iter().find_map(|item| match item {
-        RolloutItem::SessionMeta(meta) => meta
-            .meta
-            .base_instructions
-            .as_ref()
-            .map(|prompt| normalized_prompt_hash(&prompt.text)),
-        _ => None,
-    });
+) -> Option<FeedbackRolloutMetadata> {
+    let turn_id = turn_id.map(str::to_owned);
+    codex_rollout::read_bounded_rollout_lines(
+        rollout_path,
+        codex_feedback::MAX_DECODED_UPLOAD_BYTES,
+        move |lines| feedback_turn_metadata(lines, turn_id.as_deref()),
+    )
+    .await
+    .ok()
+}
 
-    items.into_iter().rev().find_map(|item| match item {
-        RolloutItem::TurnContext(context)
-            if turn_id.is_none() || context.turn_id.as_deref() == turn_id =>
-        {
-            Some(FeedbackTurnMetadata {
-                model: context.model,
-                effort: context.effort,
-                prompt_hash: prompt_hash.clone(),
-            })
+fn feedback_turn_metadata(
+    lines: &mut dyn Iterator<Item = std::io::Result<String>>,
+    turn_id: Option<&str>,
+) -> std::io::Result<FeedbackRolloutMetadata> {
+    let mut prompt_hash = None;
+    let mut turn = None;
+    for line in lines {
+        let raw = match line {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                // Keep the session prompt and any explicit match. A partial scan
+                // cannot tell us which turn was last.
+                if turn_id.is_none() {
+                    turn = None;
+                }
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+        let Ok(line) = codex_rollout::parse_rollout_line(&raw) else {
+            continue;
+        };
+        match line.item {
+            RolloutItem::SessionMeta(meta) if prompt_hash.is_none() => {
+                prompt_hash = meta
+                    .meta
+                    .base_instructions
+                    .as_ref()
+                    .map(|prompt| normalized_prompt_hash(&prompt.text));
+            }
+            RolloutItem::TurnContext(context)
+                if turn_id.is_none() || context.turn_id.as_deref() == turn_id =>
+            {
+                turn = Some((context.model, context.effort));
+            }
+            _ => {}
         }
-        _ => None,
+    }
+    Ok(FeedbackRolloutMetadata {
+        model_and_effort: turn,
+        prompt_hash,
     })
 }
 
@@ -693,9 +776,8 @@ mod tests {
 
         apply_feedback_turn_metadata(
             &mut upload_tags,
-            Some(FeedbackTurnMetadata {
-                model: "reported-model".to_string(),
-                effort: Some(ReasoningEffort::High),
+            Some(FeedbackRolloutMetadata {
+                model_and_effort: Some(("reported-model".to_string(), Some(ReasoningEffort::High))),
                 prompt_hash: None,
             }),
         );
@@ -718,9 +800,8 @@ mod tests {
 
         apply_feedback_turn_metadata(
             &mut upload_tags,
-            Some(FeedbackTurnMetadata {
-                model: "reported-model".to_string(),
-                effort: Some(ReasoningEffort::High),
+            Some(FeedbackRolloutMetadata {
+                model_and_effort: Some(("reported-model".to_string(), Some(ReasoningEffort::High))),
                 prompt_hash: Some("rollout-prompt-hash".to_string()),
             }),
         );
@@ -768,14 +849,32 @@ mod tests {
             ("turn-2", "newer-model", Some(ReasoningEffort::Ultra)),
         ]);
 
+        let expected = Some(FeedbackRolloutMetadata {
+            model_and_effort: Some(("reported-model".to_string(), Some(ReasoningEffort::High))),
+            prompt_hash: Some(normalized_prompt_hash("actual developer prompt")),
+        });
         assert_eq!(
             feedback_turn_metadata_from_rollout(&rollout_path, Some("turn-1")).await,
-            Some(FeedbackTurnMetadata {
-                model: "reported-model".to_string(),
-                effort: Some(ReasoningEffort::High),
-                prompt_hash: Some(normalized_prompt_hash("actual developer prompt")),
-            })
+            expected
         );
+
+        // Stop midway through the second turn, after the requested one.
+        let limit = std::fs::read(&rollout_path).unwrap().len() - 2;
+        let read = |turn_id| {
+            codex_rollout::read_bounded_rollout_lines(&rollout_path, limit, move |lines| {
+                feedback_turn_metadata(lines, turn_id)
+            })
+        };
+        assert_eq!(read(Some("turn-1")).await.ok(), expected);
+        for turn_id in [None, Some("turn-2")] {
+            assert_eq!(
+                read(turn_id).await.ok(),
+                Some(FeedbackRolloutMetadata {
+                    model_and_effort: None,
+                    prompt_hash: Some(normalized_prompt_hash("actual developer prompt")),
+                })
+            );
+        }
     }
 
     #[tokio::test]
@@ -787,9 +886,8 @@ mod tests {
 
         assert_eq!(
             feedback_turn_metadata_from_rollout(&rollout_path, /*turn_id*/ None).await,
-            Some(FeedbackTurnMetadata {
-                model: "latest-model".to_string(),
-                effort: Some(ReasoningEffort::Ultra),
+            Some(FeedbackRolloutMetadata {
+                model_and_effort: Some(("latest-model".to_string(), Some(ReasoningEffort::Ultra))),
                 prompt_hash: Some(normalized_prompt_hash("actual developer prompt")),
             })
         );
@@ -802,7 +900,10 @@ mod tests {
 
         assert_eq!(
             feedback_turn_metadata_from_rollout(&rollout_path, Some("missing-turn")).await,
-            None
+            Some(FeedbackRolloutMetadata {
+                model_and_effort: None,
+                prompt_hash: Some(normalized_prompt_hash("actual developer prompt")),
+            })
         );
     }
 
@@ -813,9 +914,8 @@ mod tests {
 
         assert_eq!(
             feedback_turn_metadata_from_rollout(&rollout_path, Some("turn-1")).await,
-            Some(FeedbackTurnMetadata {
-                model: "reported-model".to_string(),
-                effort: None,
+            Some(FeedbackRolloutMetadata {
+                model_and_effort: Some(("reported-model".to_string(), None)),
                 prompt_hash: Some(normalized_prompt_hash("actual developer prompt")),
             })
         );

@@ -103,6 +103,8 @@ fn exec_root_span_can_be_parented_from_trace_context() {
 #[test]
 fn builds_uncommitted_review_request() {
     let args = ReviewArgs {
+        memory: Default::default(),
+        new_conversation: Default::default(),
         uncommitted: true,
         base: None,
         commit: None,
@@ -122,6 +124,8 @@ fn builds_uncommitted_review_request() {
 #[test]
 fn builds_commit_review_request_with_title() {
     let args = ReviewArgs {
+        memory: Default::default(),
+        new_conversation: Default::default(),
         uncommitted: false,
         base: None,
         commit: Some("123456789".to_string()),
@@ -144,6 +148,8 @@ fn builds_commit_review_request_with_title() {
 #[test]
 fn builds_custom_review_request_trims_prompt() {
     let args = ReviewArgs {
+        memory: Default::default(),
+        new_conversation: Default::default(),
         uncommitted: false,
         base: None,
         commit: None,
@@ -286,6 +292,29 @@ fn goal_updates_take_effect_in_turn_completion_order() {
 }
 
 #[test]
+fn mcp_progress_is_filtered_to_the_primary_turn() {
+    let progress = ServerNotification::McpToolCallProgress(
+        codex_app_server_protocol::McpToolCallProgressNotification {
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            item_id: "call-1".to_string(),
+            message: "Queued".to_string(),
+        },
+    );
+    let outcomes = [
+        ("thread-1", "turn-1"),
+        ("thread-2", "turn-1"),
+        ("thread-1", "turn-2"),
+    ]
+    .map(|(thread_id, turn_id)| {
+        should_process_notification(
+            &progress, thread_id, turn_id, /*cloud_turn_started*/ None,
+        )
+    });
+    assert_eq!(outcomes, [true, false, false]);
+}
+
+#[test]
 fn runtime_warnings_are_filtered_to_the_primary_thread() {
     let primary_thread_id = "thread-1";
     let turn_id = "turn-1";
@@ -374,6 +403,7 @@ async fn resume_lookup_model_providers_filters_only_last_lookup() {
     config.model_provider_id = "test-provider".to_string();
 
     let last_args = crate::cli::ResumeArgs {
+        prompt_options: Default::default(),
         session_id: None,
         last: true,
         all: false,
@@ -381,6 +411,7 @@ async fn resume_lookup_model_providers_filters_only_last_lookup() {
         prompt: None,
     };
     let named_args = crate::cli::ResumeArgs {
+        prompt_options: Default::default(),
         session_id: Some("named-session".to_string()),
         last: false,
         all: false,
@@ -439,6 +470,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(
                     AppServerThreadItemPayload::AgentMessage {
+                        file_environment: None,
                         moderation: None,
                         id: "msg-1".to_string(),
                         text: "hello".to_string(),
@@ -446,6 +478,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        intelligent_ui: None,
                     },
                 )],
                 status: codex_app_server_protocol::TurnStatus::Completed,
@@ -476,6 +509,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
         turn_items_for_thread(&thread, "turn-1"),
         Some(vec![ThreadItem::untimed(
             AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "msg-1".to_string(),
                 text: "hello".to_string(),
@@ -483,6 +517,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             }
         )])
     );
@@ -918,6 +953,7 @@ fn session_configured_from_thread_response_preserves_parent_thread_id() {
 
 fn sample_thread_start_response() -> ThreadStartResponse {
     ThreadStartResponse {
+        isolated_dynamic_tools: false,
         disabled_plugin_ids: Vec::new(),
         thread: codex_app_server_protocol::Thread {
             originator: None,

@@ -314,6 +314,7 @@ async fn guardian_review_event_ingests_custom_fact_with_optional_target_item() {
                     risk_level: None,
                     user_authorization: None,
                     outcome: None,
+                    guardian_response_id: None,
                     guardian_thread_id: None,
                     guardian_session_kind: None,
                     guardian_model: None,
@@ -416,6 +417,12 @@ async fn guardian_review_event_ingests_custom_fact_with_optional_target_item() {
 async fn command_execution_approval_response_publishes_user_review_event() {
     for (kind, approval_id, subject, trigger) in [
         (None, None, "command_execution", "initial"),
+        (
+            None,
+            Some("sandbox-retry:1"),
+            "command_execution",
+            "sandbox_denial",
+        ),
         (
             None,
             Some("execve-approval"),

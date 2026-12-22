@@ -6,7 +6,9 @@ use sqlx::Row;
 
 use super::super::LocalThreadStore;
 use super::super::rollout_lineage::LineageWalk;
+use super::ImageHydration;
 use super::TurnReadOptions;
+use super::images::hydrate_projected_payloads;
 use super::segment_paging::page_item_rows;
 use super::segment_paging::page_turn_rows;
 use super::segment_paging::read_history_head_from_segments;
@@ -53,7 +55,7 @@ pub(super) struct RolloutHistoryPosition {
 }
 
 pub(super) struct StoredTurnRow {
-    pub metadata_position: Option<i64>,
+    pub metadata_source: Option<(ThreadId, i64)>,
     pub position: RolloutHistoryPosition,
     pub turn_id: String,
     pub client_turn_id: Option<String>,
@@ -117,7 +119,7 @@ pub(in crate::local) async fn read_history_head(
     )
     .await?;
     let pool = store.thread_history_db().await?;
-    let mut lineage = LineageWalk::for_history_page(store, thread_id);
+    let mut lineage = LineageWalk::for_history_page(store, thread_id).with_missing_history_replay();
     read_history_head_from_segments(pool, &mut lineage, thread_id).await
 }
 
@@ -136,11 +138,10 @@ pub(in crate::local) async fn list_turns(
     .await?;
     validate_page_size(params.page_size)?;
     let pool = store.thread_history_db().await?;
-    let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
+    let mut lineage =
+        LineageWalk::for_history_page(store, params.thread_id).with_missing_history_replay();
     let page_options = TurnReadOptions {
-        include_sources: options.include_sources
-            && store.turn_metadata_enabled().await
-            && lineage.is_standalone().await?,
+        include_sources: options.include_sources && store.turn_metadata_enabled().await,
         ..options
     };
     let (page, items_revision) = page_turn_rows(pool, &mut lineage, &params, page_options).await?;
@@ -153,8 +154,8 @@ pub(in crate::local) async fn list_turns(
     }
     let mut turns = Vec::with_capacity(page.rows.len());
     for turn in page.rows {
-        let items = match params.items_view {
-            StoredTurnItemsView::NotLoaded => Vec::new(),
+        let (ordinal, items) = match params.items_view {
+            StoredTurnItemsView::NotLoaded => (None, Vec::new()),
             StoredTurnItemsView::Summary
                 if matches!(turn.status, StoredTurnStatus::Interrupted)
                     && turn.first_user_item_id.is_none()
@@ -164,7 +165,10 @@ pub(in crate::local) async fn list_turns(
                 // Load their summary from the earliest visible source turn.
                 load_inherited_summary_items(pool, &mut lineage, &turn).await?
             }
-            StoredTurnItemsView::Summary => turn.summary_items,
+            StoredTurnItemsView::Summary => (
+                u64::try_from(turn.position.rollout_ordinal).ok(),
+                turn.summary_items,
+            ),
         };
         let cursor = if options.include_sources
             && options.turn_id.is_none()
@@ -179,24 +183,42 @@ pub(in crate::local) async fn list_turns(
         } else {
             None
         };
-        turns.push(StoredTurn {
-            metadata_position: turn.metadata_position,
-            cursor,
-            turn_id: turn.turn_id,
-            client_turn_id: turn.client_turn_id,
-            root_turn_id: turn.root_turn_id,
-            items,
-            items_view: params.items_view,
-            status: turn.status,
-            error: turn.error,
-            started_at: turn.started_at,
-            completed_at: turn.completed_at,
-            duration_ms: turn.duration_ms,
-        });
+        turns.push((
+            ordinal,
+            StoredTurn {
+                metadata_source: turn.metadata_source,
+                cursor,
+                turn_id: turn.turn_id,
+                client_turn_id: turn.client_turn_id,
+                root_turn_id: turn.root_turn_id,
+                items,
+                items_view: params.items_view,
+                status: turn.status,
+                error: turn.error,
+                started_at: turn.started_at,
+                completed_at: turn.completed_at,
+                duration_ms: turn.duration_ms,
+            },
+        ));
     }
+    let items = turns
+        .iter_mut()
+        .flat_map(|(ordinal, turn)| {
+            turn.items
+                .iter_mut()
+                .map(move |item| (*ordinal, &mut item.payload))
+        })
+        .collect::<Vec<_>>();
+    hydrate_projected_payloads(
+        store,
+        &lineage.into_resolved_lineage(),
+        items,
+        options.images,
+    )
+    .await?;
 
     Ok(TurnPage {
-        turns,
+        turns: turns.into_iter().map(|(_, turn)| turn).collect(),
         items_revision,
         next_cursor: page.next_cursor,
         backwards_cursor: page.backwards_cursor,
@@ -206,6 +228,7 @@ pub(in crate::local) async fn list_turns(
 pub(in crate::local) async fn list_items(
     store: &LocalThreadStore,
     mut params: ListItemsParams,
+    images: ImageHydration,
 ) -> ThreadStoreResult<ItemPage> {
     prepare_paginated_read(
         store,
@@ -233,8 +256,21 @@ pub(in crate::local) async fn list_items(
     }
     validate_page_size(params.page_size)?;
     let pool = store.thread_history_db().await?;
-    let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
-    let page = page_item_rows(pool, &mut lineage, &params).await?;
+    let mut lineage =
+        LineageWalk::for_history_page(store, params.thread_id).with_missing_history_replay();
+    let mut page = page_item_rows(pool, &mut lineage, &params).await?;
+    hydrate_projected_payloads(
+        store,
+        &lineage.into_resolved_lineage(),
+        page.rows.iter_mut().map(|row| {
+            (
+                u64::try_from(row.position.rollout_ordinal).ok(),
+                &mut row.item.payload,
+            )
+        }),
+        images,
+    )
+    .await?;
 
     Ok(ItemPage {
         items: page.rows.into_iter().map(|row| row.item).collect(),
@@ -324,14 +360,14 @@ async fn load_inherited_summary_items(
     pool: &sqlx::SqlitePool,
     lineage: &mut LineageWalk<'_>,
     turn: &StoredTurnRow,
-) -> ThreadStoreResult<Vec<StoredThreadItem>> {
+) -> ThreadStoreResult<(Option<u64>, Vec<StoredThreadItem>)> {
     let lineage = lineage.resolve_all().await?;
     let source = find_turn(pool, lineage.iter().rev(), turn.turn_id.as_str()).await?;
     let Some(segment) = lineage
         .iter()
         .find(|segment| segment.rollout_id() == source.rollout_id)
     else {
-        return Ok(Vec::new());
+        return Ok((None, Vec::new()));
     };
     let start_ordinal = sqlite_integer(segment.start_ordinal(), "rollout ordinal")?;
     let end_ordinal = segment
@@ -360,7 +396,11 @@ ORDER BY rollout_ordinal ASC
     .fetch_all(pool)
     .await
     .map_err(super::thread_history_error)?;
-    rows.into_iter().map(stored_thread_item).collect()
+    let items = rows
+        .into_iter()
+        .map(stored_thread_item)
+        .collect::<ThreadStoreResult<_>>()?;
+    Ok((u64::try_from(source.rollout_ordinal).ok(), items))
 }
 
 pub(super) fn parse_cursor(
@@ -396,7 +436,10 @@ pub(super) fn serialize_cursor(
     .map_err(super::thread_history_error)
 }
 
-pub(super) fn stored_turn_row(row: sqlx::sqlite::SqliteRow) -> ThreadStoreResult<StoredTurnRow> {
+pub(super) fn stored_turn_row(
+    rollout: ThreadId,
+    row: sqlx::sqlite::SqliteRow,
+) -> ThreadStoreResult<StoredTurnRow> {
     let status = match row.try_get::<String, _>("status")?.as_str() {
         "completed" => StoredTurnStatus::Completed,
         "interrupted" => StoredTurnStatus::Interrupted,
@@ -415,7 +458,9 @@ pub(super) fn stored_turn_row(row: sqlx::sqlite::SqliteRow) -> ThreadStoreResult
         .transpose()
         .map_err(super::thread_history_error)?;
     Ok(StoredTurnRow {
-        metadata_position: row.try_get("metadata_position")?,
+        metadata_source: row
+            .try_get::<Option<i64>, _>("metadata_position")?
+            .map(|position| (rollout, position)),
         position: RolloutHistoryPosition {
             rollout_ordinal: row.try_get("rollout_ordinal")?,
         },
@@ -499,7 +544,7 @@ impl StoredSummaryItemColumns {
                 created_at_ms,
                 started_at_ms: self.started_at_ms,
                 completed_at_ms: self.completed_at_ms,
-                item_json: item_json.into_bytes(),
+                payload: serde_json::from_str(&item_json).map_err(super::thread_history_error)?,
             },
         )))
     }
@@ -529,7 +574,8 @@ fn stored_thread_item(row: sqlx::sqlite::SqliteRow) -> ThreadStoreResult<StoredT
         created_at_ms: row.try_get("created_at_ms")?,
         started_at_ms: row.try_get("started_at_ms")?,
         completed_at_ms: row.try_get("completed_at_ms")?,
-        item_json: row.try_get::<String, _>("item_json")?.into_bytes(),
+        payload: serde_json::from_str(row.try_get::<&str, _>("item_json")?)
+            .map_err(super::thread_history_error)?,
     })
 }
 

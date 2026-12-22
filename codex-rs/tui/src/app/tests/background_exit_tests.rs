@@ -146,27 +146,40 @@ async fn external_writer_view_preserves_draft_from_keys_and_paste() -> Result<()
 }
 
 #[tokio::test]
-async fn external_writer_view_opens_agents_with_left() -> Result<()> {
-    for offline in [false, true] {
+async fn external_writer_view_opens_agents_with_left_and_vim_h() -> Result<()> {
+    for (offline, key) in [
+        (false, KeyCode::Left),
+        (true, KeyCode::Left),
+        (false, KeyCode::Char('h')),
+        (true, KeyCode::Char('h')),
+    ] {
         let (mut app, _, _) = make_test_app_with_channels().await;
         app.app_server_target = AppServerTarget::Remote {
             endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
         };
         app.chat_widget.insert_str("Retained draft");
+        if key == KeyCode::Char('h') {
+            app.chat_widget.toggle_vim_mode_and_notify();
+            // Fresh Vim widgets start in Insert, even when attachment disables the composer.
+            app.chat_widget.handle_key_event(KeyCode::Char('i').into());
+        }
         app.chat_widget.show_external_writer_thread();
         app.reconnect.offline = offline;
         let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         tui.set_owned_screen(/*owned*/ true)?;
 
-        app.handle_tui_event(
-            &mut tui,
-            &mut app_server,
-            TuiEvent::Key(KeyCode::Left.into()),
-        )
-        .await?;
+        app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(key.into()))
+            .await?;
 
         assert!(app.agents_overview_has_focus());
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Press] {
+            let held = KeyEvent::new_with_kind(key, KeyModifiers::NONE, kind);
+            assert_eq!(
+                app.chat_widget.consume_view_transition_key_event(held),
+                key == KeyCode::Char('h')
+            );
+        }
         assert_eq!(
             app.chat_widget.composer_text_with_pending(),
             "Retained draft"
@@ -180,7 +193,7 @@ async fn external_writer_view_opens_agents_with_left() -> Result<()> {
 #[tokio::test]
 async fn external_writer_view_respects_remapped_left() -> Result<()> {
     let config: codex_config::types::TuiKeymap = toml::from_str(
-        "[global]\nopen_transcript = 'left'\n[editor]\nmove_left = 'ctrl-b'\n[list]\nmove_left = 'ctrl-h'\n",
+        "[global]\nopen_transcript = 'left'\n[editor]\nmove_left = 'ctrl-b'\n[list]\nmove_left = 'ctrl-h'\n[vim_normal]\nmove_left = ['q', 'r', 'f', 'h']\nfind_forward = []\nreplace_char = []\n",
     )?;
     let keymap = RuntimeKeymap::from_config(&config).map_err(|err| color_eyre::eyre::eyre!(err))?;
     for (offline, vim) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -198,6 +211,14 @@ async fn external_writer_view_respects_remapped_left() -> Result<()> {
         let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
 
+        let allowed = |ch| {
+            app.chat_widget
+                .blocked_thread_command_center_key_pressed(KeyCode::Char(ch).into())
+        };
+        assert_eq!(
+            ['q', 'r', 'f', 'h'].map(allowed),
+            [false, false, false, vim]
+        );
         if !offline && vim {
             insta::assert_snapshot!(render_bottom_popup(&app.chat_widget, /*width*/ 96));
         }
@@ -233,18 +254,12 @@ async fn daemon_disconnect_exit_summary_before_and_after_turn_completion() -> Re
             .clone()
             .format_exit_messages(/*color_enabled*/ false)
     );
-    let (rejected, outcome) = tokio::sync::oneshot::channel();
-    app.threads
-        .overview
-        .pending_archives
-        .insert(thread_id, outcome);
+    let backend = app.selected_backend_id();
+    let overview = &mut app.threads.overview;
+    let (_, rejected) = overview.start_archive(backend.thread(thread_id), [thread_id].into());
     rejected.send(Err("permission denied".to_string())).unwrap();
     let pending_id = ThreadId::new();
-    let (_pending, outcome) = tokio::sync::oneshot::channel();
-    app.threads
-        .overview
-        .pending_archives
-        .insert(pending_id, outcome);
+    let _pending = overview.start_archive(backend.thread(pending_id), [pending_id].into());
     exit_info.archive_warnings = app
         .finish_pending_archives(tokio::time::Instant::now())
         .await;
@@ -293,6 +308,23 @@ async fn daemon_disconnect_exit_summary_before_and_after_turn_completion() -> Re
         lines
             .iter()
             .any(|line| line.starts_with("Stop the current turn:"))
+    );
+    let parent = ThreadId::new();
+    let key = backend.thread(parent);
+    let (_, archived) = app.threads.overview.start_archive(key, [parent].into());
+    archived.send(Ok(Some(thread_id))).unwrap();
+    app.archive_agents_overview_thread(parent);
+    app.unarchive_agents_overview_thread(parent);
+    assert!(!app.threads.overview.is_archiving(&parent));
+    assert!(app.threads.overview.blocks_archive(key));
+    let now = tokio::time::Instant::now();
+    assert_eq!(app.finish_pending_archives(now).await, Vec::<String>::new());
+    assert!(!app.threads.overview.removed_threads.contains(&parent));
+    assert_eq!(
+        app.exit_info(ExitReason::UserRequested)
+            .await
+            .format_exit_messages(/*color_enabled*/ false),
+        ["Token usage: total=8 input=3 (+ 1 cached) output=5"]
     );
     Ok(())
 }

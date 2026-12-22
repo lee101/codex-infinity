@@ -81,7 +81,7 @@ impl SessionTask for UserShellCommandTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         session: Arc<Session>,
         turn_context: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -90,7 +90,7 @@ impl SessionTask for UserShellCommandTask {
         execute_user_shell_command(
             session,
             turn_context,
-            self.command.clone(),
+            self.command,
             self.timeout_ms,
             cancellation_token,
             UserShellCommandMode::StandaloneTurn,
@@ -112,19 +112,6 @@ pub(crate) async fn execute_user_shell_command(
         .services
         .session_telemetry
         .counter("codex.task.user_shell", /*inc*/ 1, &[]);
-
-    if mode == UserShellCommandMode::StandaloneTurn {
-        // Auxiliary mode runs within an existing active turn. That turn already
-        // emitted TurnStarted, so emitting another TurnStarted here would create
-        // duplicate turn lifecycle events and confuse clients.
-        // TODO(ccunningham): After TurnStarted, emit model-visible turn context diffs for
-        // standalone lifecycle tasks (for example /shell, and review once it emits TurnStarted).
-        // `/compact` is an intentional exception because compaction requests should not include
-        // freshly reinjected context before the summary/replacement history is applied.
-        session
-            .emit_turn_started(&turn_context, TaskKind::Regular)
-            .await;
-    }
 
     let Some((turn_environment, environment_shell)) = turn_context
         .initial_environments
@@ -191,6 +178,7 @@ pub(crate) async fn execute_user_shell_command(
             &TurnItem::CommandExecution(CommandExecutionItem {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: call_id.clone(),
                 plugin_id: None,
                 script_path: None,
@@ -258,6 +246,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: None,
+                        executor_environment_id: None,
                         id: call_id,
                         plugin_id: None,
                         script_path: None,
@@ -282,6 +271,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: Some(SandboxType::None),
+                        executor_environment_id: None,
                         id: call_id.clone(),
                         plugin_id: None,
                         script_path: None,
@@ -323,6 +313,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: None,
+                        executor_environment_id: None,
                         id: call_id,
                         plugin_id: None,
                         script_path: None,

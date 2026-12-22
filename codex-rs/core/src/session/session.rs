@@ -32,6 +32,7 @@ use crate::thread_manager::RequiredResumeSessionId;
 use crate::turn_metadata::ExecutionMetadata;
 use codex_analytics::ThreadProductUpdate;
 use codex_attachment_store::AttachmentStore;
+use codex_exec_server::ExecutorCapabilityDiscoveryV2Cache;
 use codex_extension_api::ExtensionDataInit;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::RouteAwareClientPool;
@@ -81,6 +82,8 @@ pub(crate) struct Session {
     pub(crate) is_resumed: bool,
     pub(crate) context_ids: ThreadContextIds,
     pub(crate) agent_runtime: AgentRuntimeServices,
+    /// Stop admitting work before shutdown takes the last task and warmup.
+    pub(super) shutting_down: CancellationToken,
     pub(crate) outcome_reporting: Option<AgentOutcomeReporting>,
     /// Drain accepted settings writes and command approval results before closing the rollout.
     pub(super) approval_publications: TaskTracker,
@@ -105,7 +108,7 @@ pub(crate) struct Session {
     /// The set of enabled features should be invariant for the lifetime of the
     /// session.
     pub(super) features: ManagedFeatures,
-    pub(super) isolation: codex_extension_api::SessionIsolation,
+    pub(crate) isolation: codex_extension_api::SessionIsolation,
     pub(super) skip_executor_capability_discovery: bool,
     pub(crate) tool_policy: Arc<codex_extension_api::ToolPolicy>,
     pub(crate) windows_sandbox_proxy_settings_mode:
@@ -657,9 +660,11 @@ async fn warm_plugins_and_skills_for_session_init(
     turn_environments: &TurnEnvironmentSnapshot,
     extensions: &codex_extension_api::ExtensionRegistry<Config>,
     session_source: &SessionSource,
+    isolation: codex_extension_api::SessionIsolation,
 ) -> Vec<SkillError> {
-    // Guardian does not consume skills, including the legacy empty-registry catalog.
-    if crate::guardian::is_basic_session_source(session_source) {
+    if isolation == codex_extension_api::SessionIsolation::Explicit
+        || crate::guardian::is_basic_session_source(session_source)
+    {
         return Vec::new();
     }
     let plugins_input = config.plugins_config_input();
@@ -697,16 +702,13 @@ async fn warm_plugins_and_skills_for_session_init(
 
 impl Session {
     pub(crate) fn turn_starts_closed(&self) -> bool {
-        self.conversation.history_recovery_required()
+        self.shutting_down.is_cancelled()
+            || self.conversation.history_recovery_required()
             || self
                 .services
                 .local_agent_runtime
                 .suspension_root()
                 .is_some()
-            || self
-                .outcome_reporting
-                .as_ref()
-                .is_some_and(|reporting| reporting.handoffs.is_closed())
     }
 
     pub(super) async fn effective_thread_config_snapshot(
@@ -852,12 +854,7 @@ impl Session {
             window_number: Some(window_number),
             context_window_id: Some(context_window_id),
             analytics_enabled: Some(self.services.analytics_events_client.is_enabled()),
-            history_ingest_requested: turn_context
-                .config
-                .token_budget
-                .as_ref()
-                .is_some_and(|config| config.use_history_notes_extension)
-                .then_some(true),
+            history_ingest_requested: turn_context.config.history_notes().history.then_some(true),
             forked_from_ordinal_exclusive: self
                 .forked_from_ordinal_exclusive
                 .filter(|_| responses_metadata.forked_from_thread_id.is_some()),
@@ -988,18 +985,25 @@ impl Session {
         let new_thread_ids = (!matches!(initial_history, InitialHistory::Resumed(_)))
             .then(|| prepare_ids(&initial_history));
         let reset_fork_window = config.features.enabled(Feature::TokenBudget);
-        let restore_child_window = matches!(&initial_history, InitialHistory::Forked(_))
-            && session_configuration.session_source.is_non_root_agent()
-            && reset_fork_window;
+        let subagent = session_configuration.session_source.is_non_root_agent();
+        let restore_fork_window = matches!(&initial_history, InitialHistory::Forked(_))
+            && (config.history_notes().enabled() || (subagent && reset_fork_window));
         if let (InitialHistory::Forked(records), Some(ids)) =
             (&mut initial_history, &new_thread_ids)
         {
+            let prepare_item = |item: &mut ResponseItemEnvelope| {
+                if restore_fork_window && !subagent {
+                    TokenBudgetContext::refresh_root_hint(&mut item.item, &ids.initial_window_id);
+                }
+                assign_missing_item_id(&mut item.item, &ids.context_ids);
+            };
             for record in records {
                 match record {
-                    RolloutItem::ResponseItem(item) => {
-                        assign_missing_item_id(&mut item.item, &ids.context_ids)
-                    }
-                    RolloutItem::Compacted(checkpoint) if restore_child_window => {
+                    RolloutItem::ResponseItem(item) => prepare_item(item),
+                    RolloutItem::Compacted(checkpoint) if restore_fork_window => {
+                        if !subagent && let Some(items) = &mut checkpoint.replacement_history {
+                            items.iter_mut().for_each(prepare_item);
+                        }
                         checkpoint.window_number = Some(0);
                         checkpoint.first_window_id = Some(ids.initial_window_id.clone());
                         checkpoint.previous_window_id = None;
@@ -1027,11 +1031,6 @@ impl Session {
                 ));
             }
         };
-        if let Some(prediction) =
-            thread_extension_init.get::<super::turn_context::PredictionSource>()
-        {
-            prediction.require_shared_catalog(&models_manager)?;
-        }
         let required_cyber_access_programs =
             thread_extension_init.get::<crate::cyber_access_program::RequiredCyberAccessPrograms>();
         let inherited_session_id = thread_extension_init
@@ -1051,7 +1050,7 @@ impl Session {
             .map(|policy| *policy)
             .unwrap_or_default();
         if !session_configuration.session_source.is_non_root_agent()
-            && isolation != codex_extension_api::SessionIsolation::Isolated
+            && isolation == codex_extension_api::SessionIsolation::Inherit
         {
             instructions.thread_provider = agent_control
                 .runtime()
@@ -1197,9 +1196,6 @@ impl Session {
                     Arc::default()
                 }
             });
-        let prevent_root_enrollment = thread_extension_init
-            .remove::<crate::agent::helper_daybreak::PreventRootEnrollment>()
-            .is_some();
         let mcp_thread_init = thread_extension_init.clone();
         let thread_extension_data = codex_extension_api::ExtensionData::new_with_init(
             thread_id.to_string(),
@@ -1216,21 +1212,6 @@ impl Session {
                     required,
                 )),
             );
-        }
-        // Native children receive their enrollment at spawn. A cold resume or durable fork
-        // has no live attachment, even when the rollout is enabled at startup.
-        if matches!(
-            &initial_history,
-            InitialHistory::New | InitialHistory::Cleared
-        ) && !session_source.is_non_root_agent()
-            && config.features.enabled(Feature::DaybreakProgramPropagation)
-            && (!prevent_root_enrollment
-                || config
-                    .features
-                    .required_value(Feature::DaybreakProgramPropagation)
-                    == Some(true))
-        {
-            thread_extension_data.insert(crate::agent::helper_daybreak::Enrollment::Root);
         }
         let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::new(
             config.guardian_async_context_budgeting(),
@@ -1407,7 +1388,9 @@ impl Session {
         let mcp_disabled_plugin_ids = session_configuration.disabled_plugin_ids.clone();
         let auth_and_mcp_fut = async move {
             let auth = mcp_auth.await;
-            if config_for_mcp.features.plugin_recommendations_enabled() {
+            if isolation != codex_extension_api::SessionIsolation::Explicit
+                && config_for_mcp.features.plugin_recommendations_enabled()
+            {
                 let plugins_config = config_for_mcp.plugins_config_input();
                 let auth_for_prewarm = auth.clone();
                 // Fetch the catalog while MCP and plugin/skill initialization continue.
@@ -1721,8 +1704,15 @@ impl Session {
             let inherited_environments = inherited_environments.unwrap_or_default();
             let executor_discovery = (!skip_executor_capability_discovery
                 && config.features.enabled(Feature::ExecutorCapabilityDiscoveryV2))
-            .then(|| thread_extension_data.get_or_init(super::ExecutorDiscovery::default));
-            let turn_environments = Arc::new(ThreadEnvironments::new(
+            .then(|| {
+                super::ExecutorDiscoveryPrewarm::new(
+                    &config,
+                    thread_extension_data.get_or_init(|| {
+                        ExecutorCapabilityDiscoveryV2Cache::with_telemetry(session_telemetry.clone())
+                    }),
+                )
+            });
+            let turn_environments = Arc::new(ThreadEnvironments::from_selections(
                 environment_manager,
                 default_shell.clone(),
                 ThreadEnvironmentDefaults::new(
@@ -1730,11 +1720,11 @@ impl Session {
                     session_configuration.windows_sandbox_type,
                 ),
                 shell_snapshot,
-                inherited_environments.clone(),
+                environment_selections,
+                inherited_environments,
                 config.features.enabled(Feature::DeferredExecutor),
                 executor_discovery,
             ));
-            turn_environments.update_configured_selections(environment_selections);
             let configured_environments = turn_environments.configured_snapshot_now();
             session_configuration.environments = configured_environments.all_selections();
             let resolved_environments = turn_environments
@@ -1749,6 +1739,7 @@ impl Session {
                 &resolved_environments,
                 extensions.as_ref(),
                 &session_configuration.session_source,
+                isolation,
             ))
             .instrument(info_span!(
                 "session_init.plugin_skill_warmup",
@@ -1818,6 +1809,12 @@ impl Session {
             // Restore a provided effort baseline before startup prewarm can establish a new one.
             if let Some(pin) = thread_extension_data.remove::<ReasoningEffortPin>() {
                 state.reasoning_effort_pin = pin.as_ref().clone();
+            } else if matches!(initial_history, InitialHistory::New | InitialHistory::Cleared)
+                || (matches!(initial_history, InitialHistory::Forked(_))
+                    && (session_configuration.session_source.parent_thread_id().is_some()
+                        || inherited_session_id.is_some()))
+            {
+                state.reasoning_effort_pin = ReasoningEffortPin::UseFirstRequest;
             }
             state.active_disabled_plugin_ids = session_configuration.disabled_plugin_ids.clone();
             let managed_network_requirements_configured =
@@ -1892,6 +1889,7 @@ impl Session {
             ));
             let hooks_config = build_hooks_config(
                 &config,
+                isolation,
                 plugins_manager.as_ref(),
                 resolved_environments.single_local_environment(),
                 &session_configuration.disabled_plugin_ids,
@@ -1902,11 +1900,21 @@ impl Session {
                 thread_id,
                 session: OnceLock::new(),
             });
+            if isolation == codex_extension_api::SessionIsolation::Explicit {
+                hooks_config.validate_explicit_enablement(config.features.required_value(Feature::CodexHooks))?;
+            }
             let (hooks, async_hook_results) = Hooks::new(
                 hooks_config,
                 thread_id,
                 hook_mcp_executor.clone(),
             )?;
+            if isolation == codex_extension_api::SessionIsolation::Explicit {
+                if tool_policy.dynamic_tools_only {
+                    validate_hooks_for_fixed_tools(&hooks, &tool_policy, &session_configuration.dynamic_tools)?;
+                } else {
+                    hooks.validate_explicit_session(/*tool_names*/ None)?;
+                }
+            }
             for warning in hooks.startup_warnings() {
                 post_session_configured_events.push(Event {
                     id: INITIAL_SUBMIT_ID.to_owned(),
@@ -2107,7 +2115,12 @@ impl Session {
                 .or_else(|| ephemeral_fork_source.map(|source| source.to_string())),
                 tx_event.clone(),
                 &thread_extension_data,
-                crate::cyber_access_program::ApiKeyCyberAccessPrograms::from_config(&config),
+                crate::cyber_access_program::SessionPolicy::for_session(
+                    &config,
+                    &session_configuration.session_source,
+                    isolation,
+                    &models_manager,
+                ),
                 required_cyber_access_programs,
             );
             // Once tracing starts, startup cleanup must own the session before the next await.
@@ -2217,6 +2230,7 @@ impl Session {
                 is_resumed: matches!(initial_history, InitialHistory::Resumed(_)),
                 context_ids,
                 agent_runtime,
+                shutting_down: CancellationToken::new(),
                 outcome_reporting,
                 approval_publications: TaskTracker::new(),
                 preserve_review_writes: services
@@ -2362,10 +2376,7 @@ impl Session {
             ))
             .await?;
             sess.start_mcp_prewarm_worker(mcp_prewarm_rx, mcp_auth_changes);
-            sess.follow_inherited_environment_configurations(
-                &inherited_environments,
-                &session_configuration.environments,
-            );
+            sess.follow_inherited_environment_configurations();
             let (input, history_ready) = if sess.features().enabled(Feature::RestoredHistoryPrewarm)
                 && matches!(&initial_history, InitialHistory::Resumed(saved) if !saved.history.is_empty())
             {
@@ -2398,7 +2409,7 @@ impl Session {
             // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
             Box::pin(sess.record_initial_history(initial_history)).await;
             Box::pin(sess.record_inherited_items(inherited_items)).await?;
-            if restore_child_window {
+            if restore_fork_window {
                 sess.state.lock().await.restore_auto_compact_window(
                     /*window_number*/ 0,
                     initial_auto_compact_window_ids,

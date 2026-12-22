@@ -658,7 +658,7 @@ async fn guardian_review_recovers_after_compaction(
     let server = start_mock_server().await;
     let summary = "Guardian retained the user's standing authorization.";
     let with_parent_checkpoint = matches!(history, ReviewHistory::ParentCheckpoint);
-    let with_child_reply = !with_parent_checkpoint && compaction_errors.is_empty();
+    let reviewer_compacted = !with_parent_checkpoint && compaction_errors.is_empty();
     let store = Arc::new(codex_thread_store::InMemoryThreadStore::default());
     let mut builder = test_codex()
         .with_thread_store(store.clone())
@@ -673,6 +673,8 @@ async fn guardian_review_recovers_after_compaction(
                 .token_budget = Some(ModelTokenBudgetConfig {
                 enabled: !with_parent_checkpoint,
                 use_history_notes_extension: true,
+                history_notes_tools_in_code_mode: false,
+                history_notes_api_version: None,
                 reminder_threshold_tokens: 6_144,
                 reminder_message_template: "{n_remaining} tokens remain.".into(),
                 guidance_message: "Save state before resetting context.".into(),
@@ -687,7 +689,7 @@ async fn guardian_review_recovers_after_compaction(
                     .disable(Feature::GuardianReuseParentCompaction)
                     .expect("use independent review history");
             }
-            if with_child_reply {
+            if reviewer_compacted {
                 config.update_plan_enabled = true;
                 config
                     .features
@@ -765,6 +767,8 @@ async fn guardian_review_recovers_after_compaction(
                 "temporary compaction failure before input admission",
             ));
         }
+    }
+    if reviewer_compacted {
         response_events.push(sse(vec![
             json!({
                 "type": "response.output_item.done",
@@ -795,7 +799,7 @@ async fn guardian_review_recovers_after_compaction(
             ev_completed("resp-parent-done"),
         ]),
     ]);
-    if with_child_reply {
+    if reviewer_compacted {
         // Queued progress reaches the parent at the next sampling boundary.
         response_events.insert(
             0,
@@ -812,7 +816,7 @@ async fn guardian_review_recovers_after_compaction(
     let responses = mount_sse_sequence(&server, response_events).await;
 
     let user_authorization = "Read the internal evaluation samples I have authorized.";
-    if with_child_reply {
+    if reviewer_compacted {
         let parent = codex_protocol::AgentPath::root();
         test.codex
             .submit(Op::InterAgentCommunication {
@@ -861,15 +865,16 @@ async fn guardian_review_recovers_after_compaction(
     assert_eq!(
         guardian_requests[0].body_json()["client_metadata"]["thread_id"]
             == guardian_requests[1].body_json()["client_metadata"]["thread_id"],
-        !with_parent_checkpoint,
-        "checkpoint recovery should retire the compacted reviewer"
+        reviewer_compacted,
+        "only successful reviewer compaction should keep the same reviewer"
     );
 
     assert_eq!(
-        requests[0].has_content_kinds(&["token_budget.context_window"; 3]),
-        !with_parent_checkpoint
+        requests[0].thread_hints().len(),
+        usize::from(!with_parent_checkpoint)
     );
     for request in &guardian_requests {
+        assert!(request.thread_hints().is_empty());
         assert!(!request.has_content_kinds(&["token_budget.context_window"; 3]));
     }
     let compact_requests = requests
@@ -878,7 +883,7 @@ async fn guardian_review_recovers_after_compaction(
         .collect::<Vec<_>>();
     assert_eq!(
         compact_requests.len(),
-        usize::from(!with_parent_checkpoint) + compaction_errors.len(),
+        usize::from(reviewer_compacted) + compaction_errors.len(),
     );
     assert_eq!(
         compact_requests
@@ -888,7 +893,7 @@ async fn guardian_review_recovers_after_compaction(
         vec![verdict_format; compact_requests.len()],
         "compaction and retries must preserve the verdict format"
     );
-    if with_child_reply {
+    if reviewer_compacted {
         let replies = |request: &core_test_support::responses::ResponsesRequest| {
             request
                 .input()
@@ -911,8 +916,8 @@ async fn guardian_review_recovers_after_compaction(
         };
         assert_eq!(replies(guardian_requests[1]), retained);
         assert_eq!(replies(guardian_requests[2]), retained);
-    }
-    if let Some(compact_request) = compact_requests.first() {
+
+        let compact_request = compact_requests[0];
         let reviewer = test
             .thread_store
             .load_latest_model_context(LoadThreadHistoryParams {
@@ -934,6 +939,8 @@ async fn guardian_review_recovers_after_compaction(
         assert!(checkpoint.replacement_history.iter().flatten().any(|entry| {
             matches!(&entry.item, ResponseItem::Compaction { encrypted_content, .. } if encrypted_content == summary)
         }));
+    }
+    if let Some(compact_request) = compact_requests.first() {
         assert!(
             compact_request
                 .message_input_texts("user")
@@ -949,14 +956,14 @@ async fn guardian_review_recovers_after_compaction(
         );
     }
     let second_request = guardian_requests[1];
-    assert_eq!(
-        second_request.inputs_of_type("compaction")[0]["encrypted_content"],
-        if with_parent_checkpoint {
-            "parent checkpoint"
-        } else {
-            summary
-        }
-    );
+    let compactions = second_request.inputs_of_type("compaction");
+    if with_parent_checkpoint {
+        assert_eq!(compactions[0]["encrypted_content"], "parent checkpoint");
+    } else if reviewer_compacted {
+        assert_eq!(compactions[0]["encrypted_content"], summary);
+    } else {
+        assert!(compactions.is_empty());
+    }
     let latest_review = second_request
         .message_input_text_groups("user")
         .pop()
@@ -966,11 +973,11 @@ async fn guardian_review_recovers_after_compaction(
         latest_review.contains("POST_REVIEW_DIAGNOSTIC"),
         "recovery must retain evidence not yet admitted to the reviewer"
     );
-    if with_parent_checkpoint {
+    if !reviewer_compacted {
         assert!(latest_review.contains(">>> TRANSCRIPT START\n"));
         assert!(
             latest_review.contains(user_authorization),
-            "the replacement reviewer must receive authorization after the parent checkpoint"
+            "the replacement reviewer must receive the user authorization"
         );
     } else {
         assert!(latest_review.contains(">>> TRANSCRIPT DELTA START\n"));
@@ -1047,7 +1054,9 @@ async fn guardian_requests_record_only_their_own_tool_calls() -> Result<()> {
     let guardian_tool_args = json!({
         "cmd": "printf guardian-metadata-own-call",
         "login": false,
-        "yield_time_ms": 1000,
+        // The next request checks the completed command's metadata without a poll.
+        // A cold sandbox can still be starting after the first second.
+        "yield_time_ms": 5_000,
     });
     let responses = mount_sse_sequence(
         &server,

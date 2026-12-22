@@ -47,6 +47,7 @@ async fn completed_replay_preserves_messages_and_draft_across_reconstruction() {
 async fn hidden_cloud_reply_preserves_only_this_turns_committed_notification() {
     let deliver = |chat: &mut ChatWidget, turn: &str, id: &str, text: &str, from_replay| {
         let item = AgentMessageItem {
+            file_environment: None,
             id: id.into(),
             content: vec![AgentMessageContent::Text { text: text.into() }],
             moderation: None,
@@ -54,6 +55,8 @@ async fn hidden_cloud_reply_preserves_only_this_turns_committed_notification() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            content_format: None,
+            rendering: None,
         };
         chat.on_agent_message_item_completed(item, turn, from_replay);
     };
@@ -77,6 +80,7 @@ async fn hidden_cloud_reply_preserves_only_this_turns_committed_notification() {
     turn.items
         .push(codex_app_server_protocol::ThreadItem::untimed(
             AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 id: "legacy".into(),
                 text: "Legacy answer".into(),
                 moderation: None,
@@ -84,6 +88,7 @@ async fn hidden_cloud_reply_preserves_only_this_turns_committed_notification() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
         ));
     local.replay_backend_thread_turns(
@@ -228,6 +233,7 @@ async fn cloud_turn_start_separates_replies_when_completion_was_intercepted() {
                     turn_id: turn.into(),
                     item_id: item.into(),
                     delta: delta.into(),
+                    delta_encoded: None,
                 },
             ),
             /*replay_kind*/ None,

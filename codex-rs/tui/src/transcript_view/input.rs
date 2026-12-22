@@ -142,7 +142,11 @@ impl TranscriptView {
 
     /// Resolve links in the last rendered transcript, sharing geometry with click activation.
     pub(crate) fn reader_link_at(&self, column: u16, row: u16) -> Option<ReaderLink> {
-        let (_, link) = self.raw_link_at(ScreenPosition::new(column, row))?;
+        let link = self.raw_link_at(ScreenPosition::new(column, row))?;
+        self.reader_destination(link)
+    }
+
+    pub(super) fn reader_destination(&self, link: &TerminalHyperlink) -> Option<ReaderLink> {
         if self.agent_links.is_some()
             && let Some(agent) = link.agent_id()
         {
@@ -330,7 +334,7 @@ impl TranscriptView {
             self.end_selection(cells);
         }
         if START_TRANSCRIPT_SELECTION.is_press(key) {
-            self.begin_selection(cells, self.area.x, self.area.y, /*clicks*/ 1);
+            self.begin_selection(cells, self.area.x, self.rows_area.y, /*clicks*/ 1);
             if let Some(selection) = &mut self.selection {
                 // The arrow keys extend a half-open source range.
                 // Start at the logical boundary even if the leftmost glyph is RTL.
@@ -350,6 +354,13 @@ impl TranscriptView {
             return Some(ViewAction::Changed);
         }
         self.handle_scroll_key(key, cells)
+    }
+
+    // Focusing can hide Working and shift rows. The pinned prompt outside the body needs a redraw.
+    pub(crate) fn press_uses_painted_rows(&self, event: MouseEvent, focusing: bool) -> bool {
+        event.kind == MouseEventKind::Down(MouseButton::Left)
+            && (self.aligned_cells.is_some() || focusing && self.history.has_unloaded_history())
+            && self.area.contains((event.column, event.row).into())
     }
 
     pub(crate) fn handle_mouse(
@@ -411,6 +422,14 @@ impl TranscriptView {
         cells: &[Arc<dyn HistoryCell>],
         mode: MouseMode<'_>,
     ) -> Option<ViewAction> {
+        let is_wheel = matches!(
+            event.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        // A wheel report can arrive before the draw that cancels a lost drag.
+        if is_wheel && crate::tui::mouse_capture_disabled() {
+            self.end_drag();
+        }
         if mode == MouseMode::Interactive
             && let Some(action) = self.handle_follow_control_mouse(event)
         {
@@ -449,7 +468,7 @@ impl TranscriptView {
                 .map(ReaderLink::External)
                 .map(ViewAction::from);
         }
-        let inside = self.area.contains(point);
+        let inside = self.area.contains(point) || (is_wheel && self.loading_area.contains(point));
         let dragging = self
             .selection
             .as_ref()
@@ -458,11 +477,7 @@ impl TranscriptView {
             return None;
         }
         // Wheel navigation supersedes the last drag position. A real drag event can resume it.
-        if matches!(
-            event.kind,
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-        ) && let Some(selection) = &mut self.selection
-        {
+        if is_wheel && let Some(selection) = &mut self.selection {
             selection.pointer = None;
         }
         match event.kind {
@@ -636,7 +651,7 @@ impl TranscriptView {
         self.disclosure.focused = None;
         let visible = self
             .visible
-            .get(usize::from(event.row.checked_sub(self.area.y)?))?;
+            .get(usize::from(event.row.checked_sub(self.rows_area.y)?))?;
         if mode == MouseMode::Interactive
             && event
                 .modifiers
@@ -645,6 +660,12 @@ impl TranscriptView {
             return self
                 .reader_link_at(event.column, event.row)
                 .map(ViewAction::from);
+        }
+        if self.aligned_cells.is_none() {
+            let saved = self.snapshot();
+            let live = saved.map_or(self.live.as_ref(), |s| s.pinned.get(&EntryKey::Live));
+            let end = saved.map_or(cells.len(), |s| s.cells.len()) + usize::from(live.is_some());
+            (0..end).rfind(|&i| self.entry_key(cells, i) == visible.key)?;
         }
         if event.modifiers == KeyModifiers::SHIFT && self.has_selection_range() {
             self.last_click = None;

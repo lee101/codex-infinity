@@ -26,26 +26,24 @@ pub(super) struct LoadedRoot {
 }
 
 impl BackendSettings {
-    // The picker keeps explicit choices. Command Center derives the task's overrides for /cd.
+    // Match normal navigation. Only Command Center restores task settings for /cd.
     fn root_runtime(&self, task: &Config, base: &Config, picker: bool) -> Option<RuntimeOverrides> {
+        let mut runtime = RuntimeOverrides {
+            working_directory: self.runtime.working_directory.clone(),
+            ..Default::default()
+        };
+        if picker {
+            return Some(runtime);
+        }
         let policy = task.permissions.approval_policy.value();
         let profile = RuntimePermissionProfileOverride::from_restored_config(task);
         let same_policy = policy == base.permissions.approval_policy.value();
         let same_profile = profile.matches_config(base);
         let same_reviewer = task.approvals_reviewer == base.approvals_reviewer;
-        let mut runtime = self.runtime.clone();
-        let requested = if picker {
-            let explicit = runtime.explicit_permissions();
-            runtime.approval_policy = runtime.approval_policy.filter(|_| explicit.approval_policy);
-            runtime.permission_profile = runtime.permission_profile.filter(|_| explicit.profile);
-            &runtime
-        } else {
-            let restored = RuntimeApprovalPolicyOverride::Restored(policy.into());
-            runtime.approval_policy = (!same_policy).then_some(restored);
-            runtime.approvals_reviewer = None;
-            runtime.permission_profile = (!same_profile || !same_reviewer).then_some(profile);
-            &self.runtime
-        };
+        let restored = RuntimeApprovalPolicyOverride::Restored(policy.into());
+        runtime.approval_policy = (!same_policy).then_some(restored);
+        runtime.permission_profile = (!same_profile || !same_reviewer).then_some(profile);
+        let requested = &self.runtime;
         let remote = self.target.uses_remote_workspace();
         let selected = requested.approval_policy.map(|p| p.policy().to_core());
         let reviewer = requested.approvals_reviewer;
@@ -178,7 +176,7 @@ impl App {
             || self.voice_owner_thread_id().is_some()
             || self.windows_sandbox_blocks_thread_switch()
             || self.pending_thread_switch_resets != 0
-            || overview.pending_archives.contains_key(&key.thread_id)
+            || overview.blocks_open(&key.thread_id)
         {
             return Ok(None);
         }
@@ -189,6 +187,13 @@ impl App {
         let cwd = widget.session_cwd().to_path_buf();
         let target = &backend.target;
         let remote = target.uses_remote_workspace();
+        // Let the normal resume path verify an explicit directory on the remote server.
+        if picker
+            && matches!(target, AppServerTarget::Remote { .. })
+            && (server.remote_cwd_override().is_some() || self.harness_overrides.cwd.is_some())
+        {
+            return Ok(None);
+        }
         let Some(resume_cwd) = self.resume_cwd_context(
             target,
             &backend.local_settings,
@@ -261,11 +266,6 @@ impl App {
         {
             return Ok(None);
         }
-        if picker
-            && self.reject_remote_resume_permission_override(&config, target, &backend.runtime)
-        {
-            return Err(AppRunControl::Continue);
-        }
         let updated = self
             .confirm_directory_trust_for_target(
                 tui,
@@ -276,6 +276,10 @@ impl App {
                 &cwd,
                 crate::onboarding::DirectoryTrustOptions {
                     resumed_thread: resumed.as_ref(),
+                    defer_resume: (picker
+                        && same_backend
+                        && self.chat_widget.is_agent_turn_running())
+                    .then_some(id),
                     ..Default::default()
                 },
                 /*startup_draft*/ None,
@@ -325,6 +329,8 @@ impl App {
                 tui.frame_requester().schedule_frame();
                 return None;
             }
+            self.revalidate_cloud_account_skills(server).await;
+            self.preload_cloud_account_skills(server);
         }
         if !self.docked_task_opening(tui) {
             tui.defer_thread_switch_clear();
@@ -391,6 +397,28 @@ impl App {
         if !same_backend {
             view.chat_widget.statusline_blocked_by_policy =
                 server.loaded_statusline_blocked(enabled_at_startup).await;
+            // Another thread may have bootstrapped this backend while this root was parked.
+            let widget = &mut view.chat_widget;
+            let retained = widget.model_catalog();
+            let mut current = ModelCatalog::from_catalogs(server.catalogs.clone());
+            // An empty, unscoped session has no replacement catalog for the parked task.
+            if !retained.shares_cache(&current)
+                && (current.provider().is_some() || !current.models().is_empty())
+            {
+                widget.dismiss_stale_model_picker();
+                if current.provider().is_some() {
+                    current.select_provider(prepared.session.model_provider_id.clone());
+                }
+                let refresh = current.models().is_empty() || widget.daybreak_uses_api_key_auth();
+                widget.refresh_retained_model_catalog(Arc::new(
+                    current
+                        .for_backend(key.backend_id, &mut self.provider_writes)
+                        .with_collaboration_modes(retained.collaboration_modes.clone()),
+                ));
+                if refresh {
+                    widget.refresh_account_scoped_models();
+                }
+            }
         }
         self.feedback_audience = root.feedback_audience;
         self.threads.overview.hidden_threads.remove(&id);
@@ -420,9 +448,11 @@ impl App {
             self.focus_workspace_composer(tui);
             self.repaint_agents_overview();
         }
-        self.replay_agents_overview_requests(server, id).await;
-        self.maybe_prompt_resume_paused_goal_after_resume(server, id)
-            .await;
+        if !self.chat_widget.cloud_connection_pending() {
+            self.replay_agents_overview_requests(server, id).await;
+            self.maybe_prompt_resume_paused_goal_after_resume(server, id)
+                .await;
+        }
         let mode = super::thread_attachment::SelectionMode::Live;
         self.finish_thread_selection(tui, /*previous_thread_id*/ None, id, mode)
             .await;

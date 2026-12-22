@@ -12,6 +12,7 @@ use crate::protocol::v2::DynamicToolCallStatus;
 use crate::protocol::v2::FileChangePatchUpdatedNotification;
 use crate::protocol::v2::ItemCompletedNotification;
 use crate::protocol::v2::ItemStartedNotification;
+use crate::protocol::v2::McpToolCallProgressNotification;
 use crate::protocol::v2::PlanDeltaNotification;
 use crate::protocol::v2::ReasoningSummaryPartAddedNotification;
 use crate::protocol::v2::ReasoningSummaryTextDeltaNotification;
@@ -376,6 +377,7 @@ pub fn item_event_to_server_notification(
                 turn_id,
                 item_id,
                 delta,
+                delta_encoded: None,
             })
         }
         EventMsg::PlanDelta(event) => ServerNotification::PlanDelta(PlanDeltaNotification {
@@ -411,6 +413,16 @@ pub fn item_event_to_server_notification(
             })
         }
         EventMsg::ItemStarted(item_started_event) => {
+            // Starts can include the whole source. Wait for a rendered update
+            // before showing anything, even on a mid-turn resume.
+            let mut item_started_event = item_started_event;
+            if let codex_protocol::items::TurnItem::AgentMessage(message) =
+                &mut item_started_event.item
+                && message.content_format.is_some()
+            {
+                message.content.clear();
+                message.content_format = None;
+            }
             ServerNotification::ItemStarted(ItemStartedNotification::new(
                 thread_id,
                 turn_id,
@@ -434,7 +446,7 @@ pub fn item_event_to_server_notification(
                 thread_id,
                 turn_id,
                 item_id: event.call_id,
-                changes: convert_patch_changes(&event.changes),
+                changes: convert_patch_changes(&event.changes, event.environment_cwd.as_ref()),
             })
         }
         EventMsg::ExecCommandBegin(exec_command_begin_event) => {
@@ -444,6 +456,14 @@ pub fn item_event_to_server_notification(
                 build_command_execution_begin_item(&exec_command_begin_event),
                 exec_command_begin_event.started_at_ms,
             ))
+        }
+        EventMsg::McpToolCallProgress(progress) => {
+            ServerNotification::McpToolCallProgress(McpToolCallProgressNotification {
+                thread_id,
+                turn_id: progress.turn_id,
+                item_id: progress.call_id,
+                message: progress.message,
+            })
         }
         EventMsg::ExecCommandOutputDelta(exec_command_output_delta_event) => {
             let item_id = exec_command_output_delta_event.call_id;
@@ -487,7 +507,41 @@ mod tests {
     use codex_protocol::protocol::CollabResumeEndEvent;
     use codex_protocol::protocol::ExecCommandOutputDeltaEvent;
     use codex_protocol::protocol::ExecOutputStream;
+    use codex_protocol::protocol::McpToolCallProgressEvent;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn streamed_rename_uses_the_executors_path_convention() {
+        use codex_protocol::protocol::FileChange;
+        use codex_protocol::protocol::PatchApplyUpdatedEvent;
+        use codex_utils_path_uri::RegisteredPath;
+
+        for (dir, expected) in [
+            ("D:/repo", "env://build//server/share/new.txt"),
+            ("workspace", "env://build/server/share/new.txt"),
+        ] {
+            let change = FileChange::Update {
+                unified_diff: "@@".into(),
+                move_path: Some("//server/share/new.txt".into()),
+            };
+            let event = EventMsg::PatchApplyUpdated(PatchApplyUpdatedEvent {
+                call_id: "patch".into(),
+                changes: HashMap::from([("old.txt".into(), change)]),
+                environment_cwd: Some(RegisteredPath::new(
+                    "build".into(),
+                    format!("file:///{dir}").parse().unwrap(),
+                )),
+            });
+            let ServerNotification::FileChangePatchUpdated(update) =
+                item_event_to_server_notification(event, "thread", "turn")
+            else {
+                panic!("expected a patch preview");
+            };
+            let wire = serde_json::to_value(&update.changes[0]).unwrap();
+            assert_eq!(wire["pathUri"], format!("env://build/{dir}/old.txt"));
+            assert_eq!(wire["kind"]["movePathUri"], expected);
+        }
+    }
 
     #[test]
     fn assistant_completion_count_is_optional_envelope_metadata() {
@@ -502,6 +556,9 @@ mod tests {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                file_environment: None,
+                content_format: None,
+                rendering: None,
             },
         );
         let payload = ThreadItemPayload::from(item.clone());
@@ -651,6 +708,31 @@ mod tests {
                 /*started_at_ms*/ None,
                 event.completed_at_ms,
             ),
+        );
+    }
+
+    #[test]
+    fn mcp_tool_call_progress_preserves_the_originating_turn_and_item() {
+        let notification = item_event_to_server_notification(
+            EventMsg::McpToolCallProgress(McpToolCallProgressEvent {
+                call_id: "call-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                message: "Scanning 12 of 30 partitions".to_string(),
+            }),
+            "thread-1",
+            "newer-turn",
+        );
+        let ServerNotification::McpToolCallProgress(progress) = notification else {
+            panic!("expected MCP tool progress");
+        };
+        assert_eq!(
+            progress,
+            McpToolCallProgressNotification {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                item_id: "call-1".to_string(),
+                message: "Scanning 12 of 30 partitions".to_string(),
+            }
         );
     }
 

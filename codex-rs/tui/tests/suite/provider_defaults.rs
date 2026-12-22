@@ -6,6 +6,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use app_test_support::create_fake_rollout;
+use app_test_support::rollout_path;
+use std::io::Write;
 use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27,21 +29,35 @@ async fn resume_lists_all_providers_and_fork_keeps_provider_filter() -> Result<(
             std::fs::write(
                 config_path,
                 format!(
-                    "{config}\n[model_providers.server-provider]\nname = 'Server provider'\nbase_url = 'http://127.0.0.1:9/v1'\nwire_api = 'responses'\nrequires_openai_auth = false\n[projects.'/']\ntrust_level = 'trusted'\n"
+                    "{config}\n[model_providers.server-provider]\nname = 'Server provider'\nbase_url = 'http://127.0.0.1:9/v1'\nwire_api = 'responses'\nrequires_openai_auth = false\n"
                 ),
             )?;
             for (hour, provider, preview) in [
                 ("10", "openai", "Client provider history"),
                 ("11", "server-provider", "Server provider history"),
             ] {
-                create_fake_rollout(
+                let timestamp = format!("2025-01-02T{hour}-00-00");
+                let id = create_fake_rollout(
                     home.path(),
-                    &format!("2025-01-02T{hour}-00-00"),
+                    &timestamp,
                     &format!("2025-01-02T{hour}:00:00Z"),
                     preview,
                     Some(provider),
                     /*git_info*/ None,
                 )?;
+                // The PTY passes -C. Keep this provider-selection fixture in its saved directory.
+                let path = rollout_path(home.path(), &timestamp, &id);
+                let contents = std::fs::read_to_string(&path)?;
+                let (meta, events) = contents
+                    .split_once('\n')
+                    .context("missing session metadata")?;
+                let mut meta: serde_json::Value = serde_json::from_str(meta)?;
+                meta["payload"]["cwd"] = serde_json::to_value(&cwd)?;
+                // --last orders the fixtures by the timestamps set by create_fake_rollout.
+                let modified = path.metadata()?.modified()?;
+                let mut file = std::fs::File::create(path)?;
+                write!(file, "{meta}\n{events}")?;
+                file.set_modified(modified)?;
             }
             let (mut daemon, remote_endpoint) = super::unix_daemon::start(
                 home.path(),
@@ -100,6 +116,81 @@ async fn resume_lists_all_providers_and_fork_keeps_provider_filter() -> Result<(
             daemon.kill().await?;
             daemon.wait().await?;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_startup_uses_the_saved_providers_catalog_on_the_first_turn() -> Result<()> {
+    use core_test_support::responses;
+
+    for source in ["url", "file", "filtered-file"] {
+        let home = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let cwd = workspace.path().canonicalize()?;
+        let trusted = toml::Value::String(cwd.display().to_string());
+        let gateway = wiremock::MockServer::start().await;
+        let url = gateway.uri();
+        let mut catalog = codex_models_manager::bundled_models_response()?;
+        catalog.models.truncate(/*len*/ 1);
+        catalog.models[0].slug = "gateway-model".into();
+        catalog.models[0].default_reasoning_level =
+            Some(codex_protocol::openai_models::ReasoningEffort::Medium);
+        let filtered = source == "filtered-file";
+        catalog.models[0].supported_in_api = !filtered;
+        let source = if source != "url" {
+            let path = home.path().join("models.json");
+            std::fs::write(&path, serde_json::to_vec(&catalog)?)?;
+            format!("model_catalog_json = {path:?}")
+        } else {
+            wiremock::Mock::given(wiremock::matchers::path("/v1/models"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&catalog))
+                .mount(&gateway)
+                .await;
+            format!(r#"model_providers.gateway.model_catalog_url = "{url}/v1/models""#)
+        };
+        // A restart has only the saved provider and the previous provider's model.
+        let path = home.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"model = "previous-model"
+model_reasoning_effort = "high"
+model_provider = "gateway"
+features.api_key_model_discovery = true
+features.bedrock_setup_wizard = false
+features.gcp_setup_wizard = false
+suppress_unstable_features_warning = true
+check_for_update_on_startup = false
+projects.{trusted}.trust_level = "trusted"
+model_providers.gateway.name = "Gateway"
+model_providers.gateway.base_url = "{url}/v1"
+model_providers.gateway.env_key = "OPENAI_API_KEY"
+model_providers.gateway.supports_websockets = false
+{source}
+"#,
+            ),
+        )?;
+        let sent = responses::mount_sse_once_match(
+            &gateway,
+            wiremock::matchers::body_string_contains(r#"\"thread_source\":\"user\""#),
+            responses::sse(vec![
+                responses::ev_assistant_message("reply", "first turn received"),
+                responses::ev_completed("done"),
+            ]),
+        )
+        .await;
+        let mut terminal = PtyCodex::start(&cwd, home, &["--no-daemon", "first turn"])?;
+        terminal.wait_for_screen("first turn received")?;
+        let body = sent.single_request().body_json();
+        if filtered {
+            assert_eq!(body["model"], "previous-model", "{source}");
+        } else {
+            assert_eq!(body["model"], "gateway-model", "{source}");
+            assert_eq!(body["reasoning"]["effort"], "medium", "{source}");
+        }
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(path)?)?;
+        assert_eq!(saved["model"].as_str(), Some("previous-model"));
     }
     Ok(())
 }

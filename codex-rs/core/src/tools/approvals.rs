@@ -32,6 +32,7 @@ use codex_protocol::approvals::ExecApprovalKind;
 use codex_protocol::approvals::ExecPolicyAmendment;
 use codex_protocol::approvals::NetworkApprovalContext;
 use codex_protocol::approvals::NetworkApprovalProtocol;
+use codex_protocol::approvals::SANDBOX_RETRY_APPROVAL_PREFIX;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::error::CodexErr;
 use codex_protocol::mcp_approval_meta::McpApprovalCancellationReason;
@@ -46,8 +47,8 @@ use codex_tools::ToolName;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::RegisteredPath;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
@@ -69,6 +70,19 @@ pub(crate) struct ApprovalContext {
 }
 
 impl ApprovalContext {
+    // A retry reviews the same item, but a late reply to the first prompt must
+    // never authorize it. Guardian and user prompts use the same convention.
+    fn new_command_approval_id(&self) -> Option<String> {
+        if self.retry_reason.is_some() {
+            return Some(format!(
+                "{SANDBOX_RETRY_APPROVAL_PREFIX}{}",
+                uuid::Uuid::new_v4()
+            ));
+        }
+        self.requires_human_approval()
+            .then(|| uuid::Uuid::new_v4().to_string())
+    }
+
     fn requires_human_approval(&self) -> bool {
         matches!(
             self.exec_requirement,
@@ -114,7 +128,7 @@ pub(crate) enum ApprovalAction {
         files: Vec<PathUri>,
         patch: String,
         #[serde(skip_serializing)]
-        changes: Arc<HashMap<PathBuf, FileChange>>,
+        changes: Arc<HashMap<String, FileChange>>,
         permissions_preapproved: bool,
     },
     McpToolCall {
@@ -192,12 +206,20 @@ impl ApprovalAction {
                 hook_command,
                 justification,
                 cwd,
+                sandbox_permissions,
                 ..
-            } => PermissionRequestPayload::bash(
-                hook_command.clone(),
-                justification.clone(),
-                cwd.clone(),
-            ),
+            } => {
+                let mut payload = PermissionRequestPayload::bash(
+                    hook_command.clone(),
+                    justification.clone(),
+                    cwd.clone(),
+                );
+                if sandbox_permissions.requires_escalated_permissions() {
+                    payload.tool_input["sandbox_permissions"] =
+                        serde_json::json!(sandbox_permissions);
+                }
+                payload
+            }
             Self::WriteStdin {
                 id,
                 approval_id,
@@ -680,7 +702,7 @@ impl Session {
             }
         }
         ApprovalResult {
-            result: resolution.into_tool_result(ctx.review_context.turn().model_info()),
+            result: resolution.into_tool_result(&ctx.review_context.model_info),
             source,
             cancellation_reason,
         }
@@ -722,7 +744,11 @@ impl Session {
             context.approvals_reviewer = *reviewer;
         }
         let is_network_approval = matches!(&action, ApprovalAction::NetworkAccess { .. });
-        let review_id = new_guardian_review_id();
+        let review_id = match &action {
+            ApprovalAction::ExecCommand { .. } => ctx.new_command_approval_id(),
+            _ => None,
+        }
+        .unwrap_or_else(new_guardian_review_id);
         let action = crate::guardian::from_approval_action(action, &context);
 
         let reasons = ApprovalRequestReasons {
@@ -824,7 +850,7 @@ impl Session {
                         ctx.review_context.model_context(),
                         ctx.call_id.clone(),
                         Some(&ctx.call_id),
-                        human_once.then(|| uuid::Uuid::new_v4().to_string()),
+                        ctx.new_command_approval_id(),
                         Some(environment_id.clone()),
                         command.clone(),
                         cwd.clone(),
@@ -855,7 +881,8 @@ impl Session {
                     )
                     .await
                 };
-                if human_once {
+                // A command cache key does not cover a specific network destination.
+                if human_once || ctx.network_approval_context.is_some() {
                     request().await
                 } else {
                     let tool_name = "unified_exec";
@@ -907,6 +934,8 @@ impl Session {
             }
             ApprovalAction::ApplyPatch {
                 changes,
+                environment_id,
+                cwd,
                 permissions_preapproved,
                 ..
             } => {
@@ -914,34 +943,37 @@ impl Session {
                     .retry_reason
                     .clone()
                     .or_else(|| ctx.approval_reason.clone());
-                if *permissions_preapproved && reason.is_none() {
-                    ReviewDecision::Approved
-                } else if reason.is_some() {
+                let needs_prompt = reason.is_some();
+                let ask = || async {
+                    let directory = RegisteredPath::new(environment_id.clone(), cwd.clone());
+                    // An owner or a native filename may have no env:// spelling.
+                    // In that case show where the executor will apply the patch.
+                    let reason = if changes
+                        .keys()
+                        .all(|path| directory.resolve_uri(path).is_some())
+                    {
+                        reason
+                    } else {
+                        let action = reason.as_deref().unwrap_or("Apply proposed file edits");
+                        Some(format!("{action} on {environment_id:?} in {cwd}"))
+                    };
                     self.request_patch_approval(
                         ctx.review_context.turn(),
                         ctx.call_id.clone(),
                         changes.as_ref().clone(),
+                        Some(directory),
                         reason,
                         /*grant_root*/ None,
                     )
                     .await
+                };
+                if needs_prompt {
+                    ask().await
+                } else if *permissions_preapproved {
+                    ReviewDecision::Approved
                 } else {
-                    with_cached_approval(
-                        &self.services,
-                        "apply_patch",
-                        action.cache_keys(),
-                        || async {
-                            self.request_patch_approval(
-                                ctx.review_context.turn(),
-                                ctx.call_id.clone(),
-                                changes.as_ref().clone(),
-                                /*reason*/ None,
-                                /*grant_root*/ None,
-                            )
-                            .await
-                        },
-                    )
-                    .await
+                    with_cached_approval(&self.services, "apply_patch", action.cache_keys(), ask)
+                        .await
                 }
             }
             ApprovalAction::McpToolCall { .. } => {

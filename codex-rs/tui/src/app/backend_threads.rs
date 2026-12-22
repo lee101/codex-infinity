@@ -145,6 +145,10 @@ impl App {
         }
         let owner = session.backend_id();
 
+        // Parked agents need their root's acknowledgment. Defer this sweep to ordinary navigation.
+        if self.agents_overview.cloud_rows.switching.strong_count() > 0 {
+            return;
+        }
         // Keep the newest idle root and its agents warm. Never evict active work.
         let mut idle = Vec::new();
         let mut agents = Vec::new();
@@ -157,6 +161,7 @@ impl App {
         };
         for (&key, parked) in &self.threads.parked_stores {
             if key == destination
+                || self.agents_overview.cloud_rows.contains(key)
                 || key.backend_id != owner
                 || self.thread_views.current_key() == Some(key)
                 || self
@@ -272,6 +277,7 @@ pub(super) struct BackendThreads {
     /// In-flight remote selections; confirmed settings live in each task's server snapshot.
     pub(super) pending_server_profiles: HashMap<ThreadId, PermissionProfileSelection>,
     pub(super) rename_errors: HashMap<ThreadKey, String>,
+    pub(super) pending_feedback: HashMap<ThreadKey, Vec<Box<dyn HistoryCell>>>,
     pub(super) renames:
         HashMap<ThreadKey, (super::RenameOrigin, crate::reactive::edits::Edits<String>)>,
     pub(super) side_threads: HashMap<ThreadId, SideThreadState>,
@@ -372,6 +378,18 @@ impl App {
     ) {
         use super::app_server_event_targets::ServerNotificationThreadTarget;
         use super::app_server_event_targets::server_notification_thread_target;
+        self.observe_cloud_row(owner, event);
+        if let AppServerEvent::CloudInventoryChanged(Some(event)) = event
+            && let ServerNotification::ThreadClosed(closed) = event.as_ref()
+            && let Ok(id) = ThreadId::from_string(&closed.thread_id)
+            && self.agents_overview.cloud_rows.contains(owner.thread(id))
+            && let Some(channel) = self.threads.thread_event_channels.get_mut(&id)
+            && channel.backend_id.is_none_or(|backend| backend == owner)
+        {
+            // A foreground stream may predate its settings snapshot. Once
+            // parked it needs a new snapshot before local-only promotion.
+            channel.mark_history_gap();
+        }
         if self.threads.parked_stores.is_empty() {
             return;
         }
@@ -438,6 +456,17 @@ impl App {
                 notification,
                 ServerNotification::ThreadArchived(_) | ServerNotification::ThreadDeleted(_)
             );
+        let mut live = std::borrow::Cow::Borrowed(notification);
+        if affects_stream && let Some(parked) = self.threads.parked_stores.get(&key) {
+            let store = parked.store.lock().await;
+            if store.replays_discarded_fragment(notification) {
+                return;
+            }
+            if store.preloaded && store.repeats_cloud_history(live.to_mut()) {
+                return;
+            }
+        }
+        let notification = live.as_ref();
         let receives = affects_stream
             && self
                 .threads
@@ -474,7 +503,7 @@ impl App {
         {
             self.invalidate_parked_view(key);
         } else {
-            self.handle_background_notification(key, notification.clone());
+            self.handle_background_notification(key, live.into_owned());
         }
     }
 }

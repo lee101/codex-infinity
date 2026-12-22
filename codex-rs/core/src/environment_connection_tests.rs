@@ -27,7 +27,7 @@ use tokio_util::task::AbortOnDropHandle;
 use super::ConnectionEventStreams;
 use super::EnvironmentAttachment;
 use super::TurnEnvironment;
-use super::TurnEnvironmentState;
+use super::TurnEnvironmentSnapshot;
 use super::tests::read_websocket_json;
 use crate::context::world_state::EnvironmentContextMode;
 use crate::context::world_state::EnvironmentsState;
@@ -52,12 +52,11 @@ async fn wait_invocation(attachment: Arc<EnvironmentAttachment>) -> ToolInvocati
         attachment,
         /*shell*/ None,
     );
-    turn.initial_environments.environments = vec![TurnEnvironmentState::Ready(remote)];
+    turn.initial_environments = TurnEnvironmentSnapshot::from_ready([remote]);
     let turn = Arc::new(turn);
     ToolInvocation {
         session: session.into(),
         step_context: StepContext::for_test(Arc::clone(&turn)),
-        turn,
         cancellation_token: CancellationToken::new(),
         tracker: Default::default(),
         call_id: "wait".into(),
@@ -133,7 +132,7 @@ async fn lifecycle_waits_for_recovery(retries: usize, recovery: Recovery) {
     let mut previous = None;
     let mut assert_model_status = async |status: &str| {
         let state = EnvironmentsState::from_turn_context_with_environments(
-            &wait.turn,
+            &wait.step_context.turn,
             &wait.step_context.environments,
             /*current_date*/ None,
             /*mapping*/ None,

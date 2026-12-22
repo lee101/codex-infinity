@@ -286,11 +286,13 @@ impl App {
             side = format!("Side {index}/{}", tabs.choices.len());
         }
         let parent_is_main = self.root_thread_id() == Some(parent_thread_id);
+        let saved_inline = scrollback && storage == SideChatStorage::Attached;
+        let suffix = if saved_inline { "" } else { " thread" };
         if parent_is_main {
-            label_parts.push("from main thread".to_string());
+            label_parts.push(format!("from main{suffix}"));
         } else {
             let parent_label = self.thread_label(parent_thread_id);
-            label_parts.push(format!("from parent thread ({parent_label})"));
+            label_parts.push(format!("from parent{suffix} ({parent_label})"));
         }
         if let Some(parent_status) = parent_status {
             label_parts.push(parent_status.label(parent_is_main).to_string());
@@ -299,6 +301,8 @@ impl App {
             && self.local_settings.workspace_enabled(&self.config)
         {
             "archive"
+        } else if saved_inline {
+            "stop & leave"
         } else {
             "close"
         };
@@ -345,6 +349,8 @@ impl App {
         self.side_retention_enabled(tui)
             && self.overlay.is_none()
             && (self.chat_widget.no_modal_or_popup_active()
+                // Clicking Command Center can leave a query or completion in the parked composer.
+                || self.workspace_center_owns_input()
                 // Replaying the parent may reopen a completion for its parked draft.
                 // The focused chooser hides it and owns the keystrokes.
                 || (self.panel_focus() == Some(sidebar::PaneFocus::Sidebar)
@@ -497,17 +503,12 @@ impl App {
                 && !self.transcript_view.owns_interaction_key(key)
                 && side.storage == SideChatStorage::Attached
             {
-                if let Err(err) = sidebar_close::request(
-                    self,
-                    tui,
-                    app_server,
-                    target,
-                    sidebar_close::Action::Archive,
-                )
-                .await
-                {
-                    self.chat_widget.add_error_message(err.to_string());
-                }
+                let guard = crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                    KeyBinding::from_event(key),
+                    Instant::now(),
+                );
+                sidebar_close::confirm_archive(self, target).await;
+                self.chat_widget.set_view_transition_key_guard(guard);
                 return true;
             }
             if self
@@ -966,6 +967,7 @@ impl App {
             &[("source", "slash_command")],
         );
         let request = uuid::Uuid::new_v4();
+        let (confirmed, saved) = tokio::sync::oneshot::channel();
         if workspace {
             let pane = self
                 .threads
@@ -973,6 +975,7 @@ impl App {
                 .entry(Some(parent_thread_id))
                 .or_default();
             pane.creation = Some(sidebar::SideCreation {
+                saved: Some(saved),
                 owner: app_server.backend_id(),
                 state: sidebar::CreationState::Waiting {
                     request,
@@ -993,7 +996,7 @@ impl App {
         let fork = app_server.sidebar_fork(
             self.local_settings.clone(),
             self.side_fork_config(),
-            Some(self.chat_widget.session_workspace_roots().to_vec()),
+            self.chat_widget.fork_parent_permissions(),
             parent_thread_id,
             self.selected_server_profile(parent_thread_id),
             if save_chat {
@@ -1011,11 +1014,18 @@ impl App {
             let tx = self.app_event_tx.clone();
             let backend_id = app_server.backend_id();
             tokio::spawn(async move {
+                let result = create.await;
+                if let Ok(fork) = &result
+                    && fork.storage == SideChatStorage::Attached
+                    && fork.boundary.is_ok()
+                {
+                    let _ = confirmed.send(fork.thread.session.clone());
+                }
                 tx.send(AppEvent::SideCreated {
                     backend_id,
                     parent: parent_thread_id,
                     request,
-                    result: create.await,
+                    result,
                 });
             });
         } else {
@@ -1051,7 +1061,9 @@ impl App {
             .and_then(|pane| pane.creation.as_mut())
             .filter(|creation| creation.request() == Some(request));
         let Some(pending) = pending else {
+            self.recover_parked_fork(parent).await;
             if let Ok(fork) = result
+                && !self.owns_thread_for_routing(fork.thread.session.thread_id)
                 && let Err(error) = app_server
                     .thread_unsubscribe(fork.thread.session.thread_id)
                     .await
@@ -1061,6 +1073,7 @@ impl App {
             return;
         };
         tui.frame_requester().schedule_frame();
+        pending.saved = None;
         if let Err(message) = result {
             pending.message = None;
             pending.state = sidebar::CreationState::Failed {

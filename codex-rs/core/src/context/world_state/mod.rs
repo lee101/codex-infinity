@@ -5,6 +5,7 @@ mod collaboration_mode;
 mod command_sessions;
 mod compact_permissions;
 mod context_window_guidance;
+mod deferred_world_state_keys;
 mod environment;
 mod environments_instructions;
 mod managed_developer_instructions;
@@ -23,12 +24,22 @@ mod top_level_tools;
 
 use crate::AgentSessionReader;
 use crate::context::ContextualUserFragment;
+use crate::context::TokenBudgetContext;
+use crate::session::SubmittedAdditionalContext;
+use crate::session::turn_context::TurnContext;
 use codex_extension_api::PreviousWorldStateSection;
 use codex_extension_api::RenderedWorldStateFragment;
 use codex_extension_api::WorldStateSectionContribution;
+use codex_features::Feature;
+use codex_otel::AdditionalContextKeyEvent;
+use codex_protocol::ThreadId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::protocol::AdditionalContextEntry;
+use codex_protocol::protocol::AdditionalContextKind;
+use codex_thread_context_ids::ThreadContextIds;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde::Serialize;
@@ -52,6 +63,7 @@ pub(crate) use command_sessions::CommandSessionStatus;
 pub(crate) use command_sessions::CommandSessionsState;
 pub(crate) use compact_permissions::CompactPermissionsState;
 pub(crate) use context_window_guidance::ContextWindowGuidanceState;
+pub(crate) use deferred_world_state_keys::DeferredWorldStateKeys;
 pub(crate) use environment::EnvironmentContextMode;
 pub(crate) use environment::EnvironmentInfo;
 pub(crate) use environment::EnvironmentState;
@@ -178,6 +190,8 @@ pub(crate) fn split_prefix_updates(
 }
 
 trait ErasedWorldStateSection: Send + Sync {
+    fn can_defer(&self) -> bool;
+
     fn is_window_prefix(&self) -> bool {
         false
     }
@@ -230,6 +244,10 @@ fn section_snapshot<S: WorldStateSection>(section: &S, snapshot: S::Snapshot) ->
 }
 
 impl<S: WorldStateSection> ErasedWorldStateSection for S {
+    fn can_defer(&self) -> bool {
+        WorldStateSection::can_defer(self)
+    }
+
     fn matches_legacy_fragment(&self, role: &str, text: &str) -> bool {
         WorldStateSection::matches_current_legacy_fragment(self, role, text)
     }
@@ -284,6 +302,11 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
 struct ExtensionWorldStateSection(WorldStateSectionContribution);
 
 impl ErasedWorldStateSection for ExtensionWorldStateSection {
+    fn can_defer(&self) -> bool {
+        // Extensions can advance a checkpoint even when they emit no fragment.
+        false
+    }
+
     fn is_window_prefix(&self) -> bool {
         self.0.is_window_prefix()
     }
@@ -398,6 +421,12 @@ pub(crate) trait WorldStateSection: Send + Sync + 'static {
     /// Whether history recovery needs the most recent match instead of any match.
     const NEEDS_LATEST_FRAGMENT: bool = false;
 
+    /// Opt out when a full value cannot replace the section's normal updates,
+    /// for example when a previous instruction must be revoked.
+    fn can_defer(&self) -> bool {
+        true
+    }
+
     fn render_retained_diff(
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
@@ -491,16 +520,125 @@ fn hash_component(hasher: &mut Sha1, value: &str) {
 pub(crate) struct WorldState {
     pub(crate) host_roster_reader: Option<Arc<dyn AgentSessionReader>>,
     sections: IndexMap<&'static str, Box<dyn ErasedWorldStateSection>>,
+    pub(crate) with_input: bool,
+    pub(crate) deferred: Option<DeferredWorldState>,
+    input_step: Option<Arc<WorldState>>,
+    // Initialized only when the step leaves an environment update for input.
+    input_roster: std::sync::OnceLock<Option<String>>,
 }
 
-/// Compact comparison state for each model-visible world-state section.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+type DeferredValues = BTreeMap<String, Arc<str>>;
+
+/// A new step replaces its values without losing the last delivered input, and vice versa.
+#[derive(Clone, Default)]
+pub(crate) struct DeferredWorldState {
+    input: DeferredValues,
+    step: DeferredValues,
+}
+
+impl DeferredWorldState {
+    fn current(turn: &TurnContext) -> Option<Self> {
+        turn.config
+            .features
+            .enabled(Feature::AdditionalContextGetter)
+            .then(|| {
+                turn.extension_data
+                    .get::<Self>()
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.input.is_empty() && self.step.is_empty()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<Arc<str>> {
+        self.step.get(key).or_else(|| self.input.get(key)).cloned()
+    }
+
+    fn index(&self) -> Option<(String, AdditionalContextEntry)> {
+        if self.is_empty() {
+            return None;
+        }
+        let keys = self
+            .input
+            .keys()
+            .chain(self.step.keys())
+            .collect::<BTreeSet<_>>();
+        Some((
+            DeferredWorldStateKeys::ID.to_owned(),
+            AdditionalContextEntry::new(
+                serde_json::json!({ "keys": keys }).to_string(),
+                AdditionalContextKind::Untrusted,
+            ),
+        ))
+    }
+
+    pub(crate) fn index_state(&self, turn: &TurnContext, ids: &ThreadContextIds) -> WorldState {
+        let mut state = WorldState::default();
+        // An empty section clears the prior index without announcing an empty list.
+        let index = self.index().into_iter().collect();
+        state.add_section(DeferredWorldStateKeys::Update(WorldState::render_eager(
+            turn, ids, &index,
+        )));
+        state
+    }
+}
+
+/// Report catalog membership and eligibility independently, even with the getter off.
+fn should_defer_key(
+    turn: &TurnContext,
+    model: &ModelInfo,
+    log_key: bool,
+    key: &str,
+    can_defer: bool,
+    submitted_value_bytes: Option<usize>,
+) -> bool {
+    let listed = model
+        .injected_additional_context_keys
+        .as_ref()
+        .map(|keys| keys.iter().any(|listed| listed == key));
+    let getter_enabled = turn
+        .config
+        .features
+        .enabled(Feature::AdditionalContextGetter);
+    if log_key {
+        turn.session_telemetry
+            .additional_context_key(AdditionalContextKeyEvent {
+                turn_id: &turn.sub_id,
+                slug: &model.slug,
+                getter_enabled,
+                key,
+                listed,
+                can_defer,
+                submitted_value_bytes,
+            });
+    }
+    getter_enabled && can_defer && listed != Some(true)
+}
+
+const INPUT_SECTIONS: [&str; 2] = [AdditionalContextState::ID, DeferredWorldStateKeys::ID];
+const DEFERRED_VALUES: &str = "deferred_world_state_values";
+
+/// Comparison state and private recovery data for the active input.
+#[derive(Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct WorldStateSnapshot {
     sections: BTreeMap<String, Value>,
     // Rendering may need a refresh while persistence still needs the exact prior state.
     #[serde(skip)]
     invalidated_sections: BTreeSet<String>,
+}
+
+impl fmt::Debug for WorldStateSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorldStateSnapshot")
+            .field("sections", &self.comparison_state())
+            .field("invalidated_sections", &self.invalidated_sections)
+            .finish()
+    }
 }
 
 impl From<&Map<String, Value>> for WorldStateSnapshot {
@@ -516,6 +654,47 @@ impl From<&Map<String, Value>> for WorldStateSnapshot {
 }
 
 impl WorldStateSnapshot {
+    /// Recovery rebuilds step sections, but the host does not resend the delivered input.
+    /// Checkpoint it even if the keys (and therefore the visible index) are unchanged.
+    pub(crate) fn record_deferred_values(&mut self, thread_id: ThreadId, turn: &TurnContext) {
+        if let Some(deferred) = turn.extension_data.get::<DeferredWorldState>()
+            && !deferred.input.is_empty()
+        {
+            self.insert_section(
+                DEFERRED_VALUES,
+                serde_json::json!({
+                    "thread_id": thread_id,
+                    "turn_id": turn.sub_id,
+                    "input": deferred.input,
+                }),
+            );
+        } else {
+            self.remove_section(DEFERRED_VALUES);
+        }
+    }
+
+    pub(crate) fn restore_deferred_values(&self, thread_id: ThreadId, turn: &TurnContext) {
+        if let Some(saved) = self.section(DEFERRED_VALUES)
+            && saved["thread_id"] == thread_id.to_string()
+            && saved["turn_id"] == turn.sub_id
+            && let Ok(input) = DeferredValues::deserialize(&saved["input"])
+        {
+            turn.extension_data.insert(DeferredWorldState {
+                input,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Extension contributors and Guardian forks only receive comparison state.
+    pub(crate) fn comparison_state(&self) -> Map<String, Value> {
+        self.sections
+            .iter()
+            .filter(|(id, _)| id.as_str() != DEFERRED_VALUES)
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect()
+    }
+
     pub(crate) fn remove_section(&mut self, id: &str) {
         self.sections.remove(id);
         self.invalidated_sections.remove(id);
@@ -612,25 +791,45 @@ enum RenderScope {
 }
 
 impl WorldState {
+    async fn read_roster(reader: &dyn AgentSessionReader) -> Option<String> {
+        match reader.children().await {
+            Ok(children) => {
+                let roster = format_agent_paths(children.into_iter().map(|agent| agent.path));
+                (!roster.is_empty()).then_some(roster)
+            }
+            Err(_) => {
+                tracing::warn!("failed to read host agent roster for prompt context");
+                None
+            }
+        }
+    }
+
+    /// Finish the host read while the initial prompt is still parked for recovery.
+    pub(crate) async fn prepare_input_roster(&mut self) {
+        if let Some(roster) = self.input_roster.get_mut()
+            && let Some(reader) = &self.host_roster_reader
+        {
+            *roster = Self::read_roster(reader.as_ref()).await;
+        }
+    }
+
     /// Attach the host roster before discarding empty environment updates.
     pub(crate) async fn resolve_host_roster(&self, updates: &mut Vec<WorldStateUpdate>) {
-        if let Some(reader) = &self.host_roster_reader
-            && let Some(environment) =
-                updates
-                    .iter_mut()
-                    .find_map(|update| match &mut update.content {
-                        WorldStateUpdateContent::Environment(environment) => Some(environment),
-                        WorldStateUpdateContent::Fragment(_) | WorldStateUpdateContent::Item(_) => {
-                            None
-                        }
-                    })
+        if let Some(environment) = updates
+            .iter_mut()
+            .find_map(|update| match &mut update.content {
+                WorldStateUpdateContent::Environment(environment) => Some(environment),
+                WorldStateUpdateContent::Fragment(_) | WorldStateUpdateContent::Item(_) => None,
+            })
         {
-            match reader.children().await {
-                Ok(children) => {
-                    let roster = format_agent_paths(children.into_iter().map(|agent| agent.path));
-                    environment.subagents = (!roster.is_empty()).then_some(roster);
-                }
-                Err(_) => tracing::warn!("failed to read host agent roster for prompt context"),
+            if let Some(reader) = &self.host_roster_reader {
+                environment.subagents = Self::read_roster(reader.as_ref()).await;
+            } else if let Some(roster) = self
+                .input_step
+                .as_ref()
+                .and_then(|step| step.input_roster.get())
+            {
+                environment.subagents.clone_from(roster);
             }
         }
         updates.retain(|update| match &update.content {
@@ -665,7 +864,10 @@ impl WorldState {
     pub(crate) fn add_extension_section(&mut self, section: WorldStateSectionContribution) {
         let id = section.id();
         assert!(
-            id != plugins_instructions::RETIRED_CHECKPOINT_ID && !self.sections.contains_key(id),
+            !matches!(
+                id,
+                plugins_instructions::RETIRED_CHECKPOINT_ID | DEFERRED_VALUES
+            ) && !self.sections.contains_key(id),
             "duplicate world-state section ID: {id}"
         );
         let section = Box::new(ExtensionWorldStateSection(section));
@@ -678,6 +880,113 @@ impl WorldState {
         }
     }
 
+    pub(crate) async fn defer_unlisted(&mut self, turn: &TurnContext, model: &ModelInfo) {
+        let sections = self
+            .sections
+            .extract_if(.., |key, section| {
+                should_defer_key(
+                    turn,
+                    model,
+                    /*log_key*/ true,
+                    key,
+                    section.can_defer(),
+                    /*submitted_value_bytes*/ None,
+                )
+            })
+            .collect::<Vec<_>>();
+        let Some(mut deferred) = DeferredWorldState::current(turn) else {
+            return;
+        };
+        deferred.step.clear();
+        for (key, section) in sections {
+            // The getter needs the full value even when this step has no diff.
+            let (_, mut updates) =
+                section.render_diff(PreviousSectionState::Absent, /*retained*/ None);
+            self.resolve_host_roster(&mut updates).await;
+            if updates.is_empty() {
+                continue;
+            }
+            let value = updates
+                .into_iter()
+                .map(|update| match update.content.into_fragment() {
+                    Ok(fragment) => match fragment.render() {
+                        ContentItem::InputText { text } => text,
+                        content => serde_json::json!(content).to_string(),
+                    },
+                    Err(item) => serde_json::json!(item).to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            deferred.step.insert(key.to_owned(), value.into());
+        }
+        self.deferred = Some(deferred);
+    }
+
+    pub(crate) fn input_state(
+        turn: &TurnContext,
+        model: &ModelInfo,
+        input: &SubmittedAdditionalContext,
+        ids: &ThreadContextIds,
+        extend: bool,
+    ) -> Self {
+        let mut deferred = DeferredWorldState::current(turn);
+        if !extend && let Some(state) = &mut deferred {
+            state.input.clear();
+        }
+        let mut eager = BTreeMap::new();
+        for (key, entry) in &input.0 {
+            let defer = should_defer_key(
+                turn,
+                model,
+                /*log_key*/ !extend,
+                key,
+                /*can_defer*/ true,
+                Some(entry.value.len()),
+            );
+            if let Some(state) = &mut deferred {
+                if defer {
+                    state
+                        .input
+                        .insert(key.clone(), Arc::from(entry.value.as_str()));
+                } else {
+                    state.input.remove(key);
+                    eager.insert(key.clone(), entry.clone());
+                }
+            }
+        }
+        let (mut state, entries) = if let Some(deferred) = deferred {
+            if !deferred.is_empty() {
+                eager.remove(DeferredWorldStateKeys::ID);
+            }
+            let state = deferred.index_state(turn, ids);
+            turn.extension_data.insert(deferred);
+            (state, &eager)
+        } else {
+            (
+                DeferredWorldState::default().index_state(turn, ids),
+                &input.0,
+            )
+        };
+        if !extend || !entries.is_empty() {
+            let section = Self::render_eager(turn, ids, entries);
+            state.add_section(if extend { section.extending() } else { section });
+        }
+        state
+    }
+
+    fn render_eager(
+        turn: &TurnContext,
+        ids: &ThreadContextIds,
+        entries: &BTreeMap<String, AdditionalContextEntry>,
+    ) -> AdditionalContextState {
+        AdditionalContextState::new(
+            entries,
+            turn.config.features.enabled(Feature::UntrustedAsToolOutput),
+            &turn.session_telemetry,
+            ids,
+        )
+    }
+
     /// Renders restorable sections as new, preserving update order and placement.
     pub(crate) async fn render_full_with_host_roster(
         &self,
@@ -687,7 +996,26 @@ impl WorldState {
         (snapshot, updates)
     }
 
-    /// Render a single input-driven section without dropping unrelated step state.
+    pub(crate) fn with_input_step(mut self, step: Option<Arc<Self>>) -> Self {
+        self.input_step = step;
+        self
+    }
+
+    /// Input renders its own additional context first, then borrows the user
+    /// instructions and environment from the complete step used for compaction.
+    fn sections(&self) -> impl Iterator<Item = (&'static str, &dyn ErasedWorldStateSection)> {
+        let contextual = self.input_step.iter().flat_map(|step| {
+            [AgentsMdState::ID, EnvironmentsState::ID]
+                .into_iter()
+                .filter_map(move |id| step.sections.get_key_value(id))
+        });
+        self.sections
+            .iter()
+            .chain(contextual)
+            .map(|(id, section)| (*id, section.as_ref()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn render_section<'a, S: WorldStateSection>(
         section: S,
         previous: Option<&WorldStateSnapshot>,
@@ -695,9 +1023,19 @@ impl WorldState {
     ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         let mut state = Self::default();
         state.add_section(section);
-        let (current, updates) = state.render_history_diff(previous, items);
+        state.render_input(previous, items)
+    }
+
+    pub(crate) fn render_input<'a>(
+        &self,
+        previous: Option<&WorldStateSnapshot>,
+        items: impl IntoIterator<Item = &'a ResponseItem, IntoIter: DoubleEndedIterator> + Clone,
+    ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
+        let (current, updates) = self.render_history_diff(previous, items);
         let mut snapshot = previous.cloned().unwrap_or_default();
-        snapshot.remove_section(S::ID);
+        for (id, _) in self.sections() {
+            snapshot.remove_section(id);
+        }
         snapshot.sections.extend(current.sections);
         (snapshot, updates)
     }
@@ -768,12 +1106,29 @@ impl WorldState {
     ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         let mut snapshot = WorldStateSnapshot::default();
         let mut updates = Vec::new();
-        for (id, section) in &self.sections {
+        let mut group_environment = false;
+        for (id, section) in self.sections() {
             if matches!(scope, RenderScope::FullContext) && !section.include_in_full_context() {
                 continue;
             }
-            let (prior, retained) = previous(id, section.as_ref());
+            let (prior, retained) = previous(id, section);
             let (section_snapshot, section_updates) = section.render_diff(prior, retained);
+            // Only move the environment when it shares a message with new instructions.
+            if self.with_input && id == AgentsMdState::ID && !section_updates.is_empty() {
+                group_environment = true;
+            }
+            let (section_snapshot, section_updates) =
+                if group_environment && matches!(id, AgentsMdState::ID | EnvironmentsState::ID) {
+                    if id == EnvironmentsState::ID
+                        && !section_updates.is_empty()
+                        && self.host_roster_reader.is_some()
+                    {
+                        self.input_roster.get_or_init(|| None);
+                    }
+                    (None, Vec::new())
+                } else {
+                    (section_snapshot, section_updates)
+                };
             // A skipped snapshot retains stored state even if history required a fresh render.
             let section_snapshot = section_snapshot
                 .or_else(|| stored.and_then(|snapshot| snapshot.section(id)).cloned());
@@ -781,6 +1136,11 @@ impl WorldState {
                 && !section_snapshot.is_null()
             {
                 snapshot.insert_section(id, section_snapshot);
+            }
+            // Full context renders the window IDs together with notes after allocating the
+            // new window. Keep the snapshot here so the next step sees that it was announced.
+            if matches!(scope, RenderScope::FullContext) && id == TokenBudgetContext::ID {
+                continue;
             }
             updates.extend(section_updates);
         }

@@ -1,5 +1,6 @@
 use super::ApprovalsReviewer;
 use super::AskForApproval;
+use super::FunctionCallOutputKind;
 use super::SandboxPolicy;
 use super::Turn;
 use crate::JsonSchema;
@@ -27,6 +28,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +170,10 @@ pub struct TurnToolOutput {
     pub name: String,
     pub namespace: Option<String>,
     pub output: FunctionCallOutputBody,
+    /// Delegation and automation prompts require string output. Only an opening
+    /// prompt can appear in a turn summary. Omit or pass null for legacy detection.
+    #[ts(optional = nullable)]
+    pub kind: Option<FunctionCallOutputKind>,
     /// Requests retention of this output in the thread's model history.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retain: bool,
@@ -228,6 +234,7 @@ pub struct TurnStartParams {
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata_patch: Option<HashMap<String, String>>,
     /// Client-provided context fragments keyed by an opaque source identifier.
+    /// `deferred_world_state_keys` is reserved for Core. Clients must not supply it.
     /// Omit this field or pass `null` to keep the current set. Pass a map to
     /// replace the set when the input is delivered, or `{}` to clear it.
     /// Clearing the set leaves previously recorded messages in the conversation history.
@@ -352,6 +359,7 @@ pub struct TurnSteerParams {
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata_patch: Option<HashMap<String, String>>,
     /// Client-provided context fragments keyed by an opaque source identifier.
+    /// `deferred_world_state_keys` is reserved for Core. Clients must not supply it.
     /// Omit this field or pass `null` to keep the current set. Pass a map to
     /// replace the set when the input is delivered, or `{}` to clear it.
     /// Clearing the set leaves previously recorded messages in the conversation history.
@@ -458,7 +466,7 @@ impl From<TextElement> for CoreTextElement {
 #[ts(export_to = "v2/")]
 pub enum ImageReference {
     Inline {
-        url: String,
+        url: Arc<str>,
     },
     File {
         #[serde(rename = "fileId")]

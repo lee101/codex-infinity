@@ -12,6 +12,8 @@ use codex_protocol::config_types::ApprovalsReviewer;
 #[cfg(not(target_os = "windows"))]
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::InternalSessionSource;
+use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::user_input::UserInput;
 use core_test_support::PathBufExt;
@@ -256,7 +258,7 @@ async fn startup_prewarm_skips_git_enrichment_and_user_turn_observes_fresh_state
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    let (repo, head) = create_git_repo()?;
+    let (repo, initial_head) = create_git_repo()?;
     let saved_git = TempDir::new()?;
     if matches!(git_metadata, GitMetadataAtStartup::RestoredAfterPrewarm) {
         std::fs::rename(repo.path().join(".git"), saved_git.path().join("git"))?;
@@ -299,6 +301,9 @@ async fn startup_prewarm_skips_git_enrichment_and_user_turn_observes_fresh_state
     if matches!(git_metadata, GitMetadataAtStartup::RestoredAfterPrewarm) {
         std::fs::rename(saved_git.path().join("git"), repo.path().join(".git"))?;
     }
+    run_git(repo.path(), &["checkout", "-qb", "next"])?;
+    run_git(repo.path(), &["commit", "--allow-empty", "-qm", "next"])?;
+    let head = run_git(repo.path(), &["rev-parse", "HEAD"])?;
     std::fs::write(repo.path().join("untracked.txt"), "dirty\n")?;
     test.submit_turn("inspect the workspace").await?;
     let turn = server
@@ -311,7 +316,18 @@ async fn startup_prewarm_skips_git_enrichment_and_user_turn_observes_fresh_state
         expected_workspace(repo.path(), &head, /*has_changes*/ true)
     );
 
+    let rollout_path = test.codex.rollout_path().context("rollout path")?;
     test.codex.shutdown_and_wait().await?;
+    let header = codex_rollout::read_session_meta_line(&rollout_path).await?;
+    let expected = match git_metadata {
+        GitMetadataAtStartup::Present => json!({
+            "commit_hash": initial_head,
+            "branch": "main",
+            "repository_url": ORIGIN_URL,
+        }),
+        GitMetadataAtStartup::RestoredAfterPrewarm => Value::Null,
+    };
+    assert_eq!(serde_json::to_value(header.git)?, expected);
     server.shutdown().await;
     Ok(())
 }
@@ -508,10 +524,9 @@ async fn guardian_prewarm_and_review_skip_redundant_git_enrichment() -> Result<(
 #[test_case("ambient_suggestions"; "ambient suggestions")]
 #[test_case("ambient_suggestion_safety"; "ambient suggestion safety")]
 #[test_case("title"; "title background thread")]
+#[test_case("memory_consolidation"; "internal memory workspace")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ephemeral_system_thread_prewarm_skips_and_turn_observes_fresh_state(
-    thread_source: &str,
-) -> Result<()> {
+async fn ephemeral_turns_only_report_user_workspaces(thread_source: &str) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let (repo, head) = create_git_repo()?;
@@ -551,10 +566,15 @@ async fn ephemeral_system_thread_prewarm_skips_and_turn_observes_fresh_state(
 
     let mut config = test.config.clone();
     config.ephemeral = true;
+    let source: ThreadSource = thread_source.parse().expect("thread source");
+    let consolidation = source == ThreadSource::MemoryConsolidation;
     let system_thread = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            thread_source: Some(ThreadSource::Feature(thread_source.to_string())),
+            session_source: consolidation.then_some(SessionSource::Internal(
+                InternalSessionSource::MemoryConsolidation,
+            )),
+            thread_source: Some(source),
             ..StartThreadOptions::new(config)
         })
         .await?;
@@ -588,10 +608,9 @@ async fn ephemeral_system_thread_prewarm_skips_and_turn_observes_fresh_state(
         panic!("background input should start a turn");
     };
     assert_root_turn(&turn, Some(&turn_id))?;
-    assert_eq!(
-        turn_metadata(&turn)?["workspaces"],
-        expected_workspace(repo.path(), &head, /*has_changes*/ true)
-    );
+    let expected =
+        (!consolidation).then(|| expected_workspace(repo.path(), &head, /*has_changes*/ true));
+    assert_eq!(turn_metadata(&turn)?.get("workspaces"), expected.as_ref());
 
     system_thread.thread.shutdown_and_wait().await?;
     test.codex.shutdown_and_wait().await?;

@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Output;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -260,6 +261,10 @@ impl EnvironmentsState {
 impl WorldStateSection for EnvironmentsState {
     const ID: &'static str = "environments";
     type Snapshot = EnvironmentsSnapshot;
+
+    fn can_defer(&self) -> bool {
+        false
+    }
 
     fn render_diff(
         &self,
@@ -648,14 +653,28 @@ pub(crate) struct EnvironmentState {
 
 impl EnvironmentState {
     pub(crate) fn for_lookup(selection: &TurnEnvironmentState) -> Self {
-        // Failures in other environments must not consume this lookup's error budget.
-        project_environment(
+        let mut info = project_environment(
             selection,
             /*per_environment*/ true,
             /*legacy_environment*/ None,
             FileSystemFormat::Full,
-            &mut ErrorContextBudget::default(),
-        )
+        );
+        info.include_readiness(selection, &mut ErrorContextBudget::default());
+        info
+    }
+
+    fn include_readiness(
+        &mut self,
+        selection: &TurnEnvironmentState,
+        budget: &mut ErrorContextBudget,
+    ) {
+        let readiness = selection.readiness();
+        self.status = readiness.unwrap_or(EnvironmentStatus::Failed);
+        self.error = readiness
+            .err()
+            .map(|error| budget.take(error))
+            .filter(|detail| !detail.is_empty())
+            .map(str::to_owned);
     }
 }
 
@@ -738,6 +757,20 @@ async fn powershell_version(shell_path: &Path) -> Option<String> {
         return version;
     }
 
+    let mut command = powershell_version_command(shell_path);
+    let version = tokio::time::timeout(Duration::from_secs(2), command.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(parse_powershell_version);
+    POWERSHELL_VERSIONS
+        .lock()
+        .await
+        .insert(shell_path.to_owned(), version.clone());
+    version
+}
+
+fn powershell_version_command(shell_path: &Path) -> Command {
     let mut command = Command::new(shell_path);
     command
         .args([
@@ -751,23 +784,17 @@ async fn powershell_version(shell_path: &Path) -> Option<String> {
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command
+}
 
-    let version = tokio::time::timeout(Duration::from_secs(2), command.output())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .filter(|output| output.status.success() && output.stdout.len() <= 64)
-        .and_then(|output| {
-            let mut components = std::str::from_utf8(&output.stdout).ok()?.trim().split('.');
-            let major = components.next()?.parse::<u16>().ok()?;
-            let minor = components.next()?.parse::<u16>().ok()?;
-            Some(format!("{major}.{minor}"))
-        });
-    POWERSHELL_VERSIONS
-        .lock()
-        .await
-        .insert(shell_path.to_owned(), version.clone());
-    version
+fn parse_powershell_version(output: Output) -> Option<String> {
+    if !output.status.success() || output.stdout.len() > 64 {
+        return None;
+    }
+    let mut components = std::str::from_utf8(&output.stdout).ok()?.trim().split('.');
+    let major = components.next()?.parse::<u16>().ok()?;
+    let minor = components.next()?.parse::<u16>().ok()?;
+    Some(format!("{major}.{minor}"))
 }
 
 /// Project every selection in order, so either set of IDs can be paired with the result.
@@ -778,14 +805,15 @@ fn environment_states<'a>(
     filesystem_format: FileSystemFormat,
 ) -> impl Iterator<Item = EnvironmentState> + 'a {
     let mut error_budget = ErrorContextBudget::default();
-    snapshot.environments.iter().map(move |state| {
-        project_environment(
+    snapshot.registrations().map(move |state| {
+        let mut info = project_environment(
             state,
             per_environment,
             legacy_environment,
             filesystem_format,
-            &mut error_budget,
-        )
+        );
+        info.include_readiness(state, &mut error_budget);
+        info
     })
 }
 
@@ -794,14 +822,14 @@ fn project_environment(
     per_environment: bool,
     legacy_environment: Option<&TurnEnvironment>,
     filesystem_format: FileSystemFormat,
-    error_budget: &mut ErrorContextBudget,
 ) -> EnvironmentState {
-    match state {
-        TurnEnvironmentState::Ready(environment) => {
+    // The caller fills in readiness after projecting the captured metadata.
+    match state.resolved() {
+        Some(environment) => {
             let permissions = environment.permission_profile();
             EnvironmentState {
                 cwd: environment.cwd().clone(),
-                status: EnvironmentStatus::attached(environment.environment()),
+                status: EnvironmentStatus::Available,
                 error: None,
                 shell: environment
                     .shell
@@ -826,29 +854,15 @@ fn project_environment(
                 }),
             }
         }
-        TurnEnvironmentState::Starting(environment) => EnvironmentState {
-            cwd: environment.selection.cwd.clone(),
-            status: EnvironmentStatus::Starting,
+        None => EnvironmentState {
+            cwd: state.selection().cwd.clone(),
+            status: EnvironmentStatus::Available,
             error: None,
             shell: None,
             legacy_designation: false,
             filesystem: None,
             network_access: None,
         },
-        TurnEnvironmentState::Failed {
-            selection, error, ..
-        } => {
-            let detail = error_budget.take(error);
-            EnvironmentState {
-                cwd: selection.cwd.clone(),
-                status: EnvironmentStatus::Failed,
-                shell: None,
-                error: (!detail.is_empty()).then(|| detail.to_owned()),
-                legacy_designation: false,
-                filesystem: None,
-                network_access: None,
-            }
-        }
     }
 }
 

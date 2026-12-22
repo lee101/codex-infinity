@@ -95,7 +95,7 @@ pub(crate) async fn prepare_catalogs(
     set_cloud_prompt_names(&mut catalog.merged, &catalog.cloud_plugin_names);
     let tools_enabled =
         discovery_v2 || cloud_enabled || !input.ready_selected_capability_roots.is_empty();
-    // A host-only step can add a V2 read tool without changing an existing V1 tool set.
+    // A host-only step can add list and read without changing an existing V1 tool set.
     let host_only = !tools_enabled
         && host_catalog
             .as_ref()
@@ -121,8 +121,8 @@ pub(crate) async fn prepare_catalogs(
     }
 }
 
-/// Keep readable cloud labels distinct from each other and from every visible
-/// name accepted by the skill tools, including shortened names from `skills.list`.
+/// Keep cloud labels distinct from each other and from names accepted by `skills.read`,
+/// including exact names of unlisted skills and shortened names from `skills.list`.
 fn set_cloud_prompt_names(catalog: &mut SkillCatalog, plugin_names: &HashMap<String, String>) {
     if plugin_names.is_empty() {
         return;
@@ -130,10 +130,13 @@ fn set_cloud_prompt_names(catalog: &mut SkillCatalog, plugin_names: &HashMap<Str
     let mut candidates = HashMap::new();
     let mut names = HashSet::new();
     for (index, entry) in catalog.entries.iter().enumerate() {
-        if !entry.is_model_visible() {
+        if !entry.enabled {
             continue;
         }
         names.insert(entry.name.as_str());
+        if !entry.prompt_visible {
+            continue;
+        }
         names.insert(listed_name(&entry.name));
         if entry.authority.kind != SkillSourceKind::Cloud {
             continue;

@@ -161,8 +161,8 @@ fn apply_event_msg(metadata: &mut ThreadMetadata, event: &EventMsg) {
             } else if let TurnItem::FunctionCallOutput(output) = &event.item
                 && !metadata_is_guardian_review(metadata)
             {
-                // Delegated turns have no user message, but must still be discoverable.
-                let preview = crate::delegated_output_preview(output);
+                // Delegations and scheduled tasks can start a thread without a user message.
+                let preview = crate::delivered_prompt_preview(output);
                 set_preview_if_empty(metadata, preview);
             }
         }
@@ -260,6 +260,7 @@ mod tests {
     use codex_protocol::protocol::USER_MESSAGE_BEGIN;
     use codex_protocol::protocol::UserMessageEvent;
     use codex_protocol::user_input::UserInput;
+    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
@@ -322,6 +323,8 @@ mod tests {
                 thread_id: metadata.id,
                 turn_id: "turn-1".to_string(),
                 item: TurnItem::FunctionCallOutput(codex_protocol::items::FunctionCallOutputItem {
+                    kind: None,
+                    is_steer: false,
                     id: "output-1".to_string(),
                     name: "create_thread".to_string(),
                     namespace: Some("codex_app".to_string()),
@@ -435,7 +438,7 @@ mod tests {
         let item = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
             client_id: None,
             message: String::new(),
-            images: Some(vec!["https://example.com/image.png".to_string()]),
+            images: Some(vec![Arc::from("https://example.com/image.png")]),
             local_images: vec![],
             text_elements: vec![],
             ..Default::default()

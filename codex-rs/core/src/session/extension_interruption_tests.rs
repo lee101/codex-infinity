@@ -6,6 +6,7 @@ use crate::session::tests::HeldStepTask;
 use crate::session::tests::make_session_and_context_with_rx;
 use crate::session::tests::make_thread_for_session;
 use crate::state::TaskKind;
+use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_sdk::trace::InMemorySpanExporter;
@@ -54,7 +55,7 @@ async fn interrupt_with_warning_exports_turn_profile_under_caller_span() -> anyh
     // Guardian uses this detached abort path rather than submitting Op::Interrupt.
     session
         .interrupt_turn_with_warning(
-            &turn.sub_id,
+            Arc::clone(&turn),
             EventMsg::Warning(codex_protocol::protocol::WarningEvent {
                 message: "Guardian denial limit reached".into(),
             }),
@@ -127,8 +128,7 @@ async fn interrupt_if_no_pending_input_handles_cancelled_submission() {
         .await
         .as_ref()
         .expect("active turn")
-        .task
-        .as_ref()
+        .task()
         .expect("active task")
         .cancellation_token
         .clone();
@@ -156,4 +156,57 @@ async fn interrupt_if_no_pending_input_handles_cancelled_submission() {
     assert!(!rx_sub.is_closed());
     assert_eq!(rx_sub.len(), 1);
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+#[tokio::test]
+async fn interrupting_a_render_preserves_the_completed_source() {
+    use crate::session::step_context::StepContext;
+    use codex_extension_api::AgentMessageRenderer;
+    use codex_protocol::items::AgentMessageFormat;
+    use codex_protocol::items::AgentMessageItem;
+    use codex_protocol::items::TurnItem;
+
+    let (session, turn, rx) = make_session_and_context_with_rx().await;
+    let mut step = StepContext::for_test(turn);
+    let cancel = step.turn_cancellation.clone();
+    Arc::make_mut(&mut step).renderer = Some(Arc::new(AgentMessageRenderer {
+        format: AgentMessageFormat::IntelligentUi,
+        render: Box::new(move |_| {
+            let cancel = cancel.clone();
+            Box::pin(async move {
+                cancel.cancel();
+                std::future::pending().await
+            })
+        }),
+    }));
+    let mut answer: AgentMessageItem = serde_json::from_value(serde_json::json!({
+        "id": "answer", "content": [{"type": "Text", "text": "original"}]
+    }))
+    .unwrap();
+    answer.content_format = step.message_renderer_format();
+    tokio::time::timeout(
+        Duration::from_secs(/*secs*/ 2),
+        session.emit_turn_item_completed_with_metadata(
+            &step.turn,
+            TurnItem::AgentMessage(answer),
+            /*content_token_count*/ None,
+            /*user_input_extension_data*/ None,
+            step.message_renderer(),
+        ),
+    )
+    .await
+    .expect("render should stop on interruption");
+    assert!(step.turn_cancellation.is_cancelled());
+    let EventMsg::ItemCompleted(completed) = rx.try_recv().expect("completed item").msg else {
+        panic!("expected item completion");
+    };
+    let TurnItem::AgentMessage(answer) = completed.item else {
+        panic!("missing answer")
+    };
+    assert_eq!(answer.source_text(), "original");
+    assert_eq!(
+        answer.content_format,
+        Some(AgentMessageFormat::IntelligentUi)
+    );
+    assert!(answer.rendering.is_none());
 }

@@ -120,6 +120,7 @@ async fn blocked_copy_allows_overlay_exit_rejects_backlog_and_wakes_completion()
                 String::new(),
                 "turn-1".into(),
                 codex_app_server_protocol::ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "msg-1".into(),
                     text: "café\nsecond line".into(),
@@ -127,6 +128,7 @@ async fn blocked_copy_allows_overlay_exit_rejects_backlog_and_wakes_completion()
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0,

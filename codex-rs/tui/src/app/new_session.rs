@@ -4,9 +4,12 @@
 
 use super::resume_preparation::BackendSettings;
 use super::*;
+use crate::app_server_session::ProviderModelFallback;
 use crate::app_server_session::StartupLaunchChoices;
 use crate::app_server_session::launch_value;
 use crate::local_settings::LocalSettings;
+use crate::model_catalog::ModelListWarning;
+use crate::model_catalog::ProviderChange;
 use codex_config::config_toml::is_reserved_model_provider_id;
 
 pub(crate) fn has_launch_setting(
@@ -35,11 +38,33 @@ pub(super) fn overlay_model_providers(
     config: &mut Config,
     defaults: &codex_app_server_protocol::Config,
 ) {
-    if let Some(providers) = defaults
+    // Compare picker saves against the server's connection, even for a built-in
+    // provider with no model_providers entry. Leave the client's live route alone.
+    let id = defaults
+        .model_provider
+        .as_deref()
+        .unwrap_or(codex_model_provider_info::OPENAI_PROVIDER_ID);
+    if is_reserved_model_provider_id(id)
+        && config.model_providers.contains_key(id)
+        && let Some(provider) = super::server_provider(defaults, id, &config.cwd)
+    {
+        config.model_providers.insert(id.to_owned(), provider);
+    }
+    let providers = defaults
         .additional
         .get("model_providers")
-        .and_then(serde_json::Value::as_object)
+        .and_then(serde_json::Value::as_object);
+    // An explicit OpenAI launch can override another server default.
+    let openai = codex_model_provider_info::OPENAI_PROVIDER_ID;
+    if id != openai
+        && let Some(provider) = config.model_providers.get_mut(openai)
     {
+        provider.model_catalog_url = providers
+            .and_then(|providers| providers.get(openai))
+            .and_then(|entry| entry.get("model_catalog_url"))
+            .and_then(|url| serde_json::from_value(url.clone()).ok());
+    }
+    if let Some(providers) = providers {
         for (id, definition) in providers {
             if !is_reserved_model_provider_id(id)
                 && let Ok(provider) = serde_json::from_value(definition.clone())
@@ -80,15 +105,76 @@ pub(super) fn overlay_startup_defaults(
     }
 }
 
+fn has_session_override(response: &crate::config_update::EffectiveConfig, key: &str) -> bool {
+    response.layers.iter().flatten().any(|layer| {
+        layer["disabledReason"].is_null()
+            && layer["name"]["type"] == "sessionFlags"
+            && layer["config"].get(key).is_some()
+    })
+}
+
+fn fallback_defaults<'a>(
+    server: &AppServerSession,
+    choices: &StartupLaunchChoices,
+    response: &'a crate::config_update::EffectiveConfig,
+) -> Option<&'a codex_app_server_protocol::Config> {
+    if choices.model.is_some()
+        || server
+            .managed_new_thread_defaults()
+            .is_some_and(|d| d.model.is_some())
+        || has_session_override(response, "model")
+    {
+        return None;
+    }
+    Some(&response.config)
+}
+
+/// A saved model can belong to an earlier provider, even on a fresh launch.
+/// Only replace inherited settings when the destination can supply a default.
+pub(super) fn resolve_new_chat_model(
+    server: &AppServerSession,
+    provider: &str,
+    config: &mut Config,
+    choices: &mut StartupLaunchChoices,
+    response: &crate::config_update::EffectiveConfig,
+) {
+    let Some(defaults) = fallback_defaults(server, choices, response) else {
+        choices.provider_warning = None;
+        return;
+    };
+    if choices.effort.is_none() && has_session_override(response, "model_reasoning_effort") {
+        choices.effort = response
+            .config
+            .model_reasoning_effort
+            .as_ref()
+            .map(|effort| serde_json::json!(effort));
+    }
+    if let Some(default) = server.provider_fallback(config, provider, defaults) {
+        // Another client can change the default while model/list is in flight.
+        choices.provider_fallback = Some(ProviderModelFallback {
+            provider: provider.to_owned(),
+            model: default.model.clone(),
+        });
+        config.model = Some(default.model.clone());
+        choices.model.clone_from(&config.model);
+        if choices.effort.is_none() {
+            config.model_reasoning_effort = Some(default.default_reasoning_effort.clone());
+            choices.effort = Some(serde_json::json!(default.default_reasoning_effort));
+        }
+    }
+}
+
 impl App {
     /// Stage the first action from destination settings. The directory-specific Config
     /// is still required for permissions and trust, but supplies no execution defaults.
-    pub(super) fn new_session_execution(
+    pub(super) fn new_session_defaults(
         &self,
         config: &mut Config,
         server: &AppServerSession,
-        defaults: Option<&codex_app_server_protocol::Config>,
+        local_settings: &LocalSettings,
+        response: Option<&crate::config_update::EffectiveConfig>,
     ) -> StartupLaunchChoices {
+        let defaults = response.map(|d| &d.config);
         let mut choices = StartupLaunchChoices::from_launch(
             &self.cli_kv_overrides,
             &self.harness_overrides,
@@ -102,11 +188,6 @@ impl App {
             // On a switch from Local, validate profile defaults against the Cloud catalog too.
             choices.model = None;
         }
-        choices.apply_configured_reviewer(
-            &config.config_layer_stack,
-            self.runtime_approvals_reviewer_override
-                .or(self.harness_overrides.approvals_reviewer),
-        );
         let managed = server.managed_new_thread_defaults();
         choices.apply_model_defaults(managed);
         choices.apply_tier_defaults(managed, defaults);
@@ -157,19 +238,182 @@ impl App {
         if let Some(defaults) = defaults {
             overlay_model_providers(config, defaults);
         }
-        choices.persistent_available = server.persistent_available_for_new_chat(
-            config,
-            &config.model_provider_id,
-            config.model.as_deref(),
-            Some(&self.model_catalog),
-        ) && !self
-            .provider_writes
+        self.stage_new_model(server, config, &mut choices, local_settings, response);
+        choices
+    }
+
+    // Check before config/read so a save cannot finish during the read and make
+    // an old response look like a switch from a different client.
+    pub(super) fn ensure_provider_save_complete(&self, server: &AppServerSession) -> Result<()> {
+        self.try_lock_provider_change(server).map(drop)
+    }
+
+    fn try_lock_provider_change(
+        &self,
+        server: &AppServerSession,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ProviderChange>>> {
+        self.provider_writes
             .get(&server.backend_id())
-            .is_some_and(|write| write.try_lock().map_or(true, |changed| *changed))
+            .map(|write| write.try_lock())
+            .transpose()
+            .map_err(|_| {
+                color_eyre::eyre::eyre!(
+                    "Saving the default provider. Try /new after the save finishes."
+                )
+            })
+    }
+
+    pub(super) async fn new_session_execution(
+        &self,
+        config: &mut Config,
+        server: &AppServerSession,
+        local_settings: &LocalSettings,
+        response: Option<&crate::config_update::EffectiveConfig>,
+    ) -> Result<StartupLaunchChoices> {
+        let mut choices = self.new_session_defaults(config, server, local_settings, response);
+        let initial = server.catalogs.bootstrap_provider.as_deref();
+        let catalog_blocked = if let Some(mut change) = self.try_lock_provider_change(server)? {
+            // Track the default for picker writes, independently of which catalogs are loaded.
+            if response.is_some()
+                && initial.is_some()
+                && change
+                    .selected_provider(initial)
+                    .is_some_and(|id| id != config.model_provider_id)
+                && server
+                    .client_provider_override_for_new_chats(config)
+                    .is_none()
+            {
+                change.select(config.model_provider_id.clone(), initial);
+            }
+            change.blocks_models(initial)
+        } else {
+            false
+        };
+        if !catalog_blocked && let Some(response) = response {
+            let provider = config.model_provider_id.clone();
+            choices.provider_warning = server
+                .ensure_provider_models(config, fallback_defaults(server, &choices, response))
+                .await
+                .filter(|_| config.model.is_some());
+            resolve_new_chat_model(server, &provider, config, &mut choices, response);
+        }
+        choices.persistent_available = !catalog_blocked
+            && server.persistent_available_for_new_chat(
+                config,
+                &config.model_provider_id,
+                config.model.as_deref(),
+            )
             && !(self.model_catalog.backend == Some(server.backend_id())
                 && (self.chat_widget.restrict_model_picker_to_luna_reserve()
                     || self.chat_widget.waiting_for_luna_reserve()));
-        choices
+        Ok(choices)
+    }
+
+    // Wait for attachment. A failed start or a speculative worktree launch must
+    // not consume the first chat after a provider switch.
+    pub(super) fn finish_model_discovery(&mut self, warning: Option<ModelListWarning>) {
+        let catalog = self.chat_widget.model_catalog();
+        let config = self.chat_widget.config_ref();
+        let provider = &config.model_provider_id;
+        let switched = if let Ok(mut change) = catalog.provider_write.try_lock()
+            && let ProviderChange::Selected { id, first_chat, .. } = &mut *change
+            && id == provider
+        {
+            std::mem::take(first_chat)
+        } else {
+            false
+        };
+        let Some(warning) = warning else {
+            return;
+        };
+        let name = config
+            .model_providers
+            .get(provider)
+            .map(|info| info.name.as_str())
+            .unwrap_or(provider);
+        let message = match warning {
+            ModelListWarning::SourceChanged => {
+                let restart = match &self.chat_widget.remote_connection {
+                    Some(connection) if connection.is_managed_daemon => {
+                        "Use /daemon → Restart background server to refresh /model."
+                    }
+                    Some(_) => "Restart the app server to refresh /model.",
+                    None => "Restart Codex to refresh /model.",
+                };
+                format!("{name} settings changed. The model list may be out of date. {restart}")
+            }
+            ModelListWarning::Unavailable if switched => {
+                let model = self.chat_widget.current_model();
+                format!(
+                    "Couldn't load models from {name}. Using your saved model, {model}. Try /model to refresh."
+                )
+            }
+            ModelListWarning::Unavailable => return,
+        };
+        self.chat_widget
+            .add_to_history(history_cell::new_visible_warning_event(message));
+    }
+
+    pub(super) fn stage_new_model(
+        &self,
+        server: &AppServerSession,
+        config: &mut Config,
+        choices: &mut StartupLaunchChoices,
+        settings: &LocalSettings,
+        response: Option<&crate::config_update::EffectiveConfig>,
+    ) {
+        let widget = &self.chat_widget;
+        if self.harness_overrides.model.is_none()
+            && !server.model_upgrades_blocked
+            && response.is_some_and(super::ModelWelcome::can_promote)
+            && server.thread_params_mode() == crate::ThreadParamsMode::Embedded
+            && self.loader_overrides.user_config_profile.is_none()
+            && server.backend_id() == self.selected_backend_id()
+            && widget.has_chatgpt_account()
+            && widget.config_ref().model_provider_id == config.model_provider_id
+            && let Some(models) = widget.welcome_models()
+        {
+            use super::model_welcome::launch;
+            launch::new_thread(config, choices, settings, models, widget.account_plan);
+        }
+    }
+
+    pub(super) fn new_session_permission_selection(&self) -> Option<PermissionProfileSelection> {
+        let overview = &self.threads.overview;
+        let viewing = self.chat_widget.is_external_writer_view();
+        let selected = if let Some(thread_id) = self.chat_widget.thread_id()
+            && !viewing
+        {
+            if let Some(selection) = overview.requested_permission_profiles.get(&thread_id) {
+                return Some(selection.clone());
+            }
+            overview.selected_permission_profiles.get(&thread_id)?
+        } else {
+            let profile = self.runtime_permission_profile_override.as_ref()?;
+            if profile.turn_override != RuntimePermissionProfileTurnOverride::LegacySandbox {
+                return None;
+            }
+            &profile.active_permission_profile.as_ref()?.id
+        };
+        // The viewed task's settings belong to its writer. Only carry our own explicit choices.
+        if viewing {
+            return Some(PermissionProfileSelection {
+                profile_id: selected.clone(),
+                approval_policy: self
+                    .runtime_approval_policy_override
+                    .map(RuntimeApprovalPolicyOverride::policy),
+                approvals_reviewer: self.runtime_approvals_reviewer_override,
+                display_label: selected.clone(),
+            });
+        }
+        let source = self.chat_widget.config_ref();
+        let active = source.permissions.active_permission_profile()?;
+        (selected == &active.id).then(|| PermissionProfileSelection {
+            profile_id: active.id.clone(),
+            approval_policy: Some(source.permissions.approval_policy.value().into()),
+            approvals_reviewer: Some(source.approvals_reviewer),
+            display_label: active.id,
+        })
     }
 
     pub(super) async fn load_new_session_config(
@@ -188,8 +432,9 @@ impl App {
         app_server: &AppServerSession,
         settings: &BackendSettings,
         cwd: PathBuf,
-        mut cloud_switch: Option<&mut tui::Tui>,
+        cloud_switch: Option<&mut tui::Tui>,
     ) -> Result<Option<(Config, LocalSettings, StartupLaunchChoices)>> {
+        self.ensure_provider_save_complete(app_server)?;
         let defaults_cwd = match app_server.thread_params_mode() {
             crate::app_server_session::ThreadParamsMode::Embedded => cwd.as_path(),
             crate::app_server_session::ThreadParamsMode::Remote
@@ -211,7 +456,7 @@ impl App {
             .await?;
             Ok::<_, color_eyre::eyre::Report>((defaults, refresh.await))
         };
-        let Some((defaults, refreshed_config)) = if let Some(tui) = cloud_switch.as_deref_mut() {
+        let Some((defaults, refreshed_config)) = if let Some(tui) = cloud_switch {
             let events = tui.event_stream();
             super::cloud_switch_wait::wait_for_cloud_switch(
                 self,
@@ -240,37 +485,38 @@ impl App {
                 (settings.config.clone(), settings.local_settings.clone())
             }
         };
-        if let Some(defaults) = defaults.as_ref() {
+        let projectless = if let Some(defaults) = defaults.as_ref() {
             crate::projectless::apply_defaults(
                 &mut config,
                 &self.harness_overrides,
                 app_server,
                 &self.environment_manager,
                 defaults,
-            );
-        }
-        if let Err(error) = self.apply_runtime_policy_overrides_from(
-            &mut config,
-            RuntimePolicyOverrideScope::ExplicitOnly,
-            settings.config.approvals_reviewer,
-            &settings.runtime,
-        ) {
-            if let Some(tui) = cloud_switch {
-                let events = tui.event_stream();
-                if super::cloud_switch_wait::finish_failed_cloud_switch(self, tui, events)
-                    .await
-                    .is_break()
-                {
-                    return Ok(None);
-                }
-            }
-            return Err(error);
-        }
-        let choices = self.new_session_execution(
-            &mut config,
-            app_server,
-            defaults.as_ref().map(|d| &d.config),
-        );
+            )
+        } else {
+            crate::projectless::AppliedDefaults::default()
+        };
+        let mut choices = self
+            .new_session_execution(&mut config, app_server, &local_settings, defaults.as_ref())
+            .await?;
+        apply_new_session_permissions(&mut choices, projectless, &settings.runtime);
         Ok(Some((config, local_settings, choices)))
     }
+}
+
+pub(super) fn apply_new_session_permissions(
+    choices: &mut StartupLaunchChoices,
+    projectless: crate::projectless::AppliedDefaults,
+    runtime: &super::resume_preparation::RuntimeOverrides,
+) {
+    use crate::app_server_session::StartupApprovalPolicy;
+    use crate::app_server_session::StartupApprovalsReviewer;
+
+    if let Some(RuntimeApprovalPolicyOverride::Explicit(policy)) = runtime.approval_policy {
+        choices.approval_policy = StartupApprovalPolicy::Invocation(Some(policy));
+    }
+    if let Some(reviewer) = runtime.approvals_reviewer {
+        choices.approvals_reviewer = StartupApprovalsReviewer::Invocation(Some(reviewer.into()));
+    }
+    choices.select_startup_permissions(/*preset*/ None, &projectless, /*bootstrap*/ None);
 }

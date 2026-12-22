@@ -11,49 +11,66 @@ pub(super) fn path_uri_from_segments<'a>(
     if let Some(host) = host {
         url.set_host(Some(host)).ok()?;
     }
-    let anchor_depth = usize::from(convention == PathConvention::Windows);
-    let mut depth = 0;
-    let mut normalized_segments = Vec::new();
-    let mut has_trailing_separator = false;
-    for segment in segments {
-        match segment {
-            "" => has_trailing_separator = true,
-            "." => has_trailing_separator = false,
-            ".." => {
-                has_trailing_separator = false;
-                if depth > anchor_depth {
-                    normalized_segments.pop();
-                    depth -= 1;
-                }
-            }
-            segment => {
-                normalized_segments.push(segment);
-                depth += 1;
-                has_trailing_separator = false;
-            }
-        }
-    }
-    if has_trailing_separator
-        || (convention == PathConvention::Windows && host.is_none() && depth == anchor_depth)
+    let (mut normalized_segments, _, trailing) =
+        normalize_segments(convention, std::iter::empty(), segments);
+    if trailing
+        || (convention == PathConvention::Windows
+            && host.is_none()
+            && normalized_segments.len() == 1)
     {
         normalized_segments.push("");
     }
-    // URL parsing drops literal tabs and line breaks. Escape them before setting
-    // the path, along with literal percent signs and backslashes in filenames.
     let mut path = String::new();
     for segment in normalized_segments {
-        path.push('/');
-        for ch in segment.chars() {
-            match ch {
-                '\t' => path.push_str("%09"),
-                '\n' => path.push_str("%0A"),
-                '\r' => path.push_str("%0D"),
-                '%' => path.push_str("%25"),
-                '\\' => path.push_str("%5C"),
-                _ => path.push(ch),
-            }
-        }
+        let first = path.is_empty();
+        append_segment(&mut path, segment, first);
     }
     url.set_path(&path);
     PathUri::try_from(url).ok()
+}
+
+/// Apply native parent components without crossing the drive or first UNC share.
+/// Return the components, the retained prefix length and whether the input ended in a separator.
+pub(super) fn normalize_segments<'a>(
+    convention: PathConvention,
+    base: impl Iterator<Item = &'a str>,
+    segments: impl Iterator<Item = &'a str>,
+) -> (Vec<&'a str>, usize, bool) {
+    let mut parts: Vec<_> = base.collect();
+    let anchor = usize::from(convention == PathConvention::Windows);
+    let mut retained = parts.len();
+    let mut trailing = false;
+    for part in segments {
+        trailing = part.is_empty();
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > anchor {
+                    parts.pop();
+                    while parts.last() == Some(&"") {
+                        parts.pop();
+                    }
+                    retained = retained.min(parts.len());
+                }
+            }
+            name => parts.push(name),
+        }
+    }
+    (parts, retained, trailing)
+}
+
+pub(super) fn append_segment(path: &mut String, segment: impl AsRef<[u8]>, first: bool) {
+    let segment = segment.as_ref();
+    let drive_pipe = first && super::starts_with_drive_pipe(segment);
+    path.push('/');
+    // A file URL can strip controls or turn a leading C| into a drive.
+    for &byte in segment {
+        match byte {
+            0..=b' ' | b'%' | b'?' | b'#' | b'\\' | 0x7f..=0xff => {
+                urlencoding::Encoded::new([byte]).append_to(path);
+            }
+            b'|' if drive_pipe => path.push_str("%7C"),
+            _ => path.push(char::from(byte)),
+        }
+    }
 }

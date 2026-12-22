@@ -22,7 +22,7 @@ pub(crate) struct TranscriptOverlay {
     keymap: PagerKeymap,
     pub(super) highlight_cell: Option<usize>,
     pending_highlight: Option<usize>,
-    content_area: Rect,
+    pub(crate) content_area: Rect,
     // Keep the last painted mouse target even when the next scroll needs a fresh layout.
     scroll_layout_current: bool,
     cursor: Option<(u16, u16)>,
@@ -103,6 +103,11 @@ impl TranscriptOverlay {
         }
     }
 
+    pub(crate) fn render_body(&mut self, area: Rect, buf: &mut Buffer) {
+        self.content_area = area;
+        self.view.render(area, buf, &self.cells);
+    }
+
     pub(crate) fn render(&mut self, area: Rect, buf: &mut Buffer) {
         Clear.render(area, buf);
         let browsing = self.browsing_footer.is_some()
@@ -120,9 +125,8 @@ impl TranscriptOverlay {
             body.y = area.y.saturating_add(/*rhs*/ 1);
             body.height = area.height.saturating_sub(if browsing { 2 } else { 5 });
         }
-        self.content_area = body;
         self.scroll_layout_current = !browsing && !self.has_active_interaction();
-        self.view.render(self.content_area, buf, &self.cells);
+        self.render_body(body, buf);
         if self.pending_select_mode {
             self.pending_select_mode = false;
             if self.view.begin_select_mode(&self.cells) {
@@ -209,7 +213,7 @@ impl TranscriptOverlay {
         if let Some(cursor) = self.cursor {
             frame.set_cursor_position(cursor);
         }
-        let loading = self.view.is_loading_history() && self.motion == MotionMode::Animated;
+        let loading = self.view.loading_in_footer() && self.motion == MotionMode::Animated;
         (scanning || loading).then_some(crate::tui::TARGET_FRAME_INTERVAL)
     }
 
@@ -281,7 +285,10 @@ impl TranscriptOverlay {
             self.view.cancel_primary();
             self.view.end_drag();
         }
-        if matches!(event, TuiEvent::Draw) && self.view.tick_selection(&self.cells) {
+        if matches!(event, TuiEvent::Draw)
+            && (self.view.tick_selection(&self.cells)
+                || !self.pending_select_mode && self.view.advance_history_scroll(&self.cells))
+        {
             tui.frame_requester()
                 .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
         }
@@ -390,17 +397,56 @@ impl TranscriptOverlay {
         &mut self,
         state: TranscriptHistoryState,
     ) -> TranscriptHistoryState {
+        // Only a page delivered to the active overlay may write to the clipboard.
+        if state == TranscriptHistoryState::Complete && self.view.is_yanking_history() {
+            self.view.cancel_beginning();
+        }
+        self.update_history(state).0
+    }
+
+    /// Finish any clipboard operation in the active reader and return the next request, if needed.
+    pub(crate) fn finish_history_page(
+        &mut self,
+        tui: &mut tui::Tui,
+        inserted: std::ops::Range<usize>,
+        motion: MotionMode,
+        state: TranscriptHistoryState,
+    ) -> Option<TranscriptHistoryState> {
+        let (previous, action) = self.update_history(state);
+        self.view
+            .reveal_older_page(&self.cells, inserted, motion, /*active*/ None);
+        if let ViewAction::Copy(_) = action {
+            self.apply_action(tui, action);
+        }
+        // Continue past an empty page before drawing, just as for a jump to the beginning.
+        if state != TranscriptHistoryState::Partial {
+            return None;
+        }
+        if previous == TranscriptHistoryState::LoadingBeginning {
+            return Some(previous);
+        }
+        self.view
+            .waiting_for_older_page()
+            .then_some(TranscriptHistoryState::LoadingOlder)
+    }
+
+    fn update_history(
+        &mut self,
+        state: TranscriptHistoryState,
+    ) -> (TranscriptHistoryState, ViewAction) {
+        if state == TranscriptHistoryState::Failed {
+            self.view.cancel_beginning();
+        }
         let previous = std::mem::replace(&mut self.view.history, state);
         if previous == TranscriptHistoryState::LoadingBeginning
             && state == TranscriptHistoryState::Complete
         {
             if self.view.is_select_mode() {
-                self.view.finish_jump_to_beginning(&self.cells);
-            } else {
-                self.view.jump_to_entry(&self.cells, /*index*/ 0);
+                return (previous, self.view.finish_jump_to_beginning(&self.cells));
             }
+            self.view.jump_to_entry(&self.cells, /*index*/ 0);
         }
-        previous
+        (previous, ViewAction::Changed)
     }
 
     pub(crate) fn should_load_older(&mut self, key: KeyEvent) -> bool {
@@ -696,14 +742,18 @@ impl TranscriptOverlay {
             return Some(ViewAction::Changed);
         }
         if self.view.is_select_mode() && !self.view.is_search_editing() {
-            if let Some(action) = self.view.handle_select_mode_key(key, &self.cells) {
+            let close =
+                self.keymap.close.is_pressed(key) || self.keymap.close_transcript.is_pressed(key);
+            if !matches!(key.code, KeyCode::Char('1'..='9') if close)
+                && let Some(action) = self.view.handle_select_mode_key(key, &self.cells)
+            {
                 return Some(action);
             }
             if self.keymap.find.is_pressed(key) || self.find_transcript.is_pressed(key) {
                 self.view.begin_search();
                 return Some(ViewAction::Changed);
             }
-            if self.keymap.close.is_pressed(key) || self.keymap.close_transcript.is_pressed(key) {
+            if close {
                 self.is_done = true;
             }
             return Some(ViewAction::Changed);
@@ -728,7 +778,10 @@ impl TranscriptOverlay {
     }
 
     pub(crate) fn cancel_pending_jump(&mut self) {
-        self.view.cancel_beginning();
+        // The select-mode handler consumes Escape to cancel the yank, not leave the reader.
+        if !self.view.is_yanking_history() {
+            self.view.cancel_beginning();
+        }
     }
 
     fn finish_select_follow(&mut self, close_overlay: bool) {

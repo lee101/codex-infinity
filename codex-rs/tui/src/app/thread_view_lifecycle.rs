@@ -76,7 +76,8 @@ impl App {
     pub(super) fn has_compatible_model_catalog(&self, widget: &ChatWidget) -> bool {
         let scoped = widget.daybreak_uses_api_key_auth();
         scoped == self.chat_widget.daybreak_uses_api_key_auth()
-            && widget.model_catalog().provider() == self.model_catalog.provider()
+            && (widget.model_catalog().shares_cache(&self.model_catalog)
+                || widget.model_catalog().provider() == self.model_catalog.provider())
             && (!scoped || widget.session_cwd() == self.chat_widget.session_cwd())
     }
 
@@ -115,9 +116,8 @@ impl App {
         let widget = &mut self.thread_views.current_mut().chat_widget;
         if same_backend && !widget.daybreak_uses_api_key_auth() {
             widget.refresh_retained_model_catalog(Arc::clone(&self.model_catalog));
-        } else {
-            self.model_catalog = widget.model_catalog();
         }
+        self.model_catalog = widget.model_catalog();
         if let Some(frame) = presented {
             self.conversation_frame = frame;
         }
@@ -153,7 +153,7 @@ impl App {
         self.startup_protected_input_boundary = true;
         self.resume_thread_view_events().await;
         self.restore_thread_rename();
-        self.adopt_selected_permission_profile();
+        self.adopt_attached_permissions(thread_id);
         self.refresh_status_line();
 
         self.overlay = None;
@@ -233,7 +233,6 @@ impl App {
         self.replay_thread_snapshot(snapshot, resume_restored_queue);
         self.app_event_tx
             .send(AppEvent::RestoreBackgroundTerminals(thread_id));
-        self.adopt_selected_permission_profile();
         archived_thread::show_cached_read_only_thread(self, thread_id);
         if retain_side_view {
             self.chat_widget
@@ -248,24 +247,6 @@ impl App {
         self.pending_thread_switch_resets += 1;
         self.app_event_tx
             .send(AppEvent::ThreadReplayFinished(thread_id));
-    }
-
-    fn adopt_selected_permission_profile(&mut self) {
-        if let Some(thread_id) = self.chat_widget.thread_id()
-            && let Some(active) = self
-                .chat_widget
-                .config_ref()
-                .permissions
-                .active_permission_profile()
-            && self
-                .threads
-                .overview
-                .selected_permission_profiles
-                .get(&thread_id)
-                == Some(&active.id)
-        {
-            self.adopt_server_permissions();
-        }
     }
 
     fn selection_side_parent(&self, id: ThreadId) -> Option<ThreadId> {
@@ -286,6 +267,19 @@ impl App {
         thread_id: ThreadId,
     ) -> bool {
         let docked_resume = self.docked_task_opening(tui);
+        if self
+            .current_displayed_thread_id()
+            .is_some_and(|id| id != thread_id)
+            && let Some(pane) = self.threads.sidebars.get_mut(&self.sidebar_parent())
+        {
+            pane.desktop_click = None;
+        }
+        if let Some((parent, agent)) = self.docked_agent()
+            && matches!(self.current_displayed_thread_id(), Some(id) if id != thread_id)
+            && (thread_id == parent || thread_id == agent)
+        {
+            self.sidebar_mut().focus_document_request = None;
+        }
         let preserve_screen = self.side_retention_enabled(tui)
             && (docked_resume
                 || self.selection_side_parent(thread_id).is_some_and(|parent| {
@@ -531,6 +525,9 @@ impl App {
                     .and_then(|key| self.thread_views.remove(key))
                     .map(super::voice_owner::BackgroundVoice),
             };
+        }
+        if same_backend && self.chat_widget.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            self.bind_cloud_account_skills(self.selected_backend_id());
         }
         thread_links::defer_parent_input(&mut self.thread_views);
         self.refresh_agent_picker();

@@ -8,9 +8,9 @@ use std::time::Instant;
 pub use codex_connectors::AppBranding;
 pub use codex_connectors::AppInfo;
 pub use codex_connectors::AppMetadata;
+use codex_connectors::AppToolPolicyEvaluator;
 use codex_connectors::ConnectorDirectoryCacheContext;
 use codex_connectors::ConnectorDirectoryCacheKey;
-use codex_connectors::apps_config_from_layer_stack;
 use codex_connectors::connector_runtime_context_key;
 use codex_exec_server::EnvironmentManager;
 use codex_tools::DiscoverableConnectorInfo;
@@ -401,16 +401,20 @@ pub(crate) fn accessible_connectors_from_mcp_tools(mcp_tools: &[ToolInfo]) -> Ve
     collect_accessible_connectors_from_mcp_tools(mcp_tools.iter())
 }
 
+pub(crate) fn accessible_connector_id(tool: &ToolInfo) -> Option<&str> {
+    if tool.server_name() != CODEX_APPS_MCP_SERVER_NAME {
+        return None;
+    }
+    tool.connector_id.as_deref()
+}
+
 fn collect_accessible_connectors_from_mcp_tools<'a>(
     mcp_tools: impl Iterator<Item = &'a ToolInfo>,
 ) -> Vec<AppInfo> {
     // ToolInfo already carries plugin provenance, so app-level plugin sources
     // can be derived here instead of requiring a separate enrichment pass.
     let tools = mcp_tools.filter_map(|tool| {
-        if tool.server_name() != CODEX_APPS_MCP_SERVER_NAME {
-            return None;
-        }
-        let connector_id = tool.connector_id.as_deref()?;
+        let connector_id = accessible_connector_id(tool)?;
         Some(codex_connectors::accessible::AccessibleConnectorTool {
             connector_id: connector_id.to_string(),
             connector_name: tool.connector_name.clone(),
@@ -458,32 +462,29 @@ pub(crate) fn mcp_approvals_reviewer_from_layers(
     link_id: Option<&str>,
     tool: Option<(&str, Option<&str>)>,
 ) -> ApprovalsReviewer {
+    resolve_mcp_approvals_reviewer(requirements, default_reviewer, model, || {
+        if server_name != CODEX_APPS_MCP_SERVER_NAME {
+            return None;
+        }
+        AppToolPolicyEvaluator::new(config_layer_stack).configured_reviewer(
+            connector_id,
+            link_id,
+            tool,
+        )
+    })
+}
+
+pub(crate) fn resolve_mcp_approvals_reviewer(
+    requirements: &ConfigRequirements,
+    default_reviewer: ApprovalsReviewer,
+    model: Option<&str>,
+    configured_reviewer: impl FnOnce() -> Option<ApprovalsReviewer>,
+) -> ApprovalsReviewer {
     if model.is_some_and(|model| requirements.auto_review_required_for_model(model)) {
         return ApprovalsReviewer::AutoReview;
     }
 
-    let app_reviewer = if server_name == CODEX_APPS_MCP_SERVER_NAME {
-        apps_config_from_layer_stack(config_layer_stack).and_then(|apps_config| {
-            let app = connector_id.and_then(|connector_id| apps_config.apps.get(connector_id));
-            tool.and_then(|(name, title)| app?.tools.as_ref()?.for_tool(name, title))
-                .and_then(|tool| tool.approvals_reviewer)
-                .or_else(|| {
-                    link_id
-                        .and_then(|link_id| app?.links.as_ref()?.links.get(link_id))
-                        .and_then(|link| link.approvals_reviewer)
-                })
-                .or_else(|| app.and_then(|app| app.approvals_reviewer))
-                .or_else(|| {
-                    apps_config
-                        .default
-                        .and_then(|defaults| defaults.approvals_reviewer)
-                })
-        })
-    } else {
-        None
-    };
-
-    if let Some(reviewer) = app_reviewer
+    if let Some(reviewer) = configured_reviewer()
         && requirements.approvals_reviewer.can_set(&reviewer).is_ok()
     {
         return reviewer;

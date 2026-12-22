@@ -112,12 +112,27 @@ pub fn assert_root_turn(body: &Value, expected: Option<&str>) -> Result<()> {
     assert_turn_id(body, "root_turn_id", expected)
 }
 
-fn assert_turn_id(body: &Value, key: &str, expected: Option<&str>) -> Result<()> {
-    let metadata = &body["client_metadata"];
-    let payload = metadata["x-codex-turn-metadata"]
+pub fn canonical_turn_metadata(body: &Value) -> serde_json::Result<Value> {
+    let payload = body["client_metadata"]["x-codex-turn-metadata"]
         .as_str()
         .expect("canonical turn metadata");
-    let canonical: Value = serde_json::from_str(payload)?;
+    serde_json::from_str(payload)
+}
+
+/// A missing field means unknown. An empty list means there were no predecessors.
+#[track_caller]
+pub fn assert_predecessors(body: &Value, expected: Option<&[&str]>) -> Result<()> {
+    let metadata = canonical_turn_metadata(body)?;
+    assert_eq!(
+        metadata.get("predecessor_response_ids"),
+        expected.map(Value::from).as_ref()
+    );
+    Ok(())
+}
+
+fn assert_turn_id(body: &Value, key: &str, expected: Option<&str>) -> Result<()> {
+    let metadata = &body["client_metadata"];
+    let canonical = canonical_turn_metadata(body)?;
     let expected = expected.map(Value::from);
     let actual = (metadata.get(key), canonical.get(key));
     assert_eq!(actual, (expected.as_ref(), expected.as_ref()));
@@ -385,6 +400,19 @@ impl ResponsesRequest {
             .collect()
     }
 
+    pub fn thread_hints(&self) -> Vec<String> {
+        self.inputs_of_type("function_call_output")
+            .into_iter()
+            .filter(|item| item["namespace"] == "agent" && item["name"] == "thread_hint")
+            .map(|item| {
+                item["output"]
+                    .as_str()
+                    .expect("thread hint text")
+                    .to_owned()
+            })
+            .collect()
+    }
+
     pub fn function_call_output(&self, call_id: &str) -> Value {
         self.call_output(call_id, "function_call_output")
     }
@@ -400,9 +428,7 @@ impl ResponsesRequest {
     pub fn call_output(&self, call_id: &str, call_type: &str) -> Value {
         self.input()
             .iter()
-            .find(|item| {
-                item.get("type").unwrap() == call_type && item.get("call_id").unwrap() == call_id
-            })
+            .find(|item| item["type"] == call_type && item["call_id"] == call_id)
             .cloned()
             .expect("function call output item not found in request")
     }
@@ -471,6 +497,11 @@ impl ResponsesRequest {
             .get(name)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
+    }
+
+    pub fn turn_metadata_header(&self) -> Value {
+        let header = self.header("x-codex-turn-metadata").expect("turn metadata");
+        serde_json::from_str(&header).expect("valid turn metadata")
     }
 
     pub fn path(&self) -> String {

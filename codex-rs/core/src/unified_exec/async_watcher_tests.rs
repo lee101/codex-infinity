@@ -47,7 +47,7 @@ async fn streaming_output_harness() -> anyhow::Result<StreamingOutputHarness> {
         #[cfg(windows)]
         tty: false,
     });
-    let process = Arc::new(UnifiedExecProcess::from_spawned(spawned, SandboxType::None).await?);
+    let process = Arc::new(UnifiedExecProcess::from_spawned(spawned, SandboxType::None));
     let (session, turn, rx_event) = make_session_and_context_with_rx().await;
     let context = UnifiedExecContext::new(
         session,
@@ -65,6 +65,59 @@ async fn streaming_output_harness() -> anyhow::Result<StreamingOutputHarness> {
         context,
         rx_event,
     })
+}
+
+#[test_case::test_case(true; "exit_during_verification")]
+#[test_case::test_case(false; "timeout_after_verification")]
+#[tokio::test]
+async fn steer_does_not_resume_one_shot_timeout(exits_during_review: bool) -> anyhow::Result<()> {
+    let StreamingOutputHarness {
+        process,
+        stdout_tx,
+        exit_tx,
+        context,
+        ..
+    } = streaming_output_harness().await?;
+    let elicitations = &context.session.services.elicitations;
+    tokio::time::pause();
+    let budget = Duration::from_secs(10);
+    let spent = Duration::from_secs(4);
+    let collect = UnifiedExecProcessManager::collect_one_shot_output(
+        &process,
+        Some(elicitations.tool_results.subscribe()),
+        elicitations.command_timeouts.subscribe(),
+        Instant::now() + budget,
+    );
+    tokio::pin!(collect);
+    assert!(futures::poll!(&mut collect).is_pending());
+    tokio::time::advance(spent).await;
+
+    let review = elicitations.register_retained();
+    assert!(futures::poll!(&mut collect).is_pending());
+    let _steer = elicitations.on_user_steer(&Arc::default());
+    // Let the original collection deadline pass with verification still pending.
+    assert!(
+        tokio::time::timeout(budget * 2, &mut collect)
+            .await
+            .is_err()
+    );
+    assert!(!process.has_exited());
+
+    if exits_during_review {
+        stdout_tx.send(b"done".to_vec())?;
+        drop(stdout_tx);
+        exit_tx.send(0).expect("command should still be running");
+        let output = tokio::time::timeout(budget, collect).await?;
+        assert_eq!(output.to_bytes(), b"done");
+        assert_eq!(process.exit_code(), Some(0));
+    } else {
+        drop(review);
+        let resumed = Instant::now();
+        tokio::time::timeout(budget, collect).await?;
+        assert!(resumed.elapsed() >= budget - spent);
+        assert_eq!(process.exit_code(), Some(124));
+    }
+    Ok(())
 }
 
 #[test_case::test_case(b""; "no_late_output")]
@@ -250,6 +303,7 @@ async fn streaming_output_keeps_grace_as_fallback_without_close() -> anyhow::Res
     let exited_at = Instant::now();
     stdout_tx.send(vec![0xc3]).expect("send UTF-8 lead byte");
     exit_tx.send(0).expect("send exit");
+    process.cancellation_token().cancelled().await;
     (&mut drained).await;
     let elapsed = Instant::now().saturating_duration_since(exited_at);
     tokio::time::resume();
@@ -287,13 +341,16 @@ async fn streaming_output_keeps_grace_as_fallback_without_close() -> anyhow::Res
 #[tokio::test]
 async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> anyhow::Result<()> {
     let StreamingOutputHarness {
-        process,
+        mut process,
         stdout_tx,
         exit_tx,
         output_buffer,
         mut context,
         rx_event,
     } = streaming_output_harness().await?;
+    Arc::get_mut(&mut process)
+        .expect("unshared test process")
+        .executor_environment_id = Some("at-launch".to_string());
     start_streaming_output(&process, &context);
 
     tokio::time::pause();
@@ -355,6 +412,7 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
             Some("LATE_DENIAL")
         )
     );
+    assert_eq!(item.executor_environment_id.as_deref(), Some("at-launch"));
     assert!(
         elapsed >= Duration::from_millis(10) && elapsed < TRAILING_OUTPUT_GRACE,
         "completion should wait for denial without falling back to the output grace: {elapsed:?}"

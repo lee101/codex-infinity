@@ -168,6 +168,7 @@ async fn patch_approval_holds_an_elicitation_until_response(capture: bool) {
                     turn_context.as_ref(),
                     "call-1".to_string(),
                     HashMap::new(),
+                    /*environment_cwd*/ None,
                     /*reason*/ None,
                     /*grant_root*/ None,
                 )
@@ -519,7 +520,7 @@ async fn invalid_permission_paths_preserve_the_turn_reservation(withdrawn: bool)
         if withdrawn {
             active.replace(ActiveTurn::default())
         } else {
-            active.as_mut().unwrap().finishing = Some(CancellationToken::new());
+            crate::state::leave_finishing(active.as_mut().unwrap(), &turn);
             None
         }
     };
@@ -530,7 +531,10 @@ async fn invalid_permission_paths_preserve_the_turn_reservation(withdrawn: bool)
     if let Some(old) = old {
         assert!(events.try_recv().is_err());
         assert!(futures::poll!(&mut request).is_pending());
-        session.input_queue.clear_pending(&old).await;
+        session
+            .input_queue
+            .clear_pending(&old.turn_state, &old.prompts, Default::default())
+            .await;
     } else {
         let event = events.try_recv().expect("live permission warning");
         assert_eq!(event.id, turn.sub_id);

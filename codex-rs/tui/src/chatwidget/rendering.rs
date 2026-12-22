@@ -12,6 +12,7 @@ use crate::terminal_hyperlinks::HyperlinkParagraph;
 use crate::wrapping::RtOptions;
 use crate::wrapping::adaptive_wrap_lines;
 use crate::wrapping::word_wrap_lines;
+use ratatui::buffer::CellWidth;
 use ratatui::text::Span;
 use ratatui::widgets::Block;
 use std::cell::Cell;
@@ -220,6 +221,16 @@ impl BlockedThreadNotice<'_> {
 }
 
 impl ChatWidget {
+    /// Leave temporary hints and clickable warnings visible.
+    pub(crate) fn link_preview_area(&self, mut row: Rect) -> Option<Rect> {
+        if let Some(warning) = self.bottom_pane.warning_notice_area()
+            && row.intersects(warning)
+        {
+            row.width = warning.x.saturating_sub(row.x).saturating_sub(1);
+        }
+        self.bottom_pane.can_preview_link().then_some(row)
+    }
+
     pub(crate) fn prepare_composer_images(
         &mut self,
         protocol: Option<crate::pets::ImageProtocol>,
@@ -245,6 +256,7 @@ impl ChatWidget {
         self.as_renderable_with_options(
             crate::bottom_pane::ComposerRenderOptions::default(),
             /*backdrop_right_inset*/ 0,
+            std::iter::empty(),
         )
     }
 
@@ -252,8 +264,9 @@ impl ChatWidget {
         &'a self,
         options: crate::bottom_pane::ComposerRenderOptions<'a>,
         backdrop_right_inset: u16,
+        live_mcp_rows: impl Iterator<Item = &'a dyn HistoryCell>,
     ) -> RenderableItem<'a> {
-        let mut backdrop = self.as_backdrop_renderable(options);
+        let mut backdrop = self.as_backdrop_renderable(options, live_mcp_rows);
         if backdrop_right_inset > 0 {
             backdrop = backdrop.inset(Insets::tlbr(
                 /*top*/ 0,
@@ -275,9 +288,43 @@ impl ChatWidget {
         self.bottom_pane.centered_dialog()
     }
 
+    /// Terminal.app positions uncommitted IME text at the cursor even when it's
+    /// hidden. If the text wraps on the last row, the screen can scroll while
+    /// our buffer stays put. Even a status-only redraw moves the cursor, so
+    /// park it on a blank row above the footer after each draw. Compact approvals
+    /// can omit all spacers, so use trailing space after the header in that case.
+    pub(crate) fn park_approval_cursor(
+        &self,
+        frame: &mut crate::custom_terminal::Frame<'_>,
+        area: Rect,
+    ) {
+        if area.width < 3
+            || area.height < 2
+            || !self
+                .bottom_pane
+                .keymap_contexts()
+                .contains(KeymapContext::Approval)
+        {
+            return;
+        }
+        for y in (area.top()..area.bottom() - 1).rev() {
+            let last = (area.left()..area.right()).rfind(|&x| frame.buffer[(x, y)].symbol() != " ");
+            let x = match last {
+                None => area.left() + 1,
+                Some(x) if y == area.top() => x.saturating_add(frame.buffer[(x, y)].cell_width()),
+                Some(_) => continue,
+            };
+            if x < area.right() - 1 {
+                frame.hidden_cursor_position = Some((x, y).into());
+            }
+            break;
+        }
+    }
+
     fn as_backdrop_renderable<'a>(
         &'a self,
         options: crate::bottom_pane::ComposerRenderOptions<'a>,
+        live_mcp_rows: impl Iterator<Item = &'a dyn HistoryCell>,
     ) -> RenderableItem<'a> {
         if self
             .bottom_pane
@@ -293,10 +340,11 @@ impl ChatWidget {
         }
 
         let active_cell_right_reserve = self.ambient_pet_wrap_reserved_cols();
-        let active_cell_renderable = match &self.transcript.active_cell {
-            Some(cell) => RenderableItem::Owned(Box::new(TranscriptAreaRenderable {
+        let mut flex = FlexRenderable::new();
+        for cell in live_mcp_rows.chain(self.transcript.active_cell.as_deref()) {
+            let row = TranscriptAreaRenderable {
                 bidi_layout: self.bidi_layout,
-                child: cell.as_ref(),
+                child: cell,
                 // The initial header becomes the first history cell, which has no leading separator.
                 top: if cell.as_any().is::<history_cell::SessionHeaderHistoryCell>() {
                     0
@@ -310,17 +358,14 @@ impl ChatWidget {
                 persistent_layout: cell.has_stable_transcript_height().then_some(
                     PersistentActiveCellLayout {
                         cache: &self.transcript.active_cell_layout,
-                        cell_identity: cell.as_ref() as *const dyn HistoryCell as *const ()
-                            as usize,
+                        cell_identity: cell as *const dyn HistoryCell as *const () as usize,
                         revision: self.transcript.active_cell_revision,
                         render_mode: self.history_render_mode(),
                     },
                 ),
-            })),
-            None => RenderableItem::Owned(Box::new(())),
-        };
-        let mut flex = FlexRenderable::new();
-        flex.push(/*flex*/ 1, active_cell_renderable);
+            };
+            flex.push(/*flex*/ 1, RenderableItem::Owned(Box::new(row)));
+        }
         for cell in self.live_auxiliary_cells() {
             flex.push(
                 /*flex*/ 1,
@@ -388,7 +433,10 @@ impl ChatWidget {
         &'a self,
         mut options: crate::bottom_pane::ComposerRenderOptions<'a>,
     ) -> RenderableItem<'a> {
-        if self.fork_in_progress {
+        if self.fork_in_progress
+            && (self.thread_params_mode != crate::ThreadParamsMode::Cloud
+                || self.is_read_only_view())
+        {
             RenderableItem::Owned(Box::new(
                 Paragraph::new("Forking conversation…".dim()).inset(Insets::tlbr(
                     /*top*/ 1, /*left*/ 2, /*bottom*/ 1, /*right*/ 2,
@@ -408,6 +456,7 @@ impl ChatWidget {
             } else {
                 self.ambient_pet_wrap_reserved_cols()
             };
+            options.hide_questions = !self.can_show_question_editor();
             options.rendered_selection = Some(&self.rendered_selection);
             options.image_previews = self.composer_images.as_ref();
             if self.turn_lifecycle.agent_turn_running
@@ -434,6 +483,11 @@ impl ChatWidget {
                 != crate::bottom_pane::CommandPopupPlacement::AboveComposer;
             if options.dot_reply_panel && self.dot_reply.is_some() {
                 options.max_height = options.max_height.map(|rows| rows.saturating_sub(2).max(3));
+            }
+            if let Some(questions) = self.bottom_pane.questions.as_ref().filter(|q| q.expanded) {
+                questions
+                    .queue_on_submit
+                    .set(self.should_queue_question_answer());
             }
             let bottom_pane = self.bottom_pane.backdrop_with_options(options);
             let above_composer = if self.quick_dial_menu && !options.floating_shortcuts {

@@ -157,10 +157,14 @@ async fn mcp_startup_header_booting_snapshot() {
 }
 
 #[tokio::test]
-async fn mcp_startup_updates_preserve_streaming_status_suppression() {
+async fn mcp_startup_updates_preserve_plan_stream_status_suppression() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
+    let plan_mask = collaboration_modes::mask_for_kind(chat.model_catalog.as_ref(), ModeKind::Plan)
+        .expect("expected plan collaboration mask");
+    chat.set_collaboration_mask(plan_mask);
     handle_turn_started(&mut chat, "turn-1");
-    chat.on_agent_message_delta("Partial response\n".into());
+    chat.on_plan_delta("- Step 1\n".to_string());
     chat.on_commit_tick();
     assert!(!chat.bottom_pane.status_indicator_visible());
 
@@ -229,7 +233,7 @@ async fn review_opens_during_mcp_startup() {
         chat.bottom_pane
             .set_composer_text("/review".to_string(), Vec::new(), Vec::new());
         chat.bottom_pane
-            .set_remote_image_urls(vec!["https://example.com/image.png".to_string()]);
+            .set_remote_image_urls(vec![Arc::from("https://example.com/image.png")]);
         if dismiss_completion {
             chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         }
@@ -299,14 +303,14 @@ async fn review_and_fork_during_mcp_startup_preserve_drafts_when_foreground_work
             chat.bottom_pane
                 .set_composer_text(draft.to_string(), Vec::new(), Vec::new());
             chat.bottom_pane
-                .set_remote_image_urls(vec!["https://example.com/image.png".to_string()]);
+                .set_remote_image_urls(vec![Arc::from("https://example.com/image.png")]);
 
             chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
             assert_eq!(chat.bottom_pane.composer_text(), draft);
             assert_eq!(
                 chat.bottom_pane.remote_image_urls(),
-                vec!["https://example.com/image.png".to_string()]
+                vec![Arc::<str>::from("https://example.com/image.png")]
             );
             let errors = drain_insert_history(&mut rx)
                 .iter()

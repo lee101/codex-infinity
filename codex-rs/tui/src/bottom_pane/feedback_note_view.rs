@@ -4,6 +4,7 @@
 
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -20,6 +21,7 @@ use std::time::Instant;
 
 use crate::app_event::AppEvent;
 use crate::app_event::FeedbackCategory;
+use crate::app_event::FeedbackConsent;
 use crate::app_event::FeedbackDestination;
 use crate::app_event_sender::AppEventSender;
 use crate::key_hint;
@@ -51,7 +53,8 @@ pub(crate) struct FeedbackNoteView {
     category: FeedbackCategory,
     turn_id: Option<String>,
     app_event_tx: AppEventSender,
-    include_logs: bool,
+    pub(crate) share: Option<crate::app_event::FeedbackShareTarget>,
+    consent: FeedbackConsent,
     upload_audience: Option<FeedbackAudience>,
     can_save: bool,
 
@@ -69,7 +72,7 @@ impl FeedbackNoteView {
         category: FeedbackCategory,
         turn_id: Option<String>,
         app_event_tx: AppEventSender,
-        include_logs: bool,
+        consent: FeedbackConsent,
         upload_audience: Option<FeedbackAudience>,
         can_save: bool,
     ) -> Self {
@@ -77,7 +80,8 @@ impl FeedbackNoteView {
             category,
             turn_id,
             app_event_tx,
-            include_logs,
+            share: None,
+            consent,
             upload_audience,
             can_save,
             textarea: TextArea::new(),
@@ -96,7 +100,7 @@ impl FeedbackNoteView {
             category: self.category,
             reason,
             turn_id: self.turn_id.clone(),
-            include_logs: self.include_logs,
+            consent: self.consent,
             destination,
         });
         self.complete = true;
@@ -145,7 +149,11 @@ impl FeedbackNoteView {
                 } else if modifiers != KeyModifiers::NONE {
                     self.textarea.input(key_event);
                 } else if self.upload_audience.is_some() {
-                    self.submit(FeedbackDestination::OpenAi);
+                    let share = self
+                        .share
+                        .take()
+                        .filter(|_| key_event.kind == KeyEventKind::Press);
+                    self.submit(FeedbackDestination::OpenAi(share));
                 }
             }
             KeyEvent {

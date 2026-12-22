@@ -271,6 +271,12 @@
             "null"
           ]
         },
+        "bypassNetworkSandboxPolicy": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "defaultOriginPolicy": {
           "anyOf": [
             {
@@ -682,6 +688,16 @@
         "sqliteHome": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "workspaceAnnouncements": {
+          "description": "Managed workspace announcements in display order.",
+          "items": {
+            "$ref": "#/definitions/WorkspaceAnnouncement"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }
@@ -1380,6 +1396,15 @@
             }
           ]
         },
+        "resource_attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "span_attributes": {
           "additionalProperties": {
             "type": "string"
@@ -1510,6 +1535,33 @@
         "mxc"
       ],
       "type": "string"
+    },
+    "WorkspaceAnnouncement": {
+      "properties": {
+        "buttonLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "message"
+      ],
+      "type": "object"
     }
   },
   "properties": {

@@ -78,6 +78,19 @@ async fn full_history_load_preserves_records_and_errors_across_representations()
         serde_json::to_value(&expected)?
     );
 
+    // The final record has no newline. Charge decoded bytes, including the CRLFs.
+    let read = |limit| {
+        read_bounded_rollout_lines(&path, limit, |lines| lines.collect::<io::Result<Vec<_>>>())
+    };
+    assert_eq!(
+        read(contents.len()).await?,
+        contents.lines().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read(contents.len() - 1).await.unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+
     for bytes in [b" \r\n\n".as_slice(), b"valid utf8\n\xff".as_slice()] {
         fs::write(&path, bytes)?;
         let plain = RolloutRecorder::load_rollout_items(&path)
@@ -152,6 +165,13 @@ async fn read_session_meta_line_preserves_pre_header_and_error_semantics() -> an
     write_rollout(&rollout_path, thread_id, "after metadata")?;
     let contents = fs::read_to_string(&rollout_path)?;
     let (session_meta, tail) = contents.split_once('\n').expect("session metadata line");
+    let mut bounded =
+        open_bounded_rollout_line_reader(&rollout_path, session_meta.len() + 1).await?;
+    assert_eq!(bounded.next_line().await?.as_deref(), Some(session_meta));
+    assert_eq!(
+        bounded.next_line().await.unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
     let mut session_meta = serde_json::from_str::<serde_json::Value>(session_meta)?;
     session_meta["payload"]
         .as_object_mut()

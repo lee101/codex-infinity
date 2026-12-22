@@ -92,6 +92,8 @@ use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::mcp::ClientMcpExtensions;
+use codex_protocol::models::BaseInstructions;
+use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::protocol::Event;
@@ -422,8 +424,6 @@ pub struct StartThreadOptions {
     /// Tool version captured by a host preparing a child on another runtime.
     pub inherited_multi_agent_version: Option<MultiAgentVersion>,
     pub config: Config,
-    /// Opt out of root enrollment unless managed policy requires propagation.
-    pub prevent_daybreak_program_propagation_enrollment: bool,
     /// Trusted host country for the initial thread settings.
     pub request_country: codex_protocol::RequestCountry,
     /// Request-body cache key policy for this thread and its children. Hosts must reapply it on cold resume.
@@ -475,6 +475,25 @@ pub struct StartThreadOptions {
 /// A private, non-sharing provider also detaches a resumed root from its previous live provider.
 struct InheritedThreadInstructions(Instructions);
 
+/// Instructions supplied directly by the host, independent of resolved config.
+#[derive(Clone)]
+pub struct ExplicitSessionInstructions {
+    base: BaseInstructions,
+    developer: String,
+}
+
+impl ExplicitSessionInstructions {
+    pub fn new(base: String, developer: String) -> Self {
+        Self {
+            base: BaseInstructions {
+                text: base,
+                provenance: Some(BaseInstructionsProvenance::Custom),
+            },
+            developer,
+        }
+    }
+}
+
 impl ThreadInstructionsProvider for InheritedThreadInstructions {
     fn load_thread_instructions(&self) -> LoadInstructionsFuture<'_> {
         Box::pin(async {
@@ -508,6 +527,13 @@ impl StartThreadOptions {
             .insert(InheritedThreadInstructions(instructions));
     }
 
+    /// Supply the host's instructions independently of any resolved local prompts.
+    pub fn set_explicit_isolation(&mut self, instructions: ExplicitSessionInstructions) {
+        self.thread_extension_init
+            .insert(SessionIsolation::Explicit);
+        self.thread_extension_init.insert(instructions);
+    }
+
     /// Start from a trusted host's snapshot of a managed-only session's rules and source requirements.
     /// The destination validates compatibility before installing a new, independent manager.
     /// Hosts must reapply both values on cold resume.
@@ -525,7 +551,6 @@ impl StartThreadOptions {
     pub fn new(config: Config) -> Self {
         Self {
             config,
-            prevent_daybreak_program_propagation_enrollment: false,
             request_country: codex_protocol::RequestCountry::default(),
             prompt_cache_key: PromptCacheKey::default(),
             thread_instructions_provider: None,
@@ -599,19 +624,65 @@ struct ThreadSpawnRequest {
 }
 
 impl ThreadSpawnRequest {
-    fn apply_startup_policies(&self) -> CodexResult<()> {
-        let options = &self.options;
-        let init = &options.thread_extension_init;
-        if init
+    fn apply_startup_policies(&mut self) -> CodexResult<()> {
+        let options = &mut self.options;
+        let init = &mut options.thread_extension_init;
+        let explicit =
+            init.get::<SessionIsolation>().as_deref() == Some(&SessionIsolation::Explicit);
+        let fixed_tools = init
             .get::<ToolPolicy>()
-            .is_some_and(|policy| policy.dynamic_tools_only)
+            .is_some_and(|policy| policy.dynamic_tools_only);
+        if (explicit || fixed_tools)
+            && (!options.config.ephemeral
+                || !matches!(options.initial_history, InitialHistory::New))
         {
-            if !options.config.ephemeral || !matches!(options.initial_history, InitialHistory::New)
+            return Err(CodexErr::InvalidRequest(
+                "explicit isolation or a fixed dynamic tool catalog requires a fresh ephemeral thread".into(),
+            ));
+        }
+        if explicit {
+            if !matches!(options.environments.as_deref(), Some([]))
+                || options.inherited_environments.is_some()
+                || self.parent_thread_id.is_some()
+                || self.forked_from_thread_id.is_some()
+                // A fork truncated to zero items can have New history and no source ID.
+                || self.inherited_instructions.is_some()
+                || init
+                    .get::<Vec<codex_protocol::capabilities::SelectedCapabilityRoot>>()
+                    .is_some_and(|roots| !roots.is_empty())
+                || init
+                    .get::<codex_extension_api::IsolatedSessionExtensions<Config>>()
+                    .is_some()
             {
                 return Err(CodexErr::InvalidRequest(
-                    "a fixed dynamic tool catalog requires a fresh ephemeral thread".into(),
+                    "explicit isolation requires a fresh ephemeral thread without environments, capability roots or inherited settings".into(),
                 ));
             }
+            let instructions = init
+                .remove::<ExplicitSessionInstructions>()
+                .ok_or_else(|| {
+                    CodexErr::InvalidRequest(
+                        "explicit isolation requires base and developer instructions".into(),
+                    )
+                })?;
+            let instructions = Arc::unwrap_or_clone(instructions);
+            options.user_instructions = None;
+            let config = &mut options.config;
+            config.base_instructions = Some(instructions.base.text);
+            config.base_instructions_provenance = instructions.base.provenance;
+            config.developer_instructions = Some(instructions.developer);
+            config.spawn_environment_ids = Some(Vec::new());
+            config.project_doc_max_bytes = 0;
+            config.include_skill_instructions = false;
+            config.include_permissions_instructions = false;
+            config.include_environment_context = false;
+            config.notify = None;
+            config.compact_prompt = None;
+            config.disable_history_notes();
+            init.insert(crate::McpServersDisabled);
+            init.insert(crate::session::SkipExecutorCapabilityDiscovery);
+        }
+        if fixed_tools {
             for spec in &options.dynamic_tools {
                 let codex_protocol::dynamic_tools::DynamicToolSpec::Function(tool) = spec else {
                     return Err(CodexErr::InvalidRequest(
@@ -2120,6 +2191,15 @@ impl ThreadManager {
             .state
             .source_for_spawn(session_source, source_thread_id)
             .await;
+        // Keep the parent's request prefix while the side chat selects its own
+        // effort through a configuration update, including on its first turn.
+        if options.thread_source.as_ref().map(ThreadSource::as_str)
+            == Some(ThreadSource::TUI_SIDE_CHAT)
+            && let Some(parent) = &source
+            && let Some(pin) = parent.session.active_reasoning_effort_pin().await
+        {
+            options.thread_extension_init.insert(pin);
+        }
         let instructions = self
             .state
             .instructions_for_spawn(
@@ -2140,15 +2220,21 @@ impl ThreadManager {
                 &options.config,
             )
             .await;
-        let interrupted_marker = InterruptedTurnHistoryMarker::from_config_and_version(
-            &options.config,
-            multi_agent_version,
-        );
-        options.initial_history = fork_history_from_snapshot(snapshot, history, interrupted_marker);
-        if options
+        let inherits_session = options
             .thread_extension_init
             .get::<InheritedSessionId>()
-            .is_some()
+            .is_some();
+        // Like native agent forks, close the copied turn without telling the child it was interrupted.
+        let interrupted_marker = if inherits_session && multi_agent_version.uses_v2_runtime() {
+            InterruptedTurnHistoryMarker::Disabled
+        } else {
+            InterruptedTurnHistoryMarker::from_config_and_version(
+                &options.config,
+                multi_agent_version,
+            )
+        };
+        options.initial_history = fork_history_from_snapshot(snapshot, history, interrupted_marker);
+        if inherits_session
             && let ForkPersistence::Referenced {
                 inherited_item_count,
                 ..
@@ -2805,7 +2891,6 @@ impl ThreadManagerState {
         let StartThreadOptions {
             inherited_multi_agent_version,
             mut config,
-            prevent_daybreak_program_propagation_enrollment,
             request_country,
             prompt_cache_key,
             thread_instructions_provider,
@@ -2830,9 +2915,6 @@ impl ThreadManagerState {
             mut reserved_thread_id,
             disabled_plugin_ids,
         } = options;
-        if prevent_daybreak_program_propagation_enrollment {
-            thread_extension_init.insert(crate::agent::helper_daybreak::PreventRootEnrollment);
-        }
         if resume_preparation.is_some()
             && (config.ephemeral || !matches!(&initial_history, InitialHistory::Resumed(_)))
         {
@@ -2859,9 +2941,7 @@ impl ThreadManagerState {
             }
             // On resume, limit the parent's environments to those granted to the child.
             if let Some(snapshot) = &mut inherited_environments {
-                snapshot
-                    .environments
-                    .retain(|env| limit.contains(&env.selection().environment_id));
+                snapshot.retain_ids(&limit);
             }
             config.spawn_environment_ids = Some(limit);
         }
@@ -2993,7 +3073,7 @@ impl ThreadManagerState {
         let supplied_thread_instructions =
             thread_extension_init.remove::<InheritedThreadInstructions>();
         let supplied_exec_policy = thread_extension_init.remove::<InheritedExecPolicy>();
-        if isolation == SessionIsolation::Isolated
+        if isolation != SessionIsolation::Inherit
             && (supplied_exec_policy.is_some() || supplied_thread_instructions.is_some())
         {
             return Err(CodexErr::InvalidRequest(
@@ -3041,7 +3121,7 @@ impl ThreadManagerState {
         }
         let mut instructions = match inherited_instructions {
             Some(instructions) => instructions,
-            None if isolation == SessionIsolation::Isolated => SessionInstructions::default(),
+            None if isolation != SessionIsolation::Inherit => SessionInstructions::default(),
             None => {
                 let source = self
                     .source_for_spawn(&session_source, parent_thread_id.or(forked_from_thread_id))
@@ -3063,7 +3143,9 @@ impl ThreadManagerState {
             config.startup_warnings.extend(supplied.warnings);
         }
         let (exec_policy, multi_agent_version) = match isolation {
-            SessionIsolation::Isolated => (None, Some(MultiAgentVersion::Disabled)),
+            SessionIsolation::Isolated | SessionIsolation::Explicit => {
+                (None, Some(MultiAgentVersion::Disabled))
+            }
             SessionIsolation::Inherit if inherited_multi_agent_version.is_some() => {
                 (inherited_exec_policy, inherited_multi_agent_version)
             }
@@ -3106,7 +3188,7 @@ impl ThreadManagerState {
             originator,
             attachment_source,
         };
-        let (extensions, mcp_manager) = if isolation == SessionIsolation::Isolated {
+        let (extensions, mcp_manager) = if isolation != SessionIsolation::Inherit {
             let extensions = thread_extension_init
                 .get::<codex_extension_api::IsolatedSessionExtensions<Config>>()
                 .map(|extensions| Arc::clone(&extensions.0))
@@ -3332,7 +3414,9 @@ impl ThreadManagerState {
             inherited_multi_agent_version: startup_context.multi_agent_version,
             git_enrichment_policy: if matches!(
                 &tracked_session_source,
-                SessionSource::Internal(InternalSessionSource::Guardian)
+                SessionSource::Internal(
+                    InternalSessionSource::Guardian | InternalSessionSource::MemoryConsolidation
+                )
             ) {
                 GitEnrichmentPolicy::Skip
             } else {
@@ -3491,6 +3575,13 @@ impl ThreadManagerState {
                     break policy_changed.to_owned();
                 }
                 mcp_ema_cancellation.publish();
+                // Reload revokes pending snapshots before listing registered threads.
+                if session.isolation == SessionIsolation::Explicit
+                    && mcp_ema_cancellation.is_cancelled()
+                {
+                    break "Session policy changed during startup; retry starting the thread"
+                        .to_owned();
+                }
                 let thread = Arc::new(CodexThread::new(
                     Arc::clone(&session),
                     io,

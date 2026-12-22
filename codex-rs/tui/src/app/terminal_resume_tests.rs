@@ -50,6 +50,7 @@ fn confirmed_session(cwd: &Path) -> ThreadSessionState {
     chat.runtime_workspace_roots
         .push(PathUri::from_host_native_path(cwd.join("optional")).unwrap());
     chat.confirmed_permissions = Some(Arc::new(crate::session_state::ConfirmedPermissions {
+        block_directory_fork: false,
         profile: chat.permission_profile.clone(),
         active: chat.active_permission_profile.clone(),
         policy: chat.approval_policy,
@@ -174,6 +175,15 @@ async fn background_side_grants_withdraw_and_recheck_the_parent_record() -> colo
             .clone_from(server);
         store.lock().await.session = Some(side.clone());
         let mut output = Vec::new();
+        if local == &read && server == &read {
+            for thread in [id, child] {
+                let channel = app.ensure_thread_channel(thread).store.clone();
+                channel.lock().await.set_active_turn_id("running".into());
+                reporter.update_from_app(&app, &mut output).await;
+                assert_eq!(reporter.check_save().await, None);
+                channel.lock().await.clear_active_turn_id();
+            }
+        }
         reporter.update_from_app(&app, &mut output).await;
         reporter.check_save().await.unwrap();
         reporter.update_from_app(&app, &mut output).await;

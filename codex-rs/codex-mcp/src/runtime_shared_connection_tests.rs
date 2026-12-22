@@ -4,6 +4,7 @@ use crate::connection_pool::ConnectionSharing;
 use crate::connection_pool::ConnectionSlot;
 use crate::connection_pool::McpConnectionPool;
 use crate::connection_pool::tests as fixture;
+use codex_rmcp_client::ToolCallTimeout;
 use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use std::sync::atomic::AtomicUsize;
@@ -66,6 +67,7 @@ async fn forced_refresh_replaces_pending_connection_without_interrupting_other_c
     let config = Arc::new(crate::mcp::tests::test_mcp_config(std::env::temp_dir()));
     let runtime = McpRuntime::empty(/*prefix_mcp_tool_names*/ true);
     runtime.current.store(Arc::new(PublishedMcpRuntime {
+        startup_input: None,
         connections: Arc::clone(&connections),
         config: Some(Arc::clone(&config)),
         auth: None,
@@ -130,7 +132,7 @@ async fn forced_refresh_replaces_pending_connection_without_interrupting_other_c
             "test".to_string(),
             /*arguments*/ None,
             |_| Ok(None),
-            /*timeout*/ None,
+            ToolCallTimeout::Overall(None),
             || Ok(()),
         )
         .await
@@ -165,7 +167,7 @@ async fn forced_refresh_replaces_pending_connection_without_interrupting_other_c
             "test".to_string(),
             /*arguments*/ None,
             |_| Ok(None),
-            /*timeout*/ None,
+            ToolCallTimeout::Overall(None),
             || Ok(()),
         )
         .await

@@ -1,8 +1,10 @@
 use super::*;
 use crate::model_catalog::ModelCatalog;
+use codex_app_server_protocol::ExperimentalFeatureState;
 use codex_config::ConfigPathContext;
 use codex_core::config::permission_profile_catalog;
 use codex_hooks::HookListEntryHandler;
+use codex_protocol::protocol::HookTrustStatus;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
@@ -69,10 +71,49 @@ fn skills_to_info(
         .collect()
 }
 
-fn hooks_to_info(hooks: &[codex_hooks::HookListEntry]) -> Vec<HookMetadata> {
+async fn hooks_list_entry(
+    cwd: PathBuf,
+    plugins: Option<Arc<PluginsManager>>,
+    list: impl FnOnce() -> codex_hooks::HookListOutcome + Send + 'static,
+) -> Result<codex_app_server_protocol::HooksListEntry, JSONRPCErrorError> {
+    tokio::task::spawn_blocking(move || {
+        let hooks = list();
+        codex_app_server_protocol::HooksListEntry {
+            cwd,
+            hooks: hooks_to_info(&hooks.hooks, plugins.as_deref()),
+            warnings: hooks.warnings,
+            errors: Vec::new(),
+        }
+    })
+    .await
+    .map_err(|err| internal_error(format!("hook discovery task failed: {err}")))
+}
+
+fn hooks_to_info(
+    hooks: &[codex_hooks::HookListEntry],
+    plugins: Option<&PluginsManager>,
+) -> Vec<HookMetadata> {
+    let mut pending = HashMap::new();
     hooks
         .iter()
         .filter(|hook| !hook.builtin)
+        .filter(|hook| {
+            let (Some(plugins), Some(key)) = (plugins, hook.plugin_id.as_deref()) else {
+                return true;
+            };
+            if !matches!(
+                hook.trust_status,
+                HookTrustStatus::Untrusted | HookTrustStatus::Modified
+            ) {
+                return true;
+            }
+            // Defer review only for the release awaiting automatic verification.
+            !pending
+                .entry(key)
+                .or_insert_with(|| plugins.pending_hook_trust_root(key))
+                .as_ref()
+                .is_some_and(|root| hook.source_path.as_path().starts_with(root.as_path()))
+        })
         .map(|hook| {
             let handler = match &hook.handler {
                 HookListEntryHandler::Command { command, r#async } => {
@@ -380,6 +421,8 @@ impl CatalogRequestProcessor {
             cursor,
             limit,
             thread_id,
+            names,
+            compact,
         } = params;
         let config = match thread_id.as_deref() {
             Some(thread_id) => {
@@ -401,8 +444,11 @@ impl CatalogRequestProcessor {
             }
             None => self.load_latest_config(/*fallback_cwd*/ None).await?,
         };
+        let policy = config.features.feature_policy();
         let data = FEATURES
             .iter()
+            .filter(|spec| policy.allows_audience(spec.audience))
+            .filter(|spec| names.as_ref().is_none_or(|names| names.contains(spec.key)))
             .map(|spec| {
                 let (stage, display_name, description, announcement) = match spec.stage {
                     Stage::Experimental {
@@ -441,12 +487,6 @@ impl CatalogRequestProcessor {
             .collect::<Vec<_>>();
 
         let total = data.len();
-        if total == 0 {
-            return Ok(ExperimentalFeatureListResponse {
-                data: Vec::new(),
-                next_cursor: None,
-            });
-        }
 
         // Clamp to 1 so limit=0 cannot return a non-advancing page.
         let effective_limit = limit.unwrap_or(total as u32).max(1) as usize;
@@ -466,14 +506,32 @@ impl CatalogRequestProcessor {
         }
 
         let end = start.saturating_add(effective_limit).min(total);
-        let data = data[start..end].to_vec();
-        let next_cursor = if end < total {
-            Some(end.to_string())
+        let page = data.into_iter().skip(start).take(effective_limit);
+        let (data, states) = if compact.unwrap_or_default() {
+            let states = page.map(|feature| {
+                if feature.display_name.is_some()
+                    || feature.description.is_some()
+                    || feature.announcement.is_some()
+                {
+                    ExperimentalFeatureState::Full(feature)
+                } else {
+                    ExperimentalFeatureState::State(
+                        feature.name,
+                        feature.stage,
+                        feature.enabled,
+                        feature.default_enabled,
+                    )
+                }
+            });
+            (Vec::new(), states.collect())
         } else {
-            None
+            (page.collect(), Vec::new())
         };
-
-        Ok(ExperimentalFeatureListResponse { data, next_cursor })
+        Ok(ExperimentalFeatureListResponse {
+            data,
+            states,
+            next_cursor: (end < total).then(|| end.to_string()),
+        })
     }
 
     async fn permission_profile_list_response(
@@ -672,15 +730,10 @@ impl CatalogRequestProcessor {
                 .await
                 .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
             let cwd = thread.config_snapshot().await.cwd().to_path_buf();
-            let hooks = thread.list_hooks();
-            return Ok(HooksListResponse {
-                data: vec![codex_app_server_protocol::HooksListEntry {
-                    cwd,
-                    hooks: hooks_to_info(&hooks.hooks),
-                    warnings: hooks.warnings,
-                    errors: Vec::new(),
-                }],
-            });
+            // The live thread must expose even pending hooks that can block a prompt.
+            let entry =
+                hooks_list_entry(cwd, /*plugins*/ None, move || thread.list_hooks()).await?;
+            return Ok(HooksListResponse { data: vec![entry] });
         }
 
         let cwds = if cwds.is_empty() {
@@ -735,15 +788,12 @@ impl CatalogRequestProcessor {
                 plugin_hook_load_warnings: plugin_hooks.hook_load_warnings,
                 ..Default::default()
             };
-            let hooks = tokio::task::spawn_blocking(move || codex_hooks::list_hooks(hooks_config))
-                .await
-                .map_err(|err| internal_error(format!("hook discovery task failed: {err}")))?;
-            data.push(codex_app_server_protocol::HooksListEntry {
-                cwd,
-                hooks: hooks_to_info(&hooks.hooks),
-                warnings: hooks.warnings,
-                errors: Vec::new(),
-            });
+            data.push(
+                hooks_list_entry(cwd, Some(Arc::clone(&plugins_manager)), move || {
+                    codex_hooks::list_hooks(hooks_config)
+                })
+                .await?,
+            );
         }
         Ok(HooksListResponse { data })
     }

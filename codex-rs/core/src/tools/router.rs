@@ -11,6 +11,7 @@ use crate::tools::context::ToolPayload;
 #[cfg(test)]
 use crate::tools::handlers::ToolSearchHandlerCache;
 use crate::tools::handlers::list_agent_models::LIST_AGENT_MODELS_TOOL_NAME;
+use crate::tools::handlers::mcp_resource_spec::mcp_resource_tool_namespace;
 use crate::tools::handlers::request_tool_namespace;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::registry::NativeReview;
@@ -35,6 +36,7 @@ use codex_tools::DiscoverableTool;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -56,7 +58,7 @@ pub struct ToolCall {
     pub call_id: ToolCallId,
     pub payload: ToolPayload,
     pub encrypted_function_args: Option<Vec<String>>,
-    /// Original function call, retained only for tools that opt into native review.
+    /// Original function call, retained for native review or MCP tools with encrypted arguments.
     pub native_call: Option<Arc<ResponseItem>>,
 }
 
@@ -300,32 +302,36 @@ impl ToolRouter {
     #[instrument(level = "trace", skip_all, err)]
     pub fn build_tool_call(
         &self,
-        mut item: ResponseItem,
+        item: &ResponseItem,
     ) -> Result<Option<ToolCall>, FunctionCallError> {
         match item {
             ResponseItem::FunctionCall {
-                ref name,
-                ref namespace,
-                ref mut arguments,
-                ref mut call_id,
-                ref mut encrypted_function_args,
+                name,
+                namespace,
+                arguments,
+                call_id,
+                encrypted_function_args,
                 ..
             } => {
-                let mut tool_name =
-                    ToolName::new(namespace.clone(), name.clone()).with_default_namespace();
-                // Older conversations can still reference the default namespace.
-                if tool_name.is_default_namespace()
-                    && let Some(namespace) = request_tool_namespace(name)
+                let mut tool_name = ToolName::new(namespace.clone(), name).with_default_namespace();
+                // A previous model step may have used another namespace for this tool.
+                let alternate = if tool_name.is_default_namespace() {
+                    request_tool_namespace(name)
+                        .or_else(|| mcp_resource_tool_namespace(name))
+                        .map(|namespace| ToolName::namespaced(namespace, name))
+                } else {
+                    mcp_resource_tool_namespace(name)
+                        .filter(|namespace| tool_name.namespace.as_deref() == Some(*namespace))
+                        .map(|_| ToolName::plain(name).with_default_namespace())
+                };
+                if let Some(alternate) = alternate
                     && self.registry.registered_tool(&tool_name).is_none()
-                {
-                    let current = ToolName::namespaced(namespace, name);
-                    if self
+                    && self
                         .registry
-                        .registered_tool(&current)
+                        .registered_tool(&alternate)
                         .is_some_and(|tool| tool.is_trusted)
-                    {
-                        tool_name = current;
-                    }
+                {
+                    tool_name = alternate;
                 }
                 let retain_native_call =
                     self.registry
@@ -336,25 +342,14 @@ impl ToolRouter {
                                     codex_tools::has_encrypted_arguments(&info.tool.input_schema)
                                 })
                         });
-                let (arguments, encrypted_function_args, call_id) = if retain_native_call {
-                    (
-                        arguments.clone(),
-                        encrypted_function_args.clone(),
-                        call_id.clone(),
-                    )
-                } else {
-                    (
-                        std::mem::take(arguments),
-                        encrypted_function_args.take(),
-                        std::mem::take(call_id),
-                    )
-                };
                 Ok(Some(ToolCall {
                     tool_name,
-                    call_id: call_id.into(),
-                    payload: ToolPayload::Function { arguments },
-                    encrypted_function_args,
-                    native_call: retain_native_call.then(|| Arc::new(item)),
+                    call_id: call_id.as_str().into(),
+                    payload: ToolPayload::Function {
+                        arguments: arguments.clone(),
+                    },
+                    encrypted_function_args: encrypted_function_args.clone(),
+                    native_call: retain_native_call.then(|| Arc::new(item.clone())),
                 }))
             }
             ResponseItem::ToolSearchCall {
@@ -363,15 +358,14 @@ impl ToolRouter {
                 arguments,
                 ..
             } if execution == "client" => {
-                let arguments: SearchToolCallParams =
-                    serde_json::from_value(arguments).map_err(|err| {
-                        FunctionCallError::RespondToModel(format!(
-                            "failed to parse tool_search arguments: {err}"
-                        ))
-                    })?;
+                let arguments = SearchToolCallParams::deserialize(arguments).map_err(|err| {
+                    FunctionCallError::RespondToModel(format!(
+                        "failed to parse tool_search arguments: {err}"
+                    ))
+                })?;
                 Ok(Some(ToolCall {
                     tool_name: ToolName::plain("tool_search"),
-                    call_id: call_id.into(),
+                    call_id: call_id.as_str().into(),
                     payload: ToolPayload::ToolSearch { arguments },
                     encrypted_function_args: None,
                     native_call: None,
@@ -385,9 +379,11 @@ impl ToolRouter {
                 call_id,
                 ..
             } => Ok(Some(ToolCall {
-                tool_name: ToolName::new(namespace, name).with_default_namespace(),
-                call_id: call_id.into(),
-                payload: ToolPayload::Custom { input },
+                tool_name: ToolName::new(namespace.clone(), name).with_default_namespace(),
+                call_id: call_id.as_str().into(),
+                payload: ToolPayload::Custom {
+                    input: input.clone(),
+                },
                 encrypted_function_args: None,
                 native_call: None,
             })),
@@ -486,11 +482,8 @@ impl ToolRouter {
                         .is_some_and(|tool| is_native_agent_tool(tool, &step_context.turn))
             })
             .cloned();
-        // Keep the legacy ToolInvocation.turn field tied to the same request state until handlers migrate.
-        let turn = Arc::clone(&step_context.turn);
         let invocation = ToolInvocation {
             session,
-            turn,
             step_context,
             cancellation_token,
             tracker,

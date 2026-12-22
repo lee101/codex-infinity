@@ -1,6 +1,5 @@
 #[cfg(target_os = "linux")]
 mod bwrap;
-mod denial;
 pub mod linux;
 mod linux_pid_namespace;
 #[cfg(unix)]
@@ -17,6 +16,8 @@ mod windows;
 mod windows_mxc;
 
 #[cfg(target_os = "linux")]
+pub use bwrap::ExecutableCandidate;
+#[cfg(target_os = "linux")]
 pub use bwrap::find_executable_in_search_paths;
 #[cfg(target_os = "linux")]
 pub use bwrap::find_pre_sandbox_executable_in_path;
@@ -29,8 +30,6 @@ pub use codex_mxc_sandbox::is_available as windows_mxc_available;
 pub use codex_mxc_sandbox::run_main as run_windows_mxc_main;
 pub use codex_protocol::permissions::compatibility_sandbox_policy_for_permission_profile;
 pub use codex_windows_sandbox::WindowsSandboxProxySettingsMode;
-pub use denial::is_likely_executor_managed_sandbox_denied;
-pub use denial::is_likely_sandbox_denied;
 pub use linux_pid_namespace::LinuxSandboxPidNamespace;
 pub use manager::SandboxCommand;
 pub use manager::SandboxExecRequest;
@@ -53,20 +52,12 @@ pub use spawn::SpawnOptions;
 pub use spawn::SpawnRequest;
 pub use spawn::WindowsSandboxSpawnRequest;
 pub use spawn::spawn_process;
-pub use violation::FileSystemSandboxViolation;
-pub use violation::FileSystemSandboxViolationReason;
-pub use violation::NetworkSandboxViolation;
-pub use violation::SandboxViolationBackend;
-pub use violation::SandboxViolationEvent;
-pub use violation::record_filesystem_sandbox_violation;
+pub use violation::SandboxDenial;
+pub use violation::is_likely_executor_managed_sandbox_denied;
 pub use violation::record_network_sandbox_violation;
-pub use violation::record_sandbox_violation;
 pub use windows::WindowsSandboxFilesystemOverrides;
 pub use windows::executor_managed_proxy_routing;
 pub use windows::managed_proxy_routing_for_windows_sandbox;
-pub use windows::permission_profile_supports_windows_restricted_token_sandbox;
-pub use windows::resolve_windows_elevated_filesystem_overrides;
-pub use windows::resolve_windows_restricted_token_filesystem_overrides;
 pub use windows::windows_sandbox_uses_elevated_backend;
 
 use codex_protocol::error::CodexErr;

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::thread_events::ThreadEventAttachment;
+use crate::reactive::Task;
 use crate::session_state::ConfirmedPermissions;
 use crate::session_state::ThreadSessionState;
 use base64::Engine;
@@ -16,7 +17,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::PermissionProfile;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
-use futures::future::BoxFuture;
 use sha2::Digest as _;
 use sha2::Sha256;
 
@@ -125,7 +125,7 @@ pub(crate) struct Reporter {
     path: Option<PathBuf>,
     grants: Vec<WriteAccess>,
     watching: bool,
-    probe: Option<BoxFuture<'static, bool>>,
+    probe: Option<Task<bool>>,
     eligible: bool,
     reported: Option<(ThreadId, PathUri)>,
     invalidated: bool,
@@ -154,7 +154,8 @@ impl Reporter {
 
     pub(super) async fn update_from_app(&mut self, app: &super::App, writer: &mut impl Write) {
         let mut grants = Vec::new();
-        let parent = app.terminal_resume_candidate().await.and_then(|parent| {
+        let candidate = app.terminal_resume_candidate().await;
+        let parent = candidate.and_then(|(parent, mut running)| {
             grants.push(WriteAccess::for_session(&parent)?);
             // A side chat can have wider write access than its parent.
             for id in app.threads.side_threads.keys() {
@@ -163,7 +164,14 @@ impl Reporter {
                     return None;
                 }
                 let store = channel.store.try_lock().ok()?;
+                running |= store.active_turn_id().is_some();
                 grants.push(WriteAccess::for_session(store.session.as_ref()?)?);
+            }
+            // A running turn can still write to roots removed from the next turn.
+            // Only keep an existing registration with unchanged grants.
+            let registered = self.reported.as_ref().map(|(id, _)| *id);
+            if running && (self.grants != grants || registered != Some(parent.thread_id)) {
+                return None;
             }
             Some(parent)
         });
@@ -193,7 +201,7 @@ impl Reporter {
             self.probe = self.path.clone().map(|path| {
                 let executable = self.launch.executable.clone();
                 let grants = self.grants.clone();
-                Box::pin(async move {
+                Task::spawn(async move {
                     // A blank composer needs just one check. Once the first
                     // turn or rename arrives the writer may still be flushing.
                     let mut delay = Duration::from_millis(100);
@@ -216,7 +224,7 @@ impl Reporter {
                         tokio::time::sleep(delay).await;
                         delay = (delay * 2).min(Duration::from_secs(30));
                     }
-                }) as BoxFuture<'static, bool>
+                })
             });
         }
         let desired = session
@@ -226,8 +234,7 @@ impl Reporter {
     }
 
     pub(super) async fn check_save(&mut self) -> Option<()> {
-        self.eligible = self.probe.as_mut()?.await;
-        self.probe = None;
+        self.eligible = Task::take(&mut self.probe).await?;
         Some(())
     }
 

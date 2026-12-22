@@ -531,6 +531,7 @@ enum MailDelivery {
 #[test_case(true, None, None, false, MailDelivery::Native; "reloaded_unknown")]
 #[test_case(false, Some("automation"), Some("original-parent"), true, MailDelivery::Native; "settings_while_asleep")]
 #[test_case(false, Some("automation"), None, false, MailDelivery::Injected; "injected_live_root")]
+#[test_case(false, Some("automation"), None, false, MailDelivery::Persisted; "persisted_live_root")]
 #[test_case(false, Some("automation"), None, false, MailDelivery::HostedInjected; "hosted_injected_live_root")]
 #[test_case(false, Some("automation"), None, false, MailDelivery::HostedIdle; "hosted_injected_idle_root")]
 #[test_case(true, Some("automation"), Some("original-parent"), false, MailDelivery::Injected; "injected_reloaded_root")]
@@ -565,6 +566,7 @@ async fn queue_only_agent_mail_wakes_root_with_previous_turn_context(
         delivery,
         MailDelivery::HostedInjected | MailDelivery::HostedIdle
     );
+    let persisted = hosted || matches!(delivery, MailDelivery::Persisted);
     if hosted {
         extensions.thread_lifecycle_contributor(Arc::new(super::agent_control::HostRuntime));
     }
@@ -573,6 +575,7 @@ async fn queue_only_agent_mail_wakes_root_with_previous_turn_context(
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
             if !matches!(delivery, MailDelivery::Native) {
+                config.model_provider.include_internal_metadata = persisted;
                 config.multi_agent_v2.disable_native_tools = hosted;
                 config
                     .features
@@ -661,14 +664,14 @@ async fn queue_only_agent_mail_wakes_root_with_previous_turn_context(
     wait_for_turn_complete(&test.codex).await;
 
     let captured = requests.requests();
-    assert_eq!(
-        captured
-            .last()
-            .expect("wake request")
-            .inputs_of_type("agent_message")
-            .len(),
-        1
-    );
+    let wake = captured.last().expect("wake request");
+    assert_eq!(wake.inputs_of_type("agent_message").len(), 1);
+    if persisted {
+        responses::assert_predecessors(&captured[0].body_json(), Some(&[]))?;
+        let metadata = responses::canonical_turn_metadata(&wake.body_json())?;
+        assert!(metadata["sampling_request_id"].is_string());
+        assert!(metadata.get("predecessor_response_ids").is_none());
+    }
     let metadata = captured
         .iter()
         .skip(1)
@@ -1567,6 +1570,75 @@ async fn queued_inter_agent_mail_does_not_restart_after_final_answer(final_answe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mail_during_final_answer_wakes_root_on_next_turn() -> anyhow::Result<()> {
+    let (finish, gate) = oneshot::channel();
+    let mut answer = responses::ev_assistant_message("answer", "Delegated.");
+    answer["item"]["phase"] = json!("final_answer");
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![
+            chunk(ev_response_created("first")),
+            chunk(ev_message_item_added("answer", "")),
+            gated_chunk(gate, vec![answer, ev_completed("first")]),
+        ],
+        response_completed_chunks("wake"),
+    ])
+    .await;
+    let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
+    extensions.thread_lifecycle_contributor(Arc::new(super::agent_control::HostRuntime));
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            config.multi_agent_v2.disable_native_tools = true;
+            for feature in [
+                Feature::MultiAgentV2,
+                Feature::WakeOnAgentMessages,
+                Feature::DeferMailboxPreemption,
+            ] {
+                config.features.enable(feature).expect("enable hosted wake");
+            }
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+
+    let codex = &test.codex;
+    submit_user_input(codex, "Delegate the work.").await;
+    wait_for_event(
+        codex,
+        |event| matches!(event, EventMsg::ItemStarted(item) if item.item.id() == "answer"),
+    )
+    .await;
+    let reply = InterAgentCommunication::new(
+        AgentPath::root().join("worker").expect("worker path"),
+        AgentPath::root(),
+        Vec::new(),
+        "Worker finished".to_string(),
+        /*trigger_turn*/ false,
+    )
+    .to_model_input_item();
+    codex.inject_response_items(vec![reply.clone()]).await?;
+    finish.send(()).expect("finish the final answer");
+
+    wait_for_successful_turn(codex).await;
+    wait_for_successful_turn(codex).await;
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 2);
+    let wake: Value = from_slice(&requests[1])?;
+    let mail = wake["input"]
+        .as_array()
+        .expect("wake input")
+        .iter()
+        .filter(|item| item["type"] == "agent_message")
+        .collect::<Vec<_>>();
+    let mail = responses::strip_metadata_from_json(json!(mail));
+    assert_eq!(
+        responses::strip_response_item_ids_from_json(mail),
+        json!([reply])
+    );
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn injected_response_item_reopens_turn_after_final_answer() {
     const INITIAL_PROMPT: &str = "first prompt";
     const INJECTED_CONTEXT: &str = "late injected context";
@@ -1673,15 +1745,17 @@ async fn steer_interrupts_and_drains_websocket(
     core_test_support::skip_if_no_network!(Ok(()));
 
     const CALL_ID: &str = "stale-write";
+    const FIRST_RESPONSE: &str = "resp_11111111111111111111111111111111";
     const FILE_NAME: &str = "stale-write.txt";
     let mut write = responses::ev_apply_patch_custom_tool_call(
         CALL_ID,
         &format!("*** Begin Patch\n*** Add File: {FILE_NAME}\n+stale\n*** End Patch"),
     );
     write["item"]["id"] = json!("stale-write-item");
-    let mut interrupted = ev_completed_with_tokens("resp-interrupted", /*total_tokens*/ 42);
+    let mut interrupted = ev_completed_with_tokens(FIRST_RESPONSE, /*total_tokens*/ 42);
     interrupted["response"]["usage"]["codex_rollout_budget_units"] = json!(17);
-    if acknowledgement == Some("response.interrupt.accepted") {
+    let was_interrupted = acknowledgement == Some("response.interrupt.accepted");
+    if was_interrupted {
         interrupted["type"] = json!("response.incomplete");
         interrupted["response"]["status"] = json!("incomplete");
         interrupted["response"]["incomplete_details"] = json!({"reason": "interrupted"});
@@ -1689,10 +1763,10 @@ async fn steer_interrupts_and_drains_websocket(
     let server = responses::start_websocket_server(vec![vec![
         vec![ev_response_created("warm-1"), ev_completed("warm-1")],
         vec![
-            ev_response_created("resp-interrupted"),
+            ev_response_created(FIRST_RESPONSE),
             write,
             ev_reasoning_item_added("reason-1", &["thinking"]),
-            json!({"type":"response.metadata", "response_id":"resp-interrupted",
+            json!({"type":"response.metadata", "response_id":FIRST_RESPONSE,
                 "metadata":{"type":"safety_buffering","use_cases":["cyber"],"reasons":["policy-check"]}}),
         ],
         // Finish the active response only after receiving response.interrupt.
@@ -1700,14 +1774,14 @@ async fn steer_interrupts_and_drains_websocket(
             acknowledgement.map(|kind| {
                 json!({
                     "type": kind,
-                    "response_id": "resp-interrupted",
+                    "response_id": FIRST_RESPONSE,
                     "sequence_number": 3,
                 })
             }),
             Some(if discard_partial {
                 json!({
                     "type": "response.output_item.interrupted",
-                    "response_id": "resp-interrupted",
+                    "response_id": FIRST_RESPONSE,
                     "item_id": "reason-1",
                     "output_index": 1,
                     "sequence_number": 4,
@@ -1736,6 +1810,7 @@ async fn steer_interrupts_and_drains_websocket(
             model_info.use_responses_lite = true;
         })
         .with_config(|config| {
+            config.model_provider.include_internal_metadata = true;
             config.response_process_mode = ResponseProcessMode::AfterCompleteResponse;
             config.workspace_roots = vec![config.cwd.clone()];
             config
@@ -1778,10 +1853,11 @@ async fn steer_interrupts_and_drains_websocket(
     .body_json();
     assert_eq!(
         server.single_connection()[2].body_json(),
-        json!({"type": "response.interrupt", "response_id": "resp-interrupted", "mode": "discard_partial_items"}),
+        json!({"type": "response.interrupt", "response_id": FIRST_RESPONSE, "mode": "discard_partial_items"}),
     );
     // Incremental continuation is only possible when the drained output made it into history.
-    assert_eq!(follow_up["previous_response_id"], "resp-interrupted");
+    assert_eq!(follow_up["previous_response_id"], FIRST_RESPONSE);
+    responses::assert_predecessors(&follow_up, Some(&[FIRST_RESPONSE]))?;
     let prompts = message_input_texts(&follow_up, "user")
         .into_iter()
         .filter(|text| text == "first prompt" || text == "second prompt")

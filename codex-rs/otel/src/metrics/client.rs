@@ -1,3 +1,7 @@
+mod histograms;
+
+use self::histograms::HistogramExporter;
+use self::histograms::VersionedHistogram;
 use super::ActiveMetrics;
 use crate::config::OtelExporter;
 use crate::config::OtelHttpProtocol;
@@ -23,7 +27,6 @@ use codex_utils_string::sanitize_metric_tag_value;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 use opentelemetry::metrics::Gauge;
-use opentelemetry::metrics::Histogram;
 use opentelemetry::metrics::Meter;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_otlp::Compression;
@@ -46,6 +49,7 @@ use opentelemetry_sdk::metrics::Pipeline;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::Temporality;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::metrics::reader::MetricReader;
 use opentelemetry_semantic_conventions as semconv;
 use std::collections::BTreeMap;
@@ -137,10 +141,11 @@ pub(super) struct MetricsClientInner {
     pub(super) network_policy: codex_http_client::NetworkPolicy,
     meter_provider: SdkMeterProvider,
     meter: Meter,
+    v2_meter: Option<Meter>,
     counters: Mutex<HashMap<InstrumentKey, Counter<u64>>>,
     gauges: Mutex<HashMap<InstrumentKey, Gauge<i64>>>,
-    histograms: Mutex<HashMap<String, Histogram<f64>>>,
-    duration_histograms: Mutex<HashMap<InstrumentKey, Histogram<f64>>>,
+    histograms: Mutex<HashMap<String, VersionedHistogram>>,
+    duration_histograms: Mutex<HashMap<InstrumentKey, VersionedHistogram>>,
     runtime_reader: Option<Arc<ManualReader>>,
     pub(super) statsig_settings: Option<StatsigMetricsSettings>,
     statsig_disabled_metrics: &'static [&'static str],
@@ -208,10 +213,11 @@ impl MetricsClientInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let histogram = histograms.entry(name.to_string()).or_insert_with(|| {
             let builder = self.meter.f64_histogram(name.to_string());
-            match boundaries {
-                Some(boundaries) => builder.with_boundaries(boundaries.to_vec()).build(),
-                None => builder.build(),
-            }
+            let builder = match boundaries {
+                Some(boundaries) => builder.with_boundaries(boundaries.to_vec()),
+                None => builder,
+            };
+            VersionedHistogram::new(builder, self.v2_meter.as_ref())
         });
         histogram.record(value as f64, &attributes);
         Ok(())
@@ -300,12 +306,13 @@ impl MetricsClientInner {
             description: Some(description.to_string()),
         };
         let histogram = histograms.entry(key).or_insert_with(|| {
-            self.meter
+            let builder = self
+                .meter
                 .f64_histogram(name.to_string())
                 .with_unit(unit)
                 .with_description(description.to_string())
-                .with_boundaries(boundaries.to_vec())
-                .build()
+                .with_boundaries(boundaries.to_vec());
+            VersionedHistogram::new(builder, self.v2_meter.as_ref())
         });
         histogram.record(value, &attributes);
         Ok(())
@@ -335,13 +342,11 @@ impl MetricsClientInner {
 
     fn shutdown(&self) -> Result<()> {
         debug!("flushing OTEL metrics");
-        self.meter_provider
-            .force_flush()
-            .map_err(|source| MetricsError::ProviderShutdown { source })?;
-        self.meter_provider
-            .shutdown()
-            .map_err(|source| MetricsError::ProviderShutdown { source })?;
-        Ok(())
+        let flush = self.meter_provider.force_flush();
+        // Always stop both readers, even when the original export failed.
+        flush
+            .and(self.meter_provider.shutdown())
+            .map_err(|source| MetricsError::ProviderShutdown { source })
     }
 }
 
@@ -372,9 +377,15 @@ impl MetricsClient {
             runtime_reader,
             statsig_settings,
             default_tags,
+            resource_attributes: configured_resource_attributes,
         } = config;
 
         validate_tags(&default_tags)?;
+        crate::validate_resource_attributes(&configured_resource_attributes).map_err(|err| {
+            MetricsError::InvalidConfig {
+                message: err.to_string(),
+            }
+        })?;
 
         let statsig_disabled_metrics = if statsig_settings.is_some() {
             super::config::STATSIG_DISABLED_METRICS
@@ -388,6 +399,15 @@ impl MetricsClient {
         ));
         resource_attributes.push(KeyValue::new(ENV_ATTRIBUTE, environment));
         resource_attributes.extend(os_resource_attributes());
+        if !matches!(
+            exporter,
+            MetricsExporter::Otlp(OtelExporter::Statsig | OtelExporter::None)
+        ) {
+            resource_attributes = crate::resource_attributes::merge_resource_attributes(
+                resource_attributes,
+                &configured_resource_attributes,
+            );
+        }
 
         let resource = Resource::builder()
             .with_service_name(service_name)
@@ -402,10 +422,11 @@ impl MetricsClient {
             )
         });
 
-        let (meter_provider, meter) = match exporter {
-            MetricsExporter::InMemory(exporter) => {
-                build_provider(resource, exporter, export_interval, runtime_reader.clone())
-            }
+        let (meter_provider, v2_meter) = match exporter {
+            MetricsExporter::InMemory(exporter) => (
+                build_provider(resource, exporter, export_interval, runtime_reader.clone()),
+                None,
+            ),
             MetricsExporter::Otlp(exporter) => {
                 let temporality = otlp_metrics_temporality(
                     &exporter,
@@ -413,16 +434,33 @@ impl MetricsClient {
                         .ok()
                         .as_deref(),
                 );
+                let transport = HttpExporterTransport::PreferBlocking;
+                // macOS native TLS succeeds with TLS 1.2, so the rustls fallback never runs.
+                #[cfg(target_os = "macos")]
+                let transport = if statsig_settings.is_some()
+                    && http_client_factory.network_policy().is_managed()
+                {
+                    HttpExporterTransport::MacosRustls
+                } else {
+                    transport
+                };
                 let exporter = build_otlp_metric_exporter::<E>(
                     exporter,
                     temporality,
                     &http_client_factory,
                     headers_helper,
                     /*compression*/ None,
+                    transport,
                 )?;
-                build_provider(resource, exporter, export_interval, runtime_reader.clone())
+                let (exporter, v2_meter) =
+                    HistogramExporter::with_v2_reader(exporter, resource.clone(), export_interval);
+                (
+                    build_provider(resource, exporter, export_interval, runtime_reader.clone()),
+                    Some(v2_meter),
+                )
             }
         };
+        let meter = meter_provider.meter(METER_NAME);
 
         let catalog_lookups = (!statsig_disabled_metrics.contains(&super::catalog_lookups::METRIC))
             .then(|| CatalogLookups::register(&meter, &default_tags));
@@ -433,6 +471,7 @@ impl MetricsClient {
                 network_policy: http_client_factory.network_policy().clone(),
                 meter_provider,
                 meter,
+                v2_meter,
                 counters: Mutex::new(HashMap::new()),
                 gauges: Mutex::new(HashMap::new()),
                 histograms: Mutex::new(HashMap::new()),
@@ -661,22 +700,27 @@ fn build_provider<E>(
     exporter: E,
     interval: Option<Duration>,
     runtime_reader: Option<Arc<ManualReader>>,
-) -> (SdkMeterProvider, Meter)
+) -> SdkMeterProvider
 where
-    E: opentelemetry_sdk::metrics::exporter::PushMetricExporter + 'static,
+    E: PushMetricExporter,
 {
-    let mut reader_builder = PeriodicReader::builder(exporter);
-    if let Some(interval) = interval {
-        reader_builder = reader_builder.with_interval(interval);
-    }
-    let reader = reader_builder.build();
+    let reader = periodic_reader(exporter, interval);
     let mut provider_builder = SdkMeterProvider::builder().with_resource(resource);
     if let Some(reader) = runtime_reader {
         provider_builder = provider_builder.with_reader(SharedManualReader::new(reader));
     }
-    let provider = provider_builder.with_reader(reader).build();
-    let meter = provider.meter(METER_NAME);
-    (provider, meter)
+    provider_builder.with_reader(reader).build()
+}
+
+fn periodic_reader<E: PushMetricExporter>(
+    exporter: E,
+    interval: Option<Duration>,
+) -> PeriodicReader<E> {
+    let mut builder = PeriodicReader::builder(exporter);
+    if let Some(interval) = interval {
+        builder = builder.with_interval(interval);
+    }
+    builder.build()
 }
 
 fn otlp_metrics_temporality(exporter: &OtelExporter, preference: Option<&str>) -> Temporality {
@@ -698,6 +742,7 @@ fn build_otlp_metric_exporter<E: ExporterScope>(
     factory: &codex_http_client::HttpClientFactory,
     headers_helper: Option<Arc<HeadersHelper>>,
     compression: Option<Compression>,
+    transport: HttpExporterTransport,
 ) -> Result<PolicyExporter<opentelemetry_otlp::MetricExporter>> {
     match exporter {
         OtelExporter::None => Err(MetricsError::ExporterDisabled),
@@ -718,6 +763,7 @@ fn build_otlp_metric_exporter<E: ExporterScope>(
                 factory,
                 /*headers_helper*/ None,
                 compression,
+                transport,
             )
         }
         OtelExporter::OtlpGrpc { .. } if !E::ALL => Err(MetricsError::InvalidConfig {
@@ -790,7 +836,7 @@ fn build_otlp_metric_exporter<E: ExporterScope>(
                     OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
                     headers_helper,
                     auth,
-                    HttpExporterTransport::PreferBlocking,
+                    transport,
                 )
                 .map_err(|err| MetricsError::InvalidConfig {
                     message: err.to_string(),

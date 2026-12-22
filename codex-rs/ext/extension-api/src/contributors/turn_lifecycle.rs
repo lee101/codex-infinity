@@ -31,6 +31,8 @@ pub struct TurnStartInput<'a> {
     pub thread_store: &'a ExtensionData,
     /// Store scoped to this turn runtime.
     pub turn_store: &'a ExtensionData,
+    /// Whether a JSON Schema constrains this turn's final assistant message.
+    pub has_output_schema: bool,
 }
 
 /// Inputs for refreshing catalogs before a model step.
@@ -42,7 +44,7 @@ pub struct CatalogRefreshInput<'a> {
     pub turn_store: &'a ExtensionData,
 }
 
-/// Inputs for explicit cloud discovery, including before a thread has any turns.
+/// Inputs for initial cloud discovery or an explicit refresh outside of a turn.
 #[derive(Clone, Copy)]
 pub struct CloudCatalogRefreshInput<'a> {
     pub session_store: &'a ExtensionData,

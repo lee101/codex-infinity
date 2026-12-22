@@ -172,6 +172,7 @@ fn parse_agent_message(
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     AgentMessageItem {
+        file_environment: None,
         moderation: None,
         id,
         content,
@@ -179,6 +180,8 @@ fn parse_agent_message(
         memory_citation: None,
         delivery: None,
         questions: None,
+        content_format: None,
+        rendering: None,
     }
 }
 

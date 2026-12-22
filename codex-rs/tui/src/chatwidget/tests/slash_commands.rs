@@ -316,8 +316,8 @@ async fn queued_persistent_command_keeps_draft_images() {
         set_test_model_catalog(&mut chat, vec![model]);
         chat.sync_model_commands();
         handle_turn_started(&mut chat, "turn-1");
-        let image = "https://example.com/draft.png".to_string();
-        chat.set_remote_image_urls(vec![image.clone()]);
+        let image = Arc::from("https://example.com/draft.png");
+        chat.set_remote_image_urls(vec![Arc::clone(&image)]);
         queue_composer_text_with_tab(&mut chat, command);
         assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
         complete_turn_with_message(&mut chat, "turn-1", Some("done"));
@@ -930,13 +930,13 @@ async fn goal_slash_command_emits_attached_images() {
     enable_traditional_goals(&mut chat);
     let thread_id = ThreadId::new();
     chat.thread_id = Some(thread_id);
-    let remote_url = "https://example.com/goal.png".to_string();
+    let remote_url = Arc::from("https://example.com/goal.png");
     let local_image = chat.config.codex_home.join("goal-local.png");
     std::fs::write(&local_image, b"png bytes").expect("write local image");
     let placeholder = "[Image #2]";
     let command = format!("/goal literal {placeholder} describe {placeholder}");
     let placeholder_start = command.rfind(placeholder).expect("placeholder in command");
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     chat.bottom_pane.set_composer_text(
         command,
         vec![TextElement::new(
@@ -1057,8 +1057,8 @@ async fn persistent_toggle_restores_supported_effort_and_goal_only_enables() {
             let menu = normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80));
             assert_chatwidget_snapshot!("disable_persistent_command", menu);
         }
-        let image = "https://example.com/draft.png".to_string();
-        chat.set_remote_image_urls(vec![image.clone()]);
+        let image = Arc::from("https://example.com/draft.png");
+        chat.set_remote_image_urls(vec![Arc::clone(&image)]);
         chat.handle_key_event(KeyCode::Enter.into());
         assert_eq!(chat.remote_image_urls(), vec![image]);
         let selections: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
@@ -1115,7 +1115,8 @@ async fn blocked_model_selection_keeps_goal_creation() {
         let model = persistent_model(&chat);
         set_test_model_catalog(&mut chat, vec![model]);
         if provider_changed {
-            *chat.model_catalog().provider_write.lock().await = true;
+            *chat.model_catalog().provider_write.lock().await =
+                crate::model_catalog::ProviderChange::Unconfirmed;
             chat.sync_model_commands();
         } else {
             chat.set_model(crate::model_catalog::LUNA_RESERVE_MODEL);
@@ -1209,7 +1210,7 @@ async fn bare_goal_slash_command_drains_pending_submission_state() {
         ),
         None
     );
-    let remote_url = "https://example.com/goal-menu.png".to_string();
+    let remote_url = Arc::from("https://example.com/goal-menu.png");
     let local_image = PathBuf::from("/tmp/goal-menu-local.png");
     chat.set_remote_image_urls(vec![remote_url]);
     chat.bottom_pane
@@ -1452,12 +1453,12 @@ async fn queued_goal_slash_command_preserves_current_draft_metadata() {
     submit_composer_text(&mut chat, command);
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
 
-    let remote_url = "https://example.com/current-draft.png".to_string();
+    let remote_url = Arc::from("https://example.com/current-draft.png");
     let local_image = PathBuf::from("/tmp/current-draft-local.png");
     let placeholder = "[Image #3]";
     let draft = format!("draft with {placeholder}");
     let placeholder_start = draft.find(placeholder).expect("placeholder in draft");
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     chat.bottom_pane.set_composer_text(
         draft.clone(),
         vec![TextElement::new(
@@ -1872,53 +1873,179 @@ async fn usage_views_open_the_requested_summary_mode() {
     ] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
         set_chatgpt_auth(&mut chat);
-        chat.dispatch_command_with_args(SlashCommand::Usage, argument.to_string(), Vec::new());
-        match rx.try_recv().unwrap() {
-            AppEvent::OpenAnalytics { view } => assert_eq!(view, Some(expected)),
-            other => panic!("expected Analytics, got {other:?}"),
-        }
+        submit_composer_text(&mut chat, &format!("/usage {argument}"));
+        let view = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+            AppEvent::OpenAnalytics { view } => view,
+            _ => None,
+        });
+        assert_eq!(view, Some(expected));
     }
 }
 
 #[tokio::test]
-async fn usage_command_runs_with_backend_auth_without_chatgpt_account_flag() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.update_account_state(
-        /*status_account_display*/ None, /*plan_type*/ None,
-        /*has_chatgpt_account*/ false, /*has_codex_backend_auth*/ true,
-    );
-
-    chat.dispatch_command_with_args(SlashCommand::Usage, "daily".to_string(), Vec::new());
-
-    assert_matches!(
-        rx.try_recv(),
-        Ok(AppEvent::OpenAnalytics {
-            view: Some(crate::analytics::TokenActivityView::Daily)
-        })
-    );
-    assert!(!chat.has_chatgpt_account());
-}
-
-#[tokio::test]
-async fn usage_command_runs_with_backend_auth_from_widget_init() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual_with_auth(
+async fn usage_command_tracks_account_changes_in_the_open_picker() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual_with_auth(
         /*model_override*/ None,
         /*has_chatgpt_account*/ false,
         /*has_codex_backend_auth*/ true,
         FrameRequester::test_dummy(),
     )
     .await;
+    chat.bottom_pane
+        .set_composer_text("/us".into(), vec![], vec![]);
+    assert!(chat.no_modal_or_popup_active());
+    submit_composer_text(&mut chat, "/usage daily");
+    let cells = drain_insert_history(&mut rx);
+    assert!(lines_to_single_string(&cells[0]).contains("Sign in with ChatGPT to use /usage."));
 
-    chat.dispatch_command_with_args(SlashCommand::Usage, "daily".to_string(), Vec::new());
-
-    assert_matches!(
-        rx.try_recv(),
-        Ok(AppEvent::OpenAnalytics {
-            view: Some(crate::analytics::TokenActivityView::Daily)
-        })
+    chat.bottom_pane
+        .set_composer_text("/".into(), vec![], vec![]);
+    chat.update_account_state(
+        /*status_account_display*/ None, /*plan_type*/ None,
+        /*has_chatgpt_account*/ true, /*has_codex_backend_auth*/ true,
     );
-    assert!(!chat.has_chatgpt_account());
-    assert!(chat.has_codex_backend_auth());
+    chat.bottom_pane.set_disable_paste_burst(/*disabled*/ true);
+    chat.handle_key_event(KeyCode::Char('u').into());
+    assert_chatwidget_snapshot!(
+        "usage_command_chatgpt_picker",
+        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
+    );
+    chat.update_account_state(
+        /*status_account_display*/ None, /*plan_type*/ None,
+        /*has_chatgpt_account*/ false, /*has_codex_backend_auth*/ true,
+    );
+    assert!(chat.no_modal_or_popup_active());
+    submit_composer_text(&mut chat, "/usage");
+    let cells = drain_insert_history(&mut rx);
+    assert!(lines_to_single_string(&cells[0]).contains("Sign in with ChatGPT to use /usage."));
+    assert_no_submit_op(&mut op_rx);
+}
+
+#[tokio::test]
+async fn usage_command_follows_the_active_provider_with_a_chatgpt_login() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual_with_auth(
+        /*model_override*/ None,
+        /*has_chatgpt_account*/ true,
+        /*has_codex_backend_auth*/ true,
+        FrameRequester::test_dummy(),
+    )
+    .await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.config.model_providers.insert(
+        "gateway".into(),
+        codex_model_provider_info::ModelProviderInfo {
+            name: "Gateway".into(),
+            usage_url: Some("https://gateway.example.com/v1/usage/me".into()),
+            ..Default::default()
+        },
+    );
+    chat.bottom_pane
+        .set_composer_text("/us".into(), vec![], vec![]);
+    assert!(!chat.no_modal_or_popup_active());
+    chat.set_model_provider("gateway");
+    assert!(chat.no_modal_or_popup_active());
+    assert_chatwidget_snapshot!(
+        "usage_command_gateway_picker",
+        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
+    );
+
+    for input in ["/usage", "/usage daily"] {
+        submit_composer_text(&mut chat, input);
+        let cells = drain_insert_history(&mut rx);
+        assert_eq!(cells.len(), 1);
+        assert!(lines_to_single_string(&cells[0]).contains("Use /status to check usage."));
+        assert!(chat.no_modal_or_popup_active());
+    }
+    assert_no_submit_op(&mut op_rx);
+
+    chat.set_model_provider("openai");
+    chat.bottom_pane
+        .set_composer_text("/usage".into(), vec![], vec![]);
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("View analytics"));
+    chat.set_model_provider("gateway");
+    assert!(chat.no_modal_or_popup_active());
+}
+
+#[tokio::test]
+async fn usage_command_on_a_chatgpt_gateway_opens_account_analytics_without_resets() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    set_chatgpt_auth(&mut chat);
+    chat.thread_id = Some(ThreadId::new());
+    // Keep the seasonal recap out of the snapshot.
+    chat.local_worktree_operations = false;
+    chat.config.model_providers.insert(
+        "gateway".into(),
+        codex_model_provider_info::ModelProviderInfo {
+            name: "Gateway".into(),
+            requires_openai_auth: true,
+            usage_url: Some("https://gateway.example.com/v1/usage/me".into()),
+            ..Default::default()
+        },
+    );
+
+    chat.dispatch_command(SlashCommand::Usage);
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Redeem reset"));
+    chat.set_model_provider("gateway");
+    assert!(chat.no_modal_or_popup_active());
+    crate::test_support::HIDE_MEMBER_USAGE.sync_scope((), || {
+        submit_composer_text(&mut chat, "/usage");
+        assert!(chat.no_modal_or_popup_active());
+        let cells = drain_insert_history(&mut rx);
+        assert!(lines_to_single_string(&cells[0]).contains("Usage analytics are unavailable."));
+    });
+
+    let request_id = chat.start_rate_limit_reset_startup_check();
+    chat.finish_rate_limit_reset_hint_refresh(
+        request_id,
+        Vec::new(),
+        Ok(codex_app_server_protocol::RateLimitResetCreditsSummary {
+            available_count: 1,
+            credits: None,
+        }),
+    );
+    assert!(chat.pending_rate_limit_reset_hint().is_none());
+    chat.available_rate_limit_reset_credits = Some(0);
+    chat.bottom_pane
+        .set_composer_text("/us".into(), vec![], vec![]);
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("/usage"));
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_chatwidget_snapshot!(
+        "usage_command_chatgpt_gateway_menu",
+        render_bottom_popup(&chat, /*width*/ 80)
+    );
+    chat.handle_key_event(KeyCode::Enter.into());
+    submit_composer_text(&mut chat, "/usage daily");
+    let mut views = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AppEvent::OpenAnalytics { view } => views.push(view),
+            AppEvent::RefreshRateLimits { .. } => panic!("unexpected reset credit refresh"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        views,
+        [None, Some(crate::analytics::TokenActivityView::Daily)]
+    );
+    assert_no_submit_op(&mut op_rx);
+}
+
+#[tokio::test]
+async fn usage_command_on_a_gateway_without_login_suggests_status() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.requires_openai_auth = false;
+    chat.set_model_provider("gateway");
+    submit_composer_text(&mut chat, "/usage");
+
+    let cells = drain_insert_history(&mut rx);
+    assert_eq!(cells.len(), 1);
+    assert_chatwidget_snapshot!(
+        "usage_command_gateway_unavailable",
+        lines_to_single_string(&cells[0])
+    );
+    assert!(chat.no_modal_or_popup_active());
+    assert_no_submit_op(&mut op_rx);
 }
 
 #[tokio::test]
@@ -2023,6 +2150,7 @@ async fn slash_copy_picker_uses_completed_commentary_during_active_turn() {
             current_thread_id,
             "active".to_string(),
             AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "active-commentary".to_string(),
                 text: commentary.to_string(),
@@ -2030,6 +2158,7 @@ async fn slash_copy_picker_uses_completed_commentary_during_active_turn() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -2593,6 +2722,7 @@ async fn assert_daybreak_catalog_and_account_gates(provider_id: &str) {
     let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
     model.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
         daybreak_availability: Default::default(),
+        has_unknown_cyber_programs: false,
         cyber: vec![codex_protocol::turn_input::CyberAccessProgram::Standard],
     });
     set_test_model_catalog(&mut chat, vec![model.clone()]);
@@ -2798,6 +2928,58 @@ async fn copy_action_reports_when_no_agent_response_exists() {
 }
 
 #[tokio::test]
+#[serial]
+async fn settings_menus_open_and_close_during_a_turn() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+    let mut menus = Vec::new();
+    for command in ["/keymap", "/config", "/theme", "/tui", "/experimental"] {
+        chat.insert_str(command);
+        chat.handle_key_event(KeyCode::Enter.into());
+        let popup = render_bottom_popup(&chat, /*width*/ 80);
+        menus.push(popup.lines().next().unwrap().trim().to_string());
+        chat.handle_key_event(KeyCode::Esc.into());
+        assert!(chat.no_modal_or_popup_active(), "{command}");
+    }
+    insta::assert_snapshot!(menus.join(", "), @"Keymap, Configuration, Select Syntax Theme, TUI mode for next launch, Experimental features");
+    chat.insert_str("/vim");
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(chat.composer_is_vim_enabled());
+    assert!(chat.is_agent_turn_running());
+    assert!(op_rx.try_recv().is_err());
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AppEvent::CodexOp(Op::Interrupt)));
+    }
+}
+
+#[tokio::test]
+async fn slash_keymap_offers_change_host_only_with_an_alternate_backend() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.set_feature_enabled(Feature::TuiMultiBackend, /*enabled*/ true);
+    chat.dispatch_command(SlashCommand::Keymap);
+    chat.handle_paste("where to run".into());
+    let single = render_bottom_popup(&chat, /*width*/ 100);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    chat.has_alternate_backend = true;
+    chat.dispatch_command(SlashCommand::Keymap);
+    chat.handle_paste("where to run".into());
+    let multiple = render_bottom_popup(&chat, /*width*/ 100);
+    // Snapshot only the search results so adding unrelated keybindings does not change it.
+    insta::assert_snapshot!(
+        single.lines().chain(multiple.lines())
+            .filter(|line| line.contains("no matches") || line.contains("Change Where to Run"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        @r"
+        no matches
+        › Global         Change Where to Run      leader b (ctrl-x b)
+        "
+    );
+}
+
+#[tokio::test]
 async fn keymap_capture_can_capture_current_copy_shortcut() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let runtime_keymap = crate::keymap::RuntimeKeymap::defaults();
@@ -2865,8 +3047,11 @@ async fn slash_keymap_capture_can_capture_app_shortcuts() {
 #[tokio::test]
 async fn slash_keymap_debug_opens_keypress_inspector() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    chat.dispatch_command_with_args(SlashCommand::Keymap, "debug".to_string(), Vec::new());
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+    queue_composer_text_with_tab(&mut chat, "/clear");
+    chat.insert_str("/keymap debug");
+    chat.handle_key_event(KeyCode::Enter.into());
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert!(popup.contains("Keypress Inspector"));
@@ -2879,6 +3064,14 @@ async fn slash_keymap_debug_opens_keypress_inspector() {
         "debug inspector should open without transcript messages"
     );
     assert!(op_rx.try_recv().is_err(), "expected no core op to be sent");
+
+    handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+    assert!(chat.has_active_modal());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(chat.queued_user_message_texts(), ["/clear"]);
+    let _ = drain_insert_history(&mut rx);
+    chat.maybe_send_next_queued_input();
+    assert!(chat.queued_user_message_texts().is_empty());
 }
 
 #[tokio::test]
@@ -3221,6 +3414,29 @@ async fn slash_clear_requests_ui_clear_when_idle() {
 }
 
 #[tokio::test]
+async fn session_commands_can_leave_a_running_thread_but_preserve_pending_input() {
+    for command in ["/new", "/new named", "/resume named"] {
+        let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.input_queue.user_turn_pending_start = true;
+        chat.insert_str(command);
+        chat.handle_key_event(KeyCode::Enter.into());
+        assert_eq!(chat.bottom_pane.composer_text(), command);
+        assert_eq!(drain_insert_history(&mut rx).len(), 1);
+        handle_turn_started(&mut chat, "turn-1");
+        chat.handle_key_event(KeyCode::Enter.into());
+        assert_eq!(chat.bottom_pane.composer_text(), "");
+        assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
+        assert_matches!(
+            (command, rx.try_recv().unwrap()),
+            ("/new", AppEvent::NewSession { name: None })
+                | ("/new named", AppEvent::NewSession { name: Some(_) })
+                | ("/resume named", AppEvent::ResumeSessionByIdOrName(_))
+        );
+    }
+}
+
+#[tokio::test]
 async fn slash_new_with_name_requests_named_session() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.bottom_pane
@@ -3314,12 +3530,26 @@ async fn slash_archive_cancellation_keeps_task_running() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.bottom_pane.set_task_running(/*running*/ true);
 
-    chat.dispatch_command(SlashCommand::Archive);
-
-    assert!(chat.bottom_pane.has_active_view());
-    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-
-    assert!(!chat.bottom_pane.has_active_view());
+    for key in [
+        KeyEvent::from(KeyCode::Enter),
+        KeyEvent::from(KeyCode::Esc),
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    ] {
+        chat.dispatch_command(SlashCommand::Archive);
+        render_bottom_popup(&chat, /*width*/ 80);
+        assert!(chat.bottom_pane.has_active_view());
+        chat.handle_key_event(key);
+        assert!(chat.consume_view_transition_key_event(KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key
+        }));
+        assert!(!chat.bottom_pane.has_active_view());
+        assert!(chat.queued_prompt_needs_draw());
+        chat.bottom_pane.pre_draw_tick();
+        assert!(chat.queued_prompt_needs_draw());
+        chat.begin_prompt_draw();
+        assert!(!chat.queued_prompt_needs_draw());
+    }
     assert!(chat.bottom_pane.is_task_running());
     assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
@@ -3392,16 +3622,33 @@ async fn slash_mcp_login_targets_the_active_thread() {
     let thread_id = ThreadId::new();
     chat.thread_id = Some(thread_id);
 
-    for (args, expected_name, expected_environment_id) in [
-        ("enterprise", "enterprise", None),
-        ("Team's notes", "Team's notes", None),
+    for (prefix, args, expected_name, expected_environment_id) in [
+        (Some("sam"), "sample-files", "sample-files", None),
+        (Some("-s"), "-sample", "-sample", None),
+        (Some("Team's - "), "Team's - notes", "Team's - notes", None),
         (
+            None,
             "\"Team notes\" --environment env-b",
             "Team notes",
             Some("env-b"),
         ),
     ] {
-        submit_composer_text(&mut chat, &format!("/mcp login {args}"));
+        let completed = format!("/mcp login {args}");
+        if let Some(prefix) = prefix {
+            let draft = format!("/mcp login {prefix}");
+            queue_composer_text_with_tab(&mut chat, &draft);
+            let AppEvent::FetchMcpServerNames { request_id, .. } = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(chat.bottom_pane.composer_text(), draft);
+            chat.on_mcp_server_names(request_id, Some(vec![args.into()]));
+            chat.handle_key_event(KeyCode::Tab.into());
+            assert_eq!(chat.bottom_pane.composer_text(), completed);
+            assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+            chat.handle_key_event(KeyCode::Enter.into());
+        } else {
+            submit_composer_text(&mut chat, &completed);
+        }
         assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
         assert_matches!(
             rx.try_recv(),
@@ -3411,6 +3658,35 @@ async fn slash_mcp_login_targets_the_active_thread() {
         );
     }
     assert!(op_rx.try_recv().is_err(), "expected no core op to be sent");
+}
+
+#[tokio::test]
+async fn slash_mcp_login_tab_preserves_collapsed_paste() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    let paste = format!("login sample-files{}", " ".repeat(1024));
+    let expanded = format!("/mcp {paste}");
+
+    for (running, head) in [(true, "lo"), (false, "login"), (true, ""), (false, "")] {
+        chat.bottom_pane.set_task_running(running);
+        chat.bottom_pane
+            .set_composer_text(format!("/mcp {head}"), Vec::new(), Vec::new());
+        chat.handle_paste(paste[head.len()..].to_owned());
+        let collapsed = chat.bottom_pane.composer_text();
+        assert_ne!(collapsed, expanded);
+        chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(chat.bottom_pane.composer_text(), collapsed);
+        assert_eq!(chat.bottom_pane.composer_text_with_pending(), expanded);
+        assert!(chat.input_queue.queued_user_messages.is_empty());
+        assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    submit_current_composer(&mut chat);
+    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
+    assert_matches!(rx.try_recv(), Ok(AppEvent::StartMcpLogin { name, thread_id: actual, .. })
+        if name == "sample-files" && actual == thread_id);
+    assert_no_submit_op(&mut op_rx);
 }
 
 #[tokio::test]
@@ -3438,6 +3714,7 @@ async fn slash_memories_opens_memory_menu() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.set_feature_enabled(Feature::MemoryTool, /*enabled*/ true);
 
+    handle_turn_started(&mut chat, "turn-1");
     chat.dispatch_command(SlashCommand::Memories);
 
     assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Use memories"));
@@ -3452,6 +3729,11 @@ async fn slash_resume_opens_picker_while_mcp_startup_is_running() {
 
     chat.dispatch_command(SlashCommand::Resume);
 
+    assert_matches!(rx.try_recv(), Ok(AppEvent::OpenResumePicker));
+
+    chat.turn_lifecycle.admitted_turn_id = Some("missing".into());
+    chat.pause_unavailable_thread();
+    chat.dispatch_command(SlashCommand::Resume);
     assert_matches!(rx.try_recv(), Ok(AppEvent::OpenResumePicker));
 }
 
@@ -3478,6 +3760,12 @@ async fn slash_archive_confirmation_requests_current_thread_archive() {
         assert!(chat.bottom_pane.has_active_view());
         assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
         assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
+
+        render_bottom_popup_at_size(&chat, /*width*/ 80, /*height*/ 3);
+        chat.handle_key_event(KeyEvent::from(KeyCode::Char('2')));
+        chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+        assert!(chat.bottom_pane.has_active_view());
+        assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
 
         let popup = render_bottom_popup(&chat, /*width*/ 80);
         if running {
@@ -3566,6 +3854,7 @@ async fn disabling_pets_hides_the_command_and_blocks_typed_and_queued_aliases() 
 async fn slash_pets_opens_picker() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     force_pet_image_support(&mut chat);
+    handle_turn_started(&mut chat, "turn-1");
 
     chat.dispatch_command(SlashCommand::Pets);
 
@@ -3581,6 +3870,9 @@ async fn slash_pets_opens_picker() {
 async fn slash_pets_with_arg_selects_named_pet() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     force_pet_image_support(&mut chat);
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+    chat.queue_user_message("next prompt".into());
 
     chat.bottom_pane
         .set_composer_text("/pets chefito".to_string(), Vec::new(), Vec::new());
@@ -3592,6 +3884,14 @@ async fn slash_pets_with_arg_selects_named_pet() {
         Ok(AppEvent::PetSelected { pet_id }) if pet_id == "chefito"
     );
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
+    handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+    let request = chat.show_pet_selection_loading_popup();
+    assert_matches!(rx.try_recv(), Ok(AppEvent::ResumeQueuedInput(_)));
+    chat.maybe_send_next_queued_input();
+    assert_eq!(chat.queued_user_message_texts(), ["next prompt"]);
+    assert!(chat.finish_pet_selection_loading_popup(request));
+    chat.pre_draw_tick();
+    assert!(chat.queued_user_message_texts().is_empty());
 }
 
 #[tokio::test]
@@ -3849,9 +4149,12 @@ async fn rejected_queued_cd_drains_following_input() {
 #[tokio::test]
 async fn slash_cd_rejects_pending_input_and_unsupported_session_ownership() {
     let mut errors = Vec::new();
-    for state in "new active pending queued steer side owned ephemeral mcp exec".split(' ') {
+    for state in
+        "new active pending queued steer side owned ephemeral mcp exec exec-no-id".split(' ')
+    {
         let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-        chat.thread_id = (state != "new").then(ThreadId::new);
+        let thread_id = ThreadId::new();
+        chat.thread_id = (state != "new").then_some(thread_id);
         let (queued, steer) = (UserMessage::from("q").into(), pending_steer("s"));
         match state {
             "active" => chat.bottom_pane.set_task_running(/*running*/ true),
@@ -3861,7 +4164,10 @@ async fn slash_cd_rejects_pending_input_and_unsupported_session_ownership() {
             "side" => chat.set_side_conversation_active(/*active*/ true),
             "owned" => chat.set_parent_owned_thread(),
             "ephemeral" => chat.config.ephemeral = true,
-            "exec" => chat.track_unified_exec_process_begin("call", Some("process"), "sleep"),
+            "exec" => chat.track_unified_exec_process_begin("call", Some("42"), "sleep"),
+            "exec-no-id" => {
+                chat.track_unified_exec_process_begin("call", /*process_id*/ None, "sleep")
+            }
             "mcp" => {
                 let cell =
                     history_cell::new_mcp_inventory_loading(/*animations_enabled*/ false);
@@ -3877,12 +4183,17 @@ async fn slash_cd_rejects_pending_input_and_unsupported_session_ownership() {
         let Ok(AppEvent::InsertHistoryCell(cell)) = rx.try_recv() else {
             unreachable!("missing error for {state}");
         };
-        errors.push(lines_to_single_string(&cell.display_lines(/*width*/ 200)));
+        if matches!(state, "new" | "queued" | "exec" | "exec-no-id") {
+            let output = lines_to_single_string(&cell.display_lines(/*width*/ 200));
+            errors.push(output.replace(&thread_id.to_string(), "<thread>"));
+        }
         assert!(rx.try_recv().is_err(), "{state}");
     }
-    insta::assert_snapshot!(format!("{}{}", errors[0], errors[3]), @r"
+    insta::assert_snapshot!(errors.concat(), @r"
 ■ The session must start before you can change its working directory.
 ■ Changing directories requires an idle primary session without queued input.
+■ A background terminal (session 42) in thread <thread> prevents changing the working directory.
+■ A background terminal in thread <thread> prevents changing the working directory.
 ");
 }
 

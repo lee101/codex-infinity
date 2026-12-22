@@ -1,7 +1,6 @@
 //! Persisted tool projections retain rich detail, styles, and truthful outcomes.
 
 use super::cells;
-use crate::diff_model::FileChange;
 use crate::history_cell;
 use crate::history_cell::HistoryCell;
 use crate::test_support::PathBufExt;
@@ -17,8 +16,8 @@ use codex_app_server_protocol::WebSearchAction;
 use codex_app_server_protocol::WebSearchItem;
 use codex_utils_path_uri::LegacyAppPathString;
 use pretty_assertions::assert_eq;
-use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[test]
 fn completed_patch_restores_rich_diff_and_styles() {
@@ -26,46 +25,27 @@ fn completed_patch_restores_rich_diff_and_styles() {
     let mut changes = vec![
         FileUpdateChange {
             path: "new.rs".to_string(),
+            path_uri: None,
             kind: PatchChangeKind::Add,
             diff: "fn greet() {\n    println!(\"hello\");\n}\n".to_string(),
         },
         FileUpdateChange {
             path: "old.txt".to_string(),
+            path_uri: None,
             kind: PatchChangeKind::Delete,
             diff: "outdated\n".to_string(),
         },
         FileUpdateChange {
             path: "src/before.rs".to_string(),
+            path_uri: None,
             kind: PatchChangeKind::Update {
                 move_path: Some(PathBuf::from("src/after.rs")),
+                move_path_uri: None,
             },
             diff: "@@ -1 +1 @@\n-let before = 1;\n+let after = 2;\n".to_string(),
         },
     ];
-    let expected = history_cell::new_patch_event(
-        HashMap::from([
-            (
-                PathBuf::from("new.rs"),
-                FileChange::Add {
-                    content: changes[0].diff.clone(),
-                },
-            ),
-            (
-                PathBuf::from("old.txt"),
-                FileChange::Delete {
-                    content: changes[1].diff.clone(),
-                },
-            ),
-            (
-                PathBuf::from("src/before.rs"),
-                FileChange::Update {
-                    unified_diff: changes[2].diff.clone(),
-                    move_path: Some(PathBuf::from("src/after.rs")),
-                },
-            ),
-        ]),
-        cwd.as_path(),
-    );
+    let expected = history_cell::new_patch_event(changes.clone(), cwd.as_path());
     changes[2].diff.push_str("\n\nMoved to: src/after.rs");
     let actual = cells(
         ThreadItemPayload::FileChange {
@@ -98,6 +78,7 @@ fn unfinished_and_rejected_patches_keep_their_outcome() {
                 id: "patch-1".to_string(),
                 changes: vec![FileUpdateChange {
                     path: "main.rs".to_string(),
+                    path_uri: None,
                     kind: PatchChangeKind::Add,
                     diff: "fn main() {}\n".to_string(),
                 }],
@@ -126,11 +107,13 @@ fn tool_and_notice_projection_uses_normal_transcript_presentation() {
         status: "completed".to_string(),
         revised_prompt: Some("A diagram of the history pages".to_string()),
         image: GeneratedImageRef::Inline {
-            result: String::new(),
+            result: Arc::default(),
         },
         transparent_background: None,
         failure: None,
         saved_path: None,
+        saved_path_display: None,
+        saved_path_uri: None,
         input_images: Vec::new(),
         imagegen_request_id: None,
         generation_id: None,
@@ -151,6 +134,7 @@ fn tool_and_notice_projection_uses_normal_transcript_presentation() {
             results: None,
         }),
         ThreadItemPayload::ImageView {
+            path_uri: None,
             id: "view-1".to_string(),
             path: LegacyAppPathString::from_string("diagram.png".to_string()),
         },

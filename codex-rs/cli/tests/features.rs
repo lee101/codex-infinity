@@ -26,6 +26,33 @@ fn codex_command(codex_home: &Path) -> Result<assert_cmd::Command> {
 }
 
 #[test]
+fn reviewer_migration_accounts_for_the_approval_preset_on_either_side_of_exec() -> Result<()> {
+    let home = TempDir::new()?;
+    for args in [["--approve-for-me", "exec"], ["exec", "--approve-for-me"]] {
+        let output = codex_command(home.path())?
+            .args(args)
+            .args(["-c", "approvals_reviewer=auto_review"])
+            // Stop after flag validation, before starting a conversation.
+            .args(["--trust", "--ignore-user-config", "hello"])
+            .assert()
+            .failure()
+            .stderr(contains(
+                "--trust cannot be combined with --ignore-user-config",
+            ));
+        let stderr = std::str::from_utf8(&output.get_output().stderr)?;
+        let warnings = stderr
+            .lines()
+            .filter(|line| line.contains("approvals_reviewer"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(warnings, @"Warning: -c/--config for approvals_reviewer is deprecated. Use --approve-for-me without this override for automatic review.");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn config_overrides_reject_new_fields_even_without_strict_config() -> Result<()> {
     for (config_override, ignored_path) in [
         ("foo=bar", "foo"),
@@ -211,15 +238,19 @@ async fn features_enable_writes_legacy_alias_as_canonical_feature() -> Result<()
 async fn features_disable_writes_feature_flag_to_config() -> Result<()> {
     let codex_home = TempDir::new()?;
 
-    let mut cmd = codex_command(codex_home.path())?;
-    cmd.args(["features", "disable", "shell_tool"])
-        .assert()
-        .success()
-        .stdout(contains("Disabled feature `shell_tool` in config.toml."));
+    for feature in ["shell_tool", "statsig_gates"] {
+        let mut cmd = codex_command(codex_home.path())?;
+        cmd.args(["features", "disable", feature])
+            .assert()
+            .success()
+            .stdout(contains(format!(
+                "Disabled feature `{feature}` in config.toml."
+            )));
 
-    let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
-    assert!(config.contains("[features]"));
-    assert!(config.contains("shell_tool = false"));
+        let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
+        assert!(config.contains("[features]"));
+        assert!(config.contains(&format!("{feature} = false")));
+    }
 
     Ok(())
 }
@@ -417,12 +448,14 @@ fn cloud_launch_uses_the_interactive_terminal_with_or_without_a_prompt() -> Resu
 }
 
 #[test]
-fn cloud_launch_rejects_overrides_that_cannot_apply_to_a_resumed_thread() -> Result<()> {
+fn cloud_launch_rejects_overrides_that_cannot_apply_to_a_saved_thread() -> Result<()> {
     let home = TempDir::new()?;
-    let saved = "Cloud resume uses the thread's saved environment and model";
+    let saved = "Cloud manages the environment and model when you resume or fork";
     let permissions = "--cloud uses server-managed permissions and web search";
     for (args, error) in [
         (vec!["--cloud", "--env", "other", "resume", "--last"], saved),
+        (vec!["--cloud", "--env", "other", "fork", "--last"], saved),
+        (vec!["fork", "--cloud", "-m", "other"], saved),
         (
             vec!["resume", "--cloud", "--last", "-c", "model=other"],
             saved,

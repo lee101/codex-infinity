@@ -26,7 +26,6 @@ use codex_protocol::approvals::ExecApprovalKind as CoreExecApprovalKind;
 use codex_protocol::approvals::GuardianAssessmentAction as CoreGuardianAssessmentAction;
 use codex_protocol::approvals::GuardianAssessmentDecisionSource as CoreGuardianAssessmentDecisionSource;
 use codex_protocol::approvals::GuardianCommandSource as CoreGuardianCommandSource;
-use codex_protocol::items::AgentMessageContent as CoreAgentMessageContent;
 pub use codex_protocol::items::AgentMessageDelivery;
 pub use codex_protocol::items::AgentMessageDisplay;
 use codex_protocol::items::AgentMessageModeration as CoreAgentMessageModeration;
@@ -35,9 +34,11 @@ use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
 use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
+pub use codex_protocol::items::FunctionCallOutputKind;
 pub use codex_protocol::items::McpAppDisplayMode;
 pub use codex_protocol::items::McpAppUi;
 use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
+pub use codex_protocol::items::MessageFileEnvironment;
 pub use codex_protocol::items::PromptWellbeingResult;
 use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::memory_citation::MemoryCitation as CoreMemoryCitation;
@@ -56,7 +57,10 @@ use codex_protocol::protocol::PatchApplyStatus as CorePatchApplyStatus;
 use codex_protocol::protocol::ReviewDecision as CoreReviewDecision;
 use codex_protocol::protocol::SubAgentActivityKind as CoreSubAgentActivityKind;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::EnvironmentPathUri;
 use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathConvention;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -64,6 +68,7 @@ use serde_with::serde_as;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -254,6 +259,18 @@ impl CommandAction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntelligentUi {}
+
+/// Encoded changes to an assistant message, sent alongside the plain text delta.
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct AgentMessageDeltaExtension {
+    // Public builds omit all encoded fields and skip delta_encoded on the wire.
+}
+
 /// A thread item and its recorded lifecycle times. The payload stays flat on the wire.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -273,13 +290,35 @@ pub struct ThreadItem<Payload = ThreadItemPayload> {
 }
 
 impl ThreadItem {
-    /// Creates an item with no recorded start or completion time.
-    pub fn untimed(payload: ThreadItemPayload) -> Self {
+    /// Prepares the payload for clients without changing recorded timestamps.
+    pub fn new(
+        mut payload: ThreadItemPayload,
+        started_at_ms: Option<i64>,
+        completed_at_ms: Option<i64>,
+    ) -> Self {
+        // Older readers require a native savedPath. Keep a foreign name for
+        // display only when the file URI doesn't already identify it.
+        if let ThreadItemPayload::ImageGeneration(image) = &mut payload {
+            let foreign = image.saved_path.take_if(|path| {
+                !path.as_path().is_absolute()
+                    || path.infer_absolute_path_convention() != Some(PathConvention::native())
+            });
+            if let (Some(path), None) = (foreign, &image.saved_path_uri) {
+                image.saved_path_display = Some(path.into_string().into_boxed_str());
+            }
+        }
         Self {
             payload,
-            started_at_ms: None,
-            completed_at_ms: None,
+            started_at_ms,
+            completed_at_ms,
         }
+    }
+
+    /// Creates an item with no recorded start or completion time.
+    pub fn untimed(payload: ThreadItemPayload) -> Self {
+        Self::new(
+            payload, /*started_at_ms*/ None, /*completed_at_ms*/ None,
+        )
     }
 
     fn completed(
@@ -287,12 +326,12 @@ impl ThreadItem {
         started_at_ms: Option<i64>,
         completed_at_ms: i64,
     ) -> Self {
-        Self {
+        // Older rollout events default a missing completion time to zero.
+        Self::new(
             payload,
             started_at_ms,
-            // Older rollout events default a missing completion time to zero.
-            completed_at_ms: (completed_at_ms != 0).then_some(completed_at_ms),
-        }
+            (completed_at_ms != 0).then_some(completed_at_ms),
+        )
     }
 
     pub fn id(&self) -> &str {
@@ -349,6 +388,11 @@ pub enum ThreadItemPayload {
         delivery: Option<AgentMessageDelivery>,
         #[serde(default)]
         questions: Option<Vec<AsyncUserInputQuestion>>,
+        /// File location captured with this message. Older history may lack this information.
+        #[serde(default)]
+        file_environment: Option<MessageFileEnvironment>,
+        #[serde(skip)]
+        intelligent_ui: Option<IntelligentUi>,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -356,6 +400,13 @@ pub enum ThreadItemPayload {
         id: String,
         name: String,
         namespace: Option<String>,
+        /// Sender-provided classification. Absent or null for unclassified outputs.
+        #[ts(optional = nullable)]
+        kind: Option<FunctionCallOutputKind>,
+        /// A delivery to an active turn can be a prompt, but cannot open its summary.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<_>", optional)]
+        is_steer: bool,
         output: FunctionCallOutputBody,
     },
     #[serde(rename_all = "camelCase")]
@@ -382,6 +433,10 @@ pub enum ThreadItemPayload {
         #[schemars(skip)]
         #[ts(skip)]
         sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
+        #[serde(skip)]
+        #[schemars(skip)]
+        #[ts(skip)]
+        executor_environment_id: Option<String>,
         #[serde(skip)]
         #[schemars(skip)]
         #[ts(skip)]
@@ -501,6 +556,8 @@ pub enum ThreadItemPayload {
     ImageView {
         id: String,
         path: LegacyAppPathString,
+        #[ts(optional, as = "Option<Option<EnvironmentPathUri>>")]
+        path_uri: Option<EnvironmentPathUri>,
     },
     Sleep(SleepItem),
     ImageGeneration(ImageGenerationItem),
@@ -543,6 +600,11 @@ pub struct HookPromptFragment {
 }
 
 impl ThreadItemPayload {
+    pub(crate) fn image_view(id: String, path: &PathUri, environment_id: Option<String>) -> Self {
+        let (path, path_uri) = LegacyAppPathString::with_file_reference(path, environment_id);
+        Self::ImageView { id, path, path_uri }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::UserMessage { id, .. }
@@ -978,13 +1040,9 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                     .collect(),
             },
             CoreTurnItem::AgentMessage(agent) => {
-                let text = agent
-                    .content
-                    .into_iter()
-                    .map(|entry| match entry {
-                        CoreAgentMessageContent::Text { text } => text,
-                    })
-                    .collect::<String>();
+                // Only the rollout keeps the raw source. Live completion, the turn
+                // summary and SQLite all get the same display-ready message.
+                let (text, intelligent_ui) = (agent.source_text(), None);
                 Self::AgentMessage {
                     moderation: agent.moderation.map(Into::into),
                     id: agent.id,
@@ -993,12 +1051,16 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                     memory_citation: agent.memory_citation.map(Into::into),
                     delivery: agent.delivery,
                     questions: agent.questions,
+                    file_environment: agent.file_environment,
+                    intelligent_ui,
                 }
             }
             CoreTurnItem::FunctionCallOutput(output) => Self::FunctionCallOutput {
                 id: output.id,
                 name: output.name,
                 namespace: output.namespace,
+                kind: output.kind,
+                is_steer: output.is_steer,
                 output: output.output,
             },
             CoreTurnItem::Plan(plan) => Self::Plan {
@@ -1020,6 +1082,7 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                     id: command.id,
                     model_context: command.model_context,
                     sandbox_type: command.sandbox_type,
+                    executor_environment_id: command.executor_environment_id,
                     plugin_id: command.plugin_id,
                     script_path: command.script_path,
                     command: presentation.command,
@@ -1084,10 +1147,9 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 action: Some(web_search_action_from_core(search.action)),
                 results: search.results,
             }),
-            CoreTurnItem::ImageView(image) => Self::ImageView {
-                id: image.id,
-                path: image.path.into(),
-            },
+            CoreTurnItem::ImageView(image) => {
+                Self::image_view(image.id, &image.path, image.environment_id)
+            }
             CoreTurnItem::Extension(extension) => match extension {
                 ExtensionItem::ImageGeneration(item) => Self::ImageGeneration(item),
                 ExtensionItem::Sleep(item) => Self::Sleep(item),
@@ -1102,7 +1164,9 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 },
                 transparent_background: None,
                 failure: None,
-                saved_path: image.saved_path,
+                saved_path: image.saved_path.map(Into::into),
+                saved_path_display: None,
+                saved_path_uri: None,
                 input_images: Vec::new(),
                 imagegen_request_id: None,
                 generation_id: None,
@@ -1118,7 +1182,10 @@ impl From<CoreTurnItem> for ThreadItemPayload {
             },
             CoreTurnItem::FileChange(file_change) => Self::FileChange {
                 id: file_change.id,
-                changes: convert_patch_changes(&file_change.changes),
+                changes: convert_patch_changes(
+                    &file_change.changes,
+                    file_change.environment_cwd.as_ref(),
+                ),
                 status: file_change
                     .status
                     .as_ref()
@@ -1237,6 +1304,9 @@ pub enum CollabAgentTool {
 #[ts(export_to = "v2/")]
 pub struct FileUpdateChange {
     pub path: String,
+    /// Older servers omit this field.
+    #[ts(optional, as = "Option<Option<EnvironmentPathUri>>")]
+    pub path_uri: Option<EnvironmentPathUri>,
     pub kind: PatchChangeKind,
     pub diff: String,
 }
@@ -1248,7 +1318,16 @@ pub struct FileUpdateChange {
 pub enum PatchChangeKind {
     Add,
     Delete,
-    Update { move_path: Option<PathBuf> },
+    Update {
+        move_path: Option<PathBuf>,
+        #[serde(rename = "movePathUri")]
+        #[ts(
+            rename = "movePathUri",
+            optional,
+            as = "Option<Option<EnvironmentPathUri>>"
+        )]
+        move_path_uri: Option<EnvironmentPathUri>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1451,11 +1530,7 @@ impl ItemStartedNotification {
             thread_id,
             turn_id,
             started_at_ms,
-            item: ThreadItem {
-                payload,
-                started_at_ms: Some(started_at_ms),
-                completed_at_ms: None,
-            },
+            item: ThreadItem::new(payload, Some(started_at_ms), /*completed_at_ms*/ None),
         }
     }
 }
@@ -1571,6 +1646,7 @@ pub struct RawResponseItemCompletedNotification {
 }
 
 // Item-specific progress notifications
+#[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -1579,6 +1655,8 @@ pub struct AgentMessageDeltaNotification {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
+    #[serde(skip)]
+    pub delta_encoded: Option<AgentMessageDeltaExtension>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1702,7 +1780,8 @@ pub struct CommandExecutionRequestApprovalParams {
     pub started_at_ms: i64,
     /// Unique identifier for this specific approval callback.
     ///
-    /// For regular shell/unified_exec approvals, this is null.
+    /// A regular initial command approval uses null. A sandbox retry keeps
+    /// the same `itemId` and gets its own opaque `approvalId`.
     ///
     /// For zsh-exec-bridge subcommand approvals, multiple callbacks can belong to
     /// one parent `itemId`, so `approvalId` is a distinct opaque callback id
@@ -1836,7 +1915,7 @@ pub enum DynamicToolCallOutputContentItem {
     #[serde(rename_all = "camelCase")]
     InputText { text: String },
     #[serde(rename_all = "camelCase")]
-    InputImage { image_url: String },
+    InputImage { image_url: Arc<str> },
     #[serde(rename_all = "camelCase")]
     InputAudio { audio_url: String },
 }

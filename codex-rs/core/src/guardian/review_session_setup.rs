@@ -36,6 +36,7 @@ impl PreparedGuardianContext {
         parent: Arc<Session>,
         mut context: GuardianReviewContext,
         config: Config,
+        reviewer_header_model: Option<String>,
         history: &ContextManager,
         node_repl_policy: &GuardianNodeReplPolicy,
         uses_root_evidence: bool,
@@ -53,7 +54,11 @@ impl PreparedGuardianContext {
         } else {
             None
         };
-        let parent_compaction = context_policy.parent_compaction(history.annotated_items())?;
+        // Board-backed reviewers may inherit reviewer history, never the agent's
+        // compaction summary as a fallback when a fork has no transcript cursor.
+        let parent_compaction = context_policy
+            .parent_compaction(history.annotated_items())?
+            .filter(|_| uses_root_evidence);
         let mut instructions = parent.inherited_instructions().await;
         context.capture_project_instructions(&parent).await;
         instructions.project_snapshot = context.project_instructions.clone();
@@ -66,6 +71,8 @@ impl PreparedGuardianContext {
         .with_environments(context.environments())
         .with_node_repl_policy_eligibility(context.model_info.computer_use_review_required())
         .with_node_repl_policy(node_repl_policy);
+        // A header change requires a new client even when the rendered prompt is identical.
+        key.reviewer_header_model = reviewer_header_model;
         key.root_evidence = context.root_evidence.clone();
         key.root_review_version = root_review_version;
         key.parent_reset_version = history.reset_version;
@@ -100,6 +107,23 @@ impl PreparedGuardianContext {
         key.root_review_version = previous.reuse_key.root_review_version;
         key.parent_history_version = previous.reuse_key.parent_history_version;
         key == previous.reuse_key
+    }
+
+    /// Agent mail keeps the recipient's country and workspaces. Compare the
+    /// ready environments inherited at startup, ignoring reviewer-only permissions.
+    pub async fn can_share_session(&self, previous: &GuardianReviewSession) -> bool {
+        if !self.matches_session_configuration(previous) {
+            return false;
+        }
+        let current = previous.session.thread_config_snapshot().await;
+        let mut inherited = self.context.environments().turn_environments();
+        current.request_country == self.context.request_country
+            && current.environment_selections().iter().all(|selection| {
+                inherited
+                    .next()
+                    .is_some_and(|env| selection.has_same_workspace(&env.selection))
+            })
+            && inherited.next().is_none()
     }
 
     pub fn reuse_key(
@@ -194,6 +218,12 @@ impl PreparedGuardianContext {
                     &mut options.thread_extension_init,
                 );
         }
+        // Core checks the selected model and auth on each request attempt.
+        let mut headers = crate::guardian_review::reviewer_headers(&options.config);
+        if let Some(model) = &self.key.reviewer_header_model {
+            headers.model.clone_from(model);
+        }
+        options.thread_extension_init.insert(headers);
         (options, state)
     }
 
@@ -262,7 +292,7 @@ impl PreparedGuardianContext {
             io,
             cancel_token: cancellation,
             reuse_key: context,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
         }
     }
 }
@@ -454,6 +484,7 @@ pub(in crate::guardian) async fn prepare_review(
         Arc::clone(&params.parent_session),
         params.parent_context.clone(),
         params.spawn_config.clone(),
+        params.reviewer_header_model.clone(),
         &params.parent_history,
         &params.node_repl_policy,
         /*uses_root_evidence*/ true,
@@ -493,6 +524,7 @@ pub(super) fn prepare_prewarm(
             Arc::clone(&parent),
             context,
             config.spawn_config,
+            config.reviewer_header_model,
             &history,
             &config.node_repl_policy,
             uses_root_evidence,

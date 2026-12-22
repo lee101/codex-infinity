@@ -270,6 +270,7 @@ async fn inactive_thread_user_verification_preserves_foreground_stream() -> Resu
                 foreground_thread_id.to_string(),
                 "turn-foreground".to_string(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "message-foreground".to_string(),
                     text: "The foreground answer continues.".to_string(),
@@ -277,6 +278,7 @@ async fn inactive_thread_user_verification_preserves_foreground_stream() -> Resu
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0,

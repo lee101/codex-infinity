@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
@@ -46,7 +47,7 @@ pub(crate) struct HistoryEntry {
     /// Local image paths captured alongside `text_elements`.
     pub(crate) local_image_paths: Vec<PathBuf>,
     /// Remote image URLs restored with this draft.
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     /// Mention bindings for tool/app/skill references inside `text`.
     pub(crate) mention_bindings: Vec<MentionBinding>,
     /// Placeholder-to-payload pairs used to restore large paste content.
@@ -74,7 +75,7 @@ impl HistoryEntry {
     /// Creates a text-only history entry and decodes persisted mention bindings.
     ///
     /// Persistent history does not store attachments or original element metadata; selected task
-    /// and account tool elements are recovered from encoded links. Local in-session submissions
+    /// and tool elements are recovered from encoded links. Local in-session submissions
     /// should use the full `HistoryEntry` built by the composer; using `new` for a local
     /// image or paste submission would make recall lose placeholder ownership.
     pub(crate) fn new(text: String) -> Self {
@@ -129,7 +130,7 @@ impl HistoryEntry {
         text_elements: Vec<TextElement>,
         local_image_paths: Vec<PathBuf>,
         pending_pastes: Vec<(String, String)>,
-        remote_image_urls: Vec<String>,
+        remote_image_urls: Vec<Arc<str>>,
     ) -> Self {
         Self {
             text,

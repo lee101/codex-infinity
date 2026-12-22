@@ -5,6 +5,7 @@ use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ImageReference;
+use codex_protocol::models::McpOutputMode;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ToolResultMetadata;
 use codex_utils_path_uri::PathUri;
@@ -254,7 +255,7 @@ impl ToolOutput for JsonToolOutput {
 
 impl ToolOutput for codex_protocol::mcp::CallToolResult {
     fn log_output(&self) -> String {
-        let output = self.as_function_call_output_payload();
+        let output = self.as_function_call_output_payload(McpOutputMode::PreferStructured);
         // Do not fall back to serializing media or encrypted content into logs.
         output.body.to_text().unwrap_or_default()
     }
@@ -316,22 +317,22 @@ fn content_items_to_code_mode_result(items: &[FunctionCallOutputContentItem]) ->
             .iter()
             .filter_map(|item| match item {
                 FunctionCallOutputContentItem::InputText { text } if !text.trim().is_empty() => {
-                    Some(text.clone())
+                    Some(text.as_str())
                 }
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline { image_url },
                     ..
-                } if !image_url.trim().is_empty() => Some(image_url.clone()),
+                } if !image_url.trim().is_empty() => Some(image_url.as_ref()),
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::File { file_id },
                     ..
-                } if !file_id.trim().is_empty() => Some(file_id.clone()),
+                } if !file_id.trim().is_empty() => Some(file_id.as_str()),
                 FunctionCallOutputContentItem::InputAudio {
                     audio: AudioReference::Inline { audio_url },
-                } if !audio_url.trim().is_empty() => Some(audio_url.clone()),
+                } if !audio_url.trim().is_empty() => Some(audio_url.as_str()),
                 FunctionCallOutputContentItem::InputAudio {
                     audio: AudioReference::File { file_id },
-                } if !file_id.trim().is_empty() => Some(file_id.clone()),
+                } if !file_id.trim().is_empty() => Some(file_id.as_str()),
                 FunctionCallOutputContentItem::InputText { .. }
                 | FunctionCallOutputContentItem::InputImage { .. }
                 | FunctionCallOutputContentItem::InputAudio { .. }

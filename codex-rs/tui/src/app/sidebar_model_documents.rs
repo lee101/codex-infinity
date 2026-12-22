@@ -18,6 +18,7 @@ impl App {
         if self.chat_widget.thread_id() != Some(source)
             || self.zoomed_thread == Some(source)
             || width < MIN_SPLIT_WIDTH
+            || !server.supports_document_previews()
             || !self.document_preview_available(tui, server)
             || self.chat_widget.has_active_view()
             || self.divider_drag.is_some()
@@ -45,7 +46,7 @@ impl App {
             source,
             document.original_path,
             document.path,
-            document.location,
+            crate::markdown_render::PreviewTarget::File(document.location),
             DocumentOrigin::Model,
         )?;
         // Leave a live companion selected so its composer remains visible.

@@ -46,6 +46,7 @@ use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +90,11 @@ pub struct ThreadStartParams {
     pub service_tier: Option<Option<String>>,
     #[ts(optional = nullable)]
     pub cwd: Option<String>,
+    /// Reject the start before creating a thread if it would implicitly grant project trust.
+    /// Omit or set to false to use the usual trust behavior.
+    #[experimental("thread/start.disableImplicitProjectTrust")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_implicit_project_trust: bool,
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
     #[experimental("thread/start.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
@@ -145,8 +151,7 @@ pub struct ThreadStartParams {
     #[experimental("thread/start.daybreakEnabled")]
     #[ts(optional = nullable)]
     pub daybreak_enabled: Option<bool>,
-    /// False opts this new root out of Daybreak propagation unless managed policy
-    /// requires it. Omitted, null, or true uses the configured enrollment rule.
+    /// Ignored for compatibility with older clients. The configured propagation setting applies.
     #[experimental("thread/start.daybreakProgramPropagationEnrolled")]
     #[ts(optional = nullable)]
     pub daybreak_program_propagation_enrolled: Option<bool>,
@@ -158,6 +163,10 @@ pub struct ThreadStartParams {
     #[experimental("thread/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
+    /// Start a fresh ephemeral thread without inherited instructions, MCP or built-in tools.
+    #[experimental("thread/start.isolatedDynamicTools")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_dynamic_tools: bool,
     #[experimental("thread/start.dynamicTools")]
     #[serde(
         default,
@@ -202,6 +211,10 @@ pub struct MockExperimentalMethodResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadStartResponse {
+    /// True only when the host applied the requested dynamic-only startup policy.
+    #[experimental("thread/start.isolatedDynamicTools")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_dynamic_tools: bool,
     pub thread: Thread,
     pub model: String,
     pub model_provider: String,
@@ -2264,9 +2277,9 @@ pub struct ThreadImageReadParams {
 #[ts(export_to = "v2/")]
 pub enum ThreadImageReadResponse {
     /// The inline data URL from a user image.
-    Input { url: String },
+    Input { url: Arc<str> },
     /// The inline result from an image generation.
-    Generated { result: String },
+    Generated { result: Arc<str> },
 }
 
 /// EXPERIMENTAL - list ordinary and realtime thread history in rollout order.

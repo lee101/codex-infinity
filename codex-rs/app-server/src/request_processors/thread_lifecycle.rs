@@ -3,9 +3,11 @@ use super::thread_processor::THREAD_ITEMS_MAX_LIMIT;
 use super::thread_processor::thread_turns_page_size;
 use super::*;
 use crate::extensions::send_thread_warning;
+use crate::notification_media::without_notification_media;
 use crate::thread_state::ListenerStateCandidate;
 use crate::thread_state::SubscriptionRetention;
 use crate::thread_state::SubscriptionState;
+use codex_app_server_protocol::IntelligentUi;
 use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadQueueChangedNotification;
@@ -542,6 +544,16 @@ async fn start_listener(
         let mut replays = JoinSet::new();
         let mut mcp_turn_id = String::new();
         let mut mcp_result_ids = Vec::new();
+        let sender_for_current_subscribers = async || {
+            let subscribers = thread_state_manager
+                .subscribed_connection_ids(conversation_id)
+                .await;
+            ThreadScopedOutgoingMessageSender::new(
+                Arc::clone(&outgoing_for_task),
+                subscribers,
+                conversation_id,
+            )
+        };
         let shutdown_complete = loop {
             tokio::select! {
                 biased;
@@ -607,14 +619,7 @@ async fn start_listener(
                     {
                         continue;
                     }
-                    let subscribed_connection_ids = thread_state_manager
-                        .subscribed_connection_ids(conversation_id)
-                        .await;
-                    let thread_outgoing = ThreadScopedOutgoingMessageSender::new(
-                        outgoing_for_task.clone(),
-                        subscribed_connection_ids,
-                        conversation_id,
-                    );
+                    let thread_outgoing = sender_for_current_subscribers().await;
 
                     // Publish the committed receipt before turn/completed so completion
                     // remains the last notification for this terminal result.
@@ -1097,8 +1102,9 @@ async fn handle_pending_thread_resume_request(
     replays: &mut JoinSet<()>,
     mut pending: crate::thread_state::PendingThreadResumeRequest,
 ) {
-    let (active_turn_metadata, mut active_turn, active_page_params) = {
+    let (mut active_turn, active_page_params, evicted_agent_ids, mut in_progress_items) = {
         let state = thread_state.lock().await;
+        let projection = state.live_thread_projection();
         let active_page_params = pending.initial_turns_page.as_ref().filter(|params| {
             pending
                 .paginated_initial_turns_page
@@ -1107,22 +1113,35 @@ async fn handle_pending_thread_resume_request(
                     params.sort_direction != Some(SortDirection::Asc)
                         || (page.next_cursor.is_none()
                             && page.data.len() < thread_turns_page_size(params.limit))
-                        || state.active_turn_id().is_some_and(|active_turn_id| {
+                        || projection.current_turn_id().is_some_and(|active_turn_id| {
                             page.data.iter().any(|turn| turn.id == active_turn_id)
                         })
                 })
         });
         let items_view = if pending.include_turns {
-            Some(TurnItemsView::Full)
+            TurnItemsView::Full
+        } else if let Some(params) = active_page_params {
+            params.items_view.unwrap_or(TurnItemsView::Summary)
         } else {
-            active_page_params.map(|params| params.items_view.unwrap_or(TurnItemsView::Summary))
+            TurnItemsView::NotLoaded
         };
-        let active_turn =
-            items_view.and_then(|view| state.active_turn_snapshot_with_items_view(view));
+        // A legacy page is sliced later and may omit the current turn even with full items.
+        let includes_full_active_turn = pending.include_turns
+            || (pending.paginated_initial_turns_page.is_some()
+                && items_view == TurnItemsView::Full);
         (
-            state.active_turn_metadata_snapshot(),
-            active_turn,
+            projection.current_turn_snapshot(items_view),
             active_page_params,
+            if items_view == TurnItemsView::Full {
+                projection.evicted_agent_message_ids()
+            } else {
+                HashSet::new()
+            },
+            if includes_full_active_turn {
+                Vec::new()
+            } else {
+                projection.in_progress_items()
+            },
         )
     };
     if let Some(store) = pending.resume_cursor_store.as_deref()
@@ -1135,7 +1154,9 @@ async fn handle_pending_thread_resume_request(
                 .iter_mut()
                 .flat_map(|page| &mut page.data),
         );
-        if let Err(error) = restore_evicted_payloads(store, conversation_id, turn, stored).await {
+        if let Err(error) =
+            restore_evicted_payloads(store, conversation_id, turn, &evicted_agent_ids, stored).await
+        {
             outgoing.send_error(pending.request_id, error).await;
             return;
         }
@@ -1143,14 +1164,14 @@ async fn handle_pending_thread_resume_request(
     tracing::debug!(
         thread_id = %conversation_id,
         request_id = ?pending.request_id,
-        active_turn_present = active_turn_metadata.is_some(),
-        active_turn_id = ?active_turn_metadata.as_ref().map(|turn| turn.turn_id.as_str()),
-        active_turn_status = ?active_turn_metadata.as_ref().map(|turn| &turn.status),
+        active_turn_present = active_turn.is_some(),
+        active_turn_id = ?active_turn.as_ref().map(|turn| turn.id.as_str()),
+        active_turn_status = ?active_turn.as_ref().map(|turn| &turn.status),
         "composing running thread resume response"
     );
     let has_live_in_progress_turn =
         matches!(conversation.agent_status().await, AgentStatus::Running)
-            || active_turn_metadata
+            || active_turn
                 .as_ref()
                 .is_some_and(|turn| matches!(turn.status, TurnStatus::InProgress));
 
@@ -1167,8 +1188,13 @@ async fn handle_pending_thread_resume_request(
                 /*active_turn*/ None,
             );
         }
-        if let Some(active_turn) = active_turn.as_ref() {
-            merge_turn_history_with_active_turn(&mut thread.turns, active_turn.clone());
+        let full_turn = if pending.initial_turns_page.is_some() {
+            active_turn.clone()
+        } else {
+            active_turn.take()
+        };
+        if let Some(turn) = full_turn {
+            merge_turn_history_with_active_turn(&mut thread.turns, turn);
         }
     }
 
@@ -1181,6 +1207,8 @@ async fn handle_pending_thread_resume_request(
         thread_status.clone(),
         has_live_in_progress_turn,
     );
+    // Inline review pages use the delegate's ID, while replayed items use the parent's ID.
+    let active_turn_id = active_turn.as_ref().map(|turn| turn.id.clone());
     let mut initial_turns_page = if let Some(mut page) = pending.paginated_initial_turns_page.take()
     {
         if let (Some(active_turn), Some(params)) = (active_turn, active_page_params) {
@@ -1227,11 +1255,32 @@ async fn handle_pending_thread_resume_request(
         initial_turns_page = None;
     }
     if pending.redact_resume_payloads {
+        in_progress_items.retain_mut(|item| retain_redacted_resume_item(&mut item.item));
         redact_thread_resume_payloads(&mut thread.turns);
         if let Some(initial_turns_page) = initial_turns_page.as_mut() {
             redact_thread_resume_payloads(&mut initial_turns_page.data);
         }
     }
+
+    if let Some(id) = active_turn_id
+        && let Some(turn) = initial_turns_page
+            .as_ref()
+            .and_then(|page| page.data.iter().find(|turn| turn.id == id))
+    {
+        in_progress_items.retain(|started| {
+            turn.items_view != TurnItemsView::Full
+                && !turn.items.iter().any(|item| item.id() == started.item.id())
+        });
+    }
+    let omit_notification_media = conversation.enabled(Feature::OmitAppServerNotificationMedia);
+    let in_progress_notifications = in_progress_items.into_iter().map(|item| {
+        let notification = ServerNotification::ItemStarted(item);
+        if omit_notification_media {
+            without_notification_media(notification)
+        } else {
+            notification
+        }
+    });
 
     {
         let pending_thread_unloads = pending_thread_unloads.lock().await;
@@ -1334,6 +1383,11 @@ async fn handle_pending_thread_resume_request(
     outgoing
         .send_response_with_thread_originator(request_id, response, originator)
         .await;
+    for notification in in_progress_notifications {
+        outgoing
+            .send_server_notification_to_connections(&[connection_id], notification)
+            .await;
+    }
     // Warm metadata-only resumes skip history reconstruction. Cold paginated children can
     // replay usage using attribution captured before the listener was attached.
     if let Some(token_usage_turn_id) = token_usage_turn_id {
@@ -1446,25 +1500,34 @@ pub(super) async fn restore_evicted_payloads<'a>(
     store: &dyn ThreadStore,
     thread_id: ThreadId,
     turn: &mut Turn,
+    evicted_agent_ids: &HashSet<String>,
     stored: impl Iterator<Item = &'a mut Turn>,
 ) -> Result<(), JSONRPCErrorError> {
     restore_evicted_mcp_results(store, thread_id, turn).await?;
-    restore_evicted_agent_text(store, thread_id, turn, stored).await
+    restore_evicted_agent_content(store, thread_id, turn, evicted_agent_ids, stored).await
 }
 
-async fn restore_evicted_agent_text<'a>(
+async fn restore_evicted_agent_content<'a>(
     store: &dyn ThreadStore,
     thread_id: ThreadId,
     turn: &mut Turn,
+    evicted_agent_ids: &HashSet<String>,
     stored: impl Iterator<Item = &'a mut Turn>,
 ) -> Result<(), JSONRPCErrorError> {
-    // Live history skips empty assistant completions, so every empty slot was evicted.
+    if evicted_agent_ids.is_empty() {
+        return Ok(());
+    }
     let mut missing: HashMap<_, _> = turn
         .items
         .iter_mut()
         .filter_map(|item| match &mut item.payload {
-            ThreadItemPayload::AgentMessage { id, text, .. } if text.is_empty() => {
-                Some((HistoryItemId(Cow::Borrowed(id)), text))
+            ThreadItemPayload::AgentMessage {
+                id,
+                text,
+                intelligent_ui,
+                ..
+            } if evicted_agent_ids.contains(id) => {
+                Some((HistoryItemId(Cow::Borrowed(id)), (text, intelligent_ui)))
             }
             _ => None,
         })
@@ -1473,7 +1536,7 @@ async fn restore_evicted_agent_text<'a>(
         return Ok(());
     }
     for stored in stored.filter(|stored| stored.id == turn.id) {
-        fill_agent_text(&mut missing, std::mem::take(&mut stored.items));
+        fill_agent_content(&mut missing, std::mem::take(&mut stored.items));
         if missing.is_empty() {
             return Ok(());
         }
@@ -1482,7 +1545,7 @@ async fn restore_evicted_agent_text<'a>(
     let ids: Vec<_> = missing.keys().cloned().collect();
     for chunk in ids.chunks(THREAD_ITEMS_MAX_LIMIT) {
         let saved = read_evicted_items(store, thread_id, &turn.id, chunk).await?;
-        fill_agent_text(&mut missing, saved.data.into_iter().map(|entry| entry.item));
+        fill_agent_content(&mut missing, saved.data.into_iter().map(|entry| entry.item));
     }
     if missing.is_empty() {
         Ok(())
@@ -1494,16 +1557,22 @@ async fn restore_evicted_agent_text<'a>(
     }
 }
 
-fn fill_agent_text(
-    missing: &mut HashMap<HistoryItemId<'_>, &mut String>,
+fn fill_agent_content(
+    missing: &mut HashMap<HistoryItemId<'_>, (&mut String, &mut Option<IntelligentUi>)>,
     items: impl IntoIterator<Item = ThreadItem>,
 ) {
     for item in items {
-        if let ThreadItemPayload::AgentMessage { id, text, .. } = item.payload
-            && !text.is_empty()
-            && let Some(slot) = missing.remove(&HistoryItemId(Cow::Owned(id)))
+        if let ThreadItemPayload::AgentMessage {
+            id,
+            text,
+            intelligent_ui,
+            ..
+        } = item.payload
+            && (!text.is_empty() || intelligent_ui.is_some())
+            && let Some((live_text, live_ui)) = missing.remove(&HistoryItemId(Cow::Owned(id)))
         {
-            *slot = text;
+            *live_text = text;
+            *live_ui = intelligent_ui;
         }
     }
 }

@@ -3,6 +3,7 @@ use codex_guardian_context::AudioTranscript;
 use codex_guardian_context::CollectedContext;
 use codex_guardian_context::ContextProfile;
 use codex_guardian_context::GuardianRootMessage;
+use codex_guardian_context::HistoryScope;
 use codex_guardian_context::SectionError;
 use codex_guardian_context::SectionHistory;
 use codex_guardian_context::SectionHistoryItem;
@@ -42,6 +43,7 @@ impl GuardianReviewContext {
 pub(crate) enum GuardianTranscriptHistory<'a> {
     Retained(&'a dyn ConversationHistorySnapshot),
     LoadedParentCheckpoint(&'a dyn ConversationHistorySnapshot),
+    Actor(&'a dyn ConversationHistorySnapshot, HistoryScope),
 }
 
 /// Builds the guardian user content items from:
@@ -83,10 +85,12 @@ pub(crate) async fn build_guardian_prompt_items(
 }
 
 /// Captured request sources and host cursor facts, before request-size preparation.
+#[derive(Clone)]
 pub(super) struct CollectedGuardianPrompt {
     pub(super) sections: CollectedContext,
     pub(super) profile: ContextProfile,
     pub(super) history_version: u64,
+    pub(super) review_context_revision: u64,
     pub(super) session_id: String,
     pub(super) node_repl_evidence_sequence: u64,
 }
@@ -136,13 +140,20 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     is_selected_exec_output: Option<&SelectedExecOutputPredicate<'_>>,
     reviewed_node_repl_evidence_sequence: u64,
 ) -> anyhow::Result<CollectedGuardianPrompt> {
-    let (history, use_parent_checkpoint) = match transcript_history {
-        GuardianTranscriptHistory::Retained(history) => (history, false),
-        GuardianTranscriptHistory::LoadedParentCheckpoint(history) => (history, true),
+    let (history, use_parent_checkpoint, scope) = match transcript_history {
+        GuardianTranscriptHistory::Retained(history) => {
+            (history, false, HistoryScope::Conversation)
+        }
+        GuardianTranscriptHistory::LoadedParentCheckpoint(history) => {
+            (history, true, HistoryScope::Conversation)
+        }
+        GuardianTranscriptHistory::Actor(history, scope) => (history, false, scope),
     };
-    super::permissions::check_environment_id(request.target_environment_id())?;
+    let uses_root_authorization = scope == HistoryScope::Conversation;
     let evidence_mode = parent_context
-        .map(|context| node_repl_review_evidence_mode(context.turn()))
+        .map(|context| {
+            node_repl_review_evidence_mode(&context.turn().config.features, &context.model_info)
+        })
         .unwrap_or(NodeReplReviewEvidenceMode::Disabled);
     let node_repl_transcripts_enabled = evidence_mode != NodeReplReviewEvidenceMode::Disabled;
     let node_repl_result_token_limit = if node_repl_transcripts_enabled {
@@ -150,11 +161,23 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     } else {
         GUARDIAN_MAX_TOOL_ENTRY_TOKENS
     };
-    let config = session.get_config().await;
-    let root_authorization = session
-        .guardian_root_snapshot()
-        .await?
-        .and_then(|snapshot| snapshot.request_candidates);
+    let config = if uses_root_authorization {
+        super::permissions::check_environment_id(request.target_environment_id())?;
+        session.get_config().await
+    } else {
+        let context = parent_context.ok_or_else(|| anyhow::anyhow!("missing actor turn"))?;
+        std::sync::Arc::clone(&context.turn().config)
+    };
+    let root = if uses_root_authorization
+        || session.session_id() != codex_protocol::SessionId::from(session.thread_id)
+    {
+        session
+            .guardian_root_snapshot()
+            .await?
+            .and_then(|snapshot| snapshot.request_candidates)
+    } else {
+        None
+    };
     let budget_config = parent_context.map_or(&config, |context| &context.turn().config);
     let budgeting = budget_config.guardian_context_budgeting();
     let retained_context = history
@@ -162,6 +185,7 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         .map(|context| budgeting.retained_message_view(context));
     let trusted_user_inputs = retained_context
         .as_deref()
+        .filter(|_| uses_root_authorization)
         .map(codex_guardian_context::collect_verified_answer_candidates)
         .unwrap_or_default();
     let planned_action = planned_action(
@@ -171,7 +195,7 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         budget_config.guardian_sync_elastic_budget.as_ref(),
     )?;
     let permissions = super::permissions::for_request(&request, parent_context)?;
-    let node_repl_snapshot = if node_repl_transcripts_enabled {
+    let node_repl_snapshot = if uses_root_authorization && node_repl_transcripts_enabled {
         session
             .services
             .thread_extension_data
@@ -207,6 +231,7 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         None => config.guardian_transcript_mode,
     };
     let recorded_root = parent_context
+        .filter(|_| uses_root_authorization)
         .and_then(|context| context.root_evidence.as_deref())
         .map(super::recorded_tool_call::root_messages)
         .unwrap_or_default();
@@ -216,11 +241,12 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
             history,
             retained_context: retained_context.as_deref(),
             use_parent_checkpoint,
+            scope,
         },
         transcript: &profile.transcript,
         is_selected_exec_output,
         root_conversation: &recorded_root,
-        root_conversation_candidates: root_authorization.as_ref(),
+        root_conversation_candidates: root.as_ref(),
         trusted_user_answers: &trusted_user_inputs,
         planned_action: Some(&planned_action),
         permissions: permissions.as_ref(),
@@ -238,6 +264,7 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         } else {
             history.review_history_version()
         },
+        review_context_revision: history.guardian_review_context_revision(),
         session_id: session.thread_id.to_string(),
         node_repl_evidence_sequence,
     })
@@ -266,9 +293,14 @@ struct GuardianReviewHistory<'a> {
     history: &'a dyn ConversationHistorySnapshot,
     retained_context: Option<&'a codex_history::RetainedContext>,
     use_parent_checkpoint: bool,
+    scope: HistoryScope,
 }
 
 impl SectionHistory for GuardianReviewHistory<'_> {
+    fn scope(&self) -> HistoryScope {
+        self.scope
+    }
+
     fn audio_transcripts_for<'a>(
         &'a self,
         item: &'a ResponseItem,
@@ -319,6 +351,10 @@ impl SectionHistory for GuardianReviewHistory<'_> {
 struct FilteredGuardianHistory<'a>(&'a dyn SectionHistory);
 
 impl SectionHistory for FilteredGuardianHistory<'_> {
+    fn scope(&self) -> HistoryScope {
+        self.0.scope()
+    }
+
     fn audio_transcripts_for<'a>(
         &'a self,
         item: &'a ResponseItem,

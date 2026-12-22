@@ -2,6 +2,9 @@
 
 use super::AuthManager;
 use super::CodexAuth;
+use crate::OAuthSessionBinding;
+use sha2::Digest;
+use sha2::Sha256;
 use std::sync::Arc;
 
 /// An account owner within a particular credential source, retained by in-flight work.
@@ -9,6 +12,7 @@ use std::sync::Arc;
 pub struct AuthOwner {
     manager: Arc<AuthManager>,
     generation: u64,
+    oauth: Option<Arc<OAuthSessionBinding>>,
 }
 
 impl AuthOwner {
@@ -16,22 +20,73 @@ impl AuthOwner {
         Self {
             manager,
             generation,
+            oauth: None,
         }
     }
 
-    /// Watch credential changes from the source that owns this work.
+    /// Scope work to both the selected primary account and its provider session.
+    pub fn with_oauth(mut self, binding: OAuthSessionBinding) -> Self {
+        self.oauth = Some(Arc::new(binding));
+        self
+    }
+
+    /// Match local preferences across restarts without storing credentials or account IDs.
+    /// This is only an identity check. It confers no access to a service.
+    pub fn chatgpt_preference_key(&self) -> Option<String> {
+        let auth = self
+            .manager
+            .auth_cached()
+            .filter(CodexAuth::is_chatgpt_auth)?;
+        let user = auth.get_chatgpt_user_id()?;
+        let workspace = auth.get_account_id()?;
+        if user.trim().is_empty()
+            || workspace.trim().is_empty()
+            || self.manager.auth_owner_for(&auth)?.generation != self.generation
+            || !self.is_current()
+        {
+            return None;
+        }
+        // Older clients can drop login metadata on a same-account refresh.
+        let identity = (auth.api_auth_mode(), user, workspace);
+        Some(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).ok()?)
+        ))
+    }
+
+    /// Watch primary credential revisions. Use `changed` for owner cancellation.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<AuthChangeState> {
         self.manager.auth_change_state_receiver()
     }
 
     pub fn is_current(&self) -> bool {
         self.changes().borrow().owner_generation == self.generation
+            && self
+                .oauth
+                .as_ref()
+                .is_none_or(|binding| binding.is_current())
+    }
+
+    /// Wait for a local owner change, ignoring same-session credential refreshes.
+    pub async fn changed(&self) {
+        let mut changes = self.changes();
+        let primary = changes.wait_for(|state| state.owner_generation != self.generation);
+        if let Some(binding) = &self.oauth {
+            tokio::select! {
+                _ = primary => {},
+                () = binding.changed() => {},
+            }
+        } else {
+            let _ = primary.await;
+        }
     }
 }
 
 impl PartialEq for AuthOwner {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.manager, &other.manager) && self.generation == other.generation
+        Arc::ptr_eq(&self.manager, &other.manager)
+            && self.generation == other.generation
+            && self.oauth == other.oauth
     }
 }
 

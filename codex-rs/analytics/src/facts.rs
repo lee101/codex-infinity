@@ -212,6 +212,7 @@ pub struct TurnResolvedConfigFact {
     pub guardian_v2_enabled: bool,
     pub multi_agent_version: codex_protocol::protocol::MultiAgentVersion,
     pub sandbox_network_access: bool,
+    pub windows_mxc_opt_out: bool,
     pub collaboration_mode: ModeKind,
     pub personality: Option<Personality>,
     pub workspace_kind: Option<String>,
@@ -624,6 +625,10 @@ pub(crate) enum CustomAnalyticsFact {
     SubAgentThreadStarted(SubAgentThreadStartedInput),
     Compaction(Box<CodexCompactionEvent>),
     Goal(Box<CodexGoalEvent>),
+    ModelFallback {
+        event: Box<crate::CodexModelFallbackEvent>,
+        occurred_at_ms: u64,
+    },
     ThreadHintStatus(Box<crate::thread_hint::ThreadHintStatusEvent>),
     McpRuntimeRefresh(Box<crate::mcp_runtime_refresh::McpRuntimeRefreshEvent>),
     GuardianReview(Box<GuardianReviewEventParams>),

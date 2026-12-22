@@ -469,6 +469,12 @@ pub struct ModelInfo {
     /// Default layout when the client has not explicitly selected one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_catalog_layout: Option<SkillCatalogLayout>,
+    /// Defer native skill tools on models with tool search or Code Mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_skill_tools: Option<bool>,
+    /// Use concise skill tool descriptions independently of catalog layout and exposure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_skill_tool_descriptions: Option<bool>,
     #[serde(default)]
     pub include_skills_usage_instructions: bool,
     #[serde(default)]
@@ -514,6 +520,9 @@ pub struct ModelInfo {
     /// Opt in to the message_user namespace and tool search for asynchronous messaging.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred_message_user_tools: bool,
+    /// Keep environment IDs in context and expose details through the environment_info tool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_environment_context: bool,
     /// Whether experimental context management may be activated at session startup.
     #[serde(default)]
     pub supports_experimental_context: bool,
@@ -556,9 +565,18 @@ pub struct ModelInfo {
     /// Abbreviate host skill paths when enabled. If absent, use the runtime feature setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress_skill_paths: Option<bool>,
+    /// Opaque refresh hint for this row. Only the catalog ETag can renew the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub model_etag: Option<String>,
     /// Omit host skill paths when skills.read is available. If absent, use the runtime feature setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pathless_host_skills: Option<bool>,
+    /// WorldState section IDs and individual additional context keys to inject eagerly.
+    /// When the context getter is enabled, an absent, null, or empty list defers every eligible key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injected_additional_context_keys: Option<Vec<String>>,
 }
 
 /// Where model metadata was obtained during local catalog resolution.
@@ -624,11 +642,19 @@ impl ModelInfo {
 ///
 /// `instructions_template`: Formerly a personality template, now literal text. The name is
 /// retained for model catalog compatibility.
+#[serde_with::serde_as]
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct ModelMessages {
+    /// Optional framing for the conversation retained after async compaction.
+    /// The trigger and removal of intervening reasoning are independent of this pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_compaction: Option<AsyncCompactionMessages>,
     /// Optional time budget for each root Persistent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_turn_budget: Option<PersistentTurnBudget>,
+    /// Advisory cost units for a root Persistent turn, in place of a deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_cost_budget: Option<PersistentCostBudget>,
     /// Model-owned Apps usage guidance, subject to existing Apps availability and authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<AppsMessages>,
@@ -658,6 +684,20 @@ pub struct ModelMessages {
     /// Replacement confirmation-policy documents forwarded in actor MCP request metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_policies: Option<ConfirmationPolicies>,
+    /// Guide for models that can produce interactive replies on an eligible Desktop turn.
+    #[serde_as(deserialize_as = "serde_with::DefaultOnError")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intelligent_ui_instructions: Option<CodexCachedStr>,
+}
+
+/// Literal developer messages around the items appended since the summary's snapshot.
+/// Both must be nonblank and at most 512 UTF-8 bytes each to take effect.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
+pub struct AsyncCompactionMessages {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_suffix: Option<CodexCachedStr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_suffix: Option<CodexCachedStr>,
 }
 
 /// Instructions and duration for one root Persistent turn.
@@ -678,6 +718,22 @@ impl PersistentTurnBudget {
     pub fn effective_refresh_interval_seconds(&self) -> Option<u32> {
         self.refresh_interval_seconds.filter(|seconds| *seconds > 0)
     }
+}
+
+/// Prices in the same units as the model's system instructions.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
+pub struct PersistentCostBudget {
+    #[ts(type = "number")]
+    pub initial_budget: serde_json::Number,
+    #[ts(type = "number")]
+    pub cost_per_second: serde_json::Number,
+    #[ts(type = "number")]
+    pub cost_per_prefill_token: serde_json::Number,
+    #[ts(type = "number")]
+    pub cost_per_decode_token: serde_json::Number,
+    /// Renew on the next request after this interval, just like a Persistent deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_interval_seconds: Option<u32>,
 }
 
 /// Literal model-owned Apps guidance inside the existing developer fragment markers.
@@ -893,6 +949,12 @@ pub struct ModelTokenBudgetConfig {
     pub enabled: bool,
     #[serde(default)]
     pub use_history_notes_extension: bool,
+    /// Expose hosted history and notes tools only inside Code Mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_notes_tools_in_code_mode: bool,
+    /// Omission keeps the original hosted history and notes contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_notes_api_version: Option<String>,
     pub reminder_threshold_tokens: i64,
     pub reminder_message_template: CodexCachedStr,
     pub guidance_message: CodexCachedStr,
@@ -1295,6 +1357,8 @@ mod tests {
             upgrade: None,
             model_messages: spec,
             skill_catalog_layout: None,
+            defer_skill_tools: None,
+            short_skill_tool_descriptions: None,
             include_skills_usage_instructions: false,
             include_plugin_usage_instructions: false,
             include_apps_usage_instructions: false,
@@ -1315,6 +1379,7 @@ mod tests {
             input_modalities: default_input_modalities(),
             supports_search_tool: false,
             deferred_message_user_tools: false,
+            defer_environment_context: false,
             supports_experimental_context: false,
             use_responses_lite: false,
             supports_reasoning_effort_updates: false,
@@ -1329,7 +1394,9 @@ mod tests {
             multi_agent_tools_in_code_mode: None,
             code_mode_all_tools_schema: None,
             compress_skill_paths: None,
+            model_etag: None,
             pathless_host_skills: None,
+            injected_additional_context_keys: None,
         }
     }
     #[test]
@@ -1917,14 +1984,35 @@ mod tests {
     }
 
     #[test]
+    fn models_response_ignores_a_malformed_intelligent_ui_guide() {
+        let catalog = ModelsResponse {
+            models: vec![test_model(Some(ModelMessages {
+                instructions_template: Some("Keep the model instructions.".into()),
+                ..Default::default()
+            }))],
+        };
+        let mut value = serde_json::to_value(&catalog).expect("serialize catalog");
+        value["models"][0]["model_messages"]["intelligent_ui_instructions"] =
+            serde_json::json!({"unexpected": "object"});
+
+        let decoded: ModelsResponse = serde_json::from_value(value).expect("decode catalog");
+        assert_eq!(decoded, catalog);
+    }
+
+    #[test]
     fn models_response_prefers_template_and_preserves_message_siblings() {
         let messages = ModelMessages {
+            async_compaction: Some(AsyncCompactionMessages {
+                before_suffix: Some("Later events follow.".into()),
+                after_suffix: Some("Continue from the latest event.".into()),
+            }),
             apps: Some(AppsMessages {
                 usage_instructions: Some("Literal Apps {{guidance}}".into()),
             }),
             plugins: None,
             content_filter_guidance: Some("Offer a permitted alternative.".into()),
             persistent_instructions: Some("Persistent catalog instructions".into()),
+            persistent_cost_budget: None,
             persistent_turn_budget: Some(PersistentTurnBudget {
                 instructions: "Check the report.".into(),
                 deadline_template: "Finish by {{ deadline }}.".into(),
@@ -1997,6 +2085,7 @@ mod tests {
                 }),
                 ..Default::default()
             }),
+            intelligent_ui_instructions: Some("Use interactive controls when helpful.".into()),
         };
         let mut value = serde_json::to_value(ModelsResponse {
             models: vec![test_model(Some(messages.clone()))],
@@ -2082,6 +2171,7 @@ mod tests {
         assert!(!model.supports_image_detail_original);
         assert_eq!(model.web_search_tool_type, WebSearchToolType::Text);
         assert!(!model.supports_search_tool);
+        assert!(!model.defer_environment_context);
         assert!(!model.supports_experimental_context);
         assert!(!model.use_responses_lite);
         assert!(!model.supports_reasoning_effort_updates);
@@ -2091,6 +2181,34 @@ mod tests {
         assert_eq!(model.auto_review_model_override, None);
         assert_eq!(model.tool_mode, None);
         assert_eq!(model.multi_agent_reasoning_effort, None);
+    }
+
+    #[test]
+    fn model_info_preserves_independent_skill_tool_options() {
+        let mut model = test_model(/*spec*/ None);
+        let mut catalog = serde_json::to_value(&model).unwrap();
+        catalog["defer_skill_tools"] = serde_json::Value::Null;
+        catalog["short_skill_tool_descriptions"] = serde_json::Value::Null;
+        assert_eq!(serde_json::from_value::<ModelInfo>(catalog).unwrap(), model);
+        for (defer, short) in [
+            (None, None),
+            (Some(true), None),
+            (None, Some(false)),
+            (Some(false), Some(true)),
+        ] {
+            model.defer_skill_tools = defer;
+            model.short_skill_tool_descriptions = short;
+            let json = serde_json::to_value(&model).unwrap();
+            assert_eq!(
+                json.get("defer_skill_tools"),
+                defer.map(serde_json::Value::Bool).as_ref()
+            );
+            assert_eq!(
+                json.get("short_skill_tool_descriptions"),
+                short.map(serde_json::Value::Bool).as_ref()
+            );
+            assert_eq!(serde_json::from_value::<ModelInfo>(json).unwrap(), model);
+        }
     }
 
     #[test]
@@ -2425,6 +2543,7 @@ mod tests {
                 Some(ModelAccessPrograms {
                     cyber: vec![],
                     daybreak_availability: Default::default(),
+                    has_unknown_cyber_programs: false,
                 }),
             ),
             (
@@ -2433,6 +2552,7 @@ mod tests {
                 })),
                 Some(ModelAccessPrograms {
                     daybreak_availability: Default::default(),
+                    has_unknown_cyber_programs: true,
                     cyber: vec![
                         CyberAccessProgram::Standard,
                         CyberAccessProgram::DaybreakBlue,
@@ -2476,6 +2596,7 @@ mod tests {
                             CyberAccessProgram::DaybreakRed,
                         ],
                         daybreak_availability: expected_availability,
+                        has_unknown_cyber_programs: true,
                     }),
                 )
             }),

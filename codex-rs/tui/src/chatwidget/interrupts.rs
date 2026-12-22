@@ -160,7 +160,7 @@ impl QueuedInterrupt {
                 matches!(request, ResolvedAppServerRequest::McpElicitation {
                     server_name,
                     request_id: resolved_request_id,
-                } if params.server_name == server_name.as_str() && request_id == resolved_request_id)
+                } | ResolvedAppServerRequest::AppSignIn { server_name, request_id: resolved_request_id, .. } if params.server_name == server_name.as_str() && request_id == resolved_request_id)
             }
             QueuedInterrupt::RequestPermissions(ev) => {
                 matches!(request, ResolvedAppServerRequest::PermissionsApproval { request_id, .. }
@@ -217,6 +217,7 @@ mod tests {
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: call_id.to_string(),
             command: "true".to_string(),
             cwd: AbsolutePathBuf::current_dir().expect("current dir").into(),

@@ -4,6 +4,7 @@
 use super::*;
 
 use crate::app_event::VoiceControl;
+use std::future::Future;
 
 use super::thread_views::ThreadView;
 use crate::backend_id::ThreadKey;
@@ -75,6 +76,62 @@ impl ThreadViews {
 }
 
 impl App {
+    pub(super) async fn dispatch_cloud_voice_request(
+        &self,
+        request: impl Future<Output = Option<AppEvent>> + Send + 'static,
+    ) {
+        let events = self.app_event_tx.clone();
+        let mut send_result = Box::pin(async move {
+            if let Some(event) = request.await {
+                events.send(event);
+            }
+        });
+        // Enter the Cloud request queue before another UI event can submit a request.
+        // If the queue is full, its sender reserves capacity in FIFO order.
+        if futures::poll!(tokio::task::unconstrained(send_result.as_mut())).is_pending() {
+            tokio::spawn(send_result);
+        }
+    }
+
+    pub(super) fn recover_voice_transport_error(
+        &mut self,
+        thread: ThreadId,
+        error: &color_eyre::Report,
+    ) -> bool {
+        self.backend_registry.owner(thread) == Some(self.selected_backend_id())
+            && self.recover_transport_error(error)
+    }
+
+    pub(super) fn handle_realtime_start_result(&mut self, thread_id: ThreadId, result: Result<()>) {
+        if let Err(error) = result
+            && !self.recover_voice_transport_error(thread_id, &error)
+            && let Some(owner) = self.voice_widget_for_thread(thread_id)
+        {
+            owner.on_realtime_error(
+                format!("Voice conversation failed: {error:#}"),
+                crate::chatwidget::RealtimeFailureCause::AppServerRequest,
+            );
+        }
+    }
+
+    /// Voice commands can outlive the displayed widget, even across a Local/Cloud switch.
+    pub(super) fn voice_backend_for_event(
+        &self,
+        event: &AppEvent,
+    ) -> Option<crate::backend_id::BackendId> {
+        let thread = match event {
+            AppEvent::CodexOp(
+                AppCommand::RealtimeConversationStart { thread_id, .. }
+                | AppCommand::RealtimeConversationStop { thread_id }
+                | AppCommand::RealtimeConversationSpeech { thread_id, .. },
+            )
+            | AppEvent::StopRealtimeConversation { thread_id }
+            | AppEvent::RealtimeCallCreated { thread_id, .. } => *thread_id,
+            _ => return None,
+        };
+        self.backend_registry.owner(thread)
+    }
+
     pub(super) fn voice_owner_thread_id(&self) -> Option<ThreadId> {
         self.background_voice
             .as_deref()
@@ -93,6 +150,10 @@ impl App {
         thread_id: ThreadId,
     ) -> Result<()> {
         if let Some(owner) = self.voice_owner_thread_id()
+            && self
+                .backend_registry
+                .owner(owner)
+                .is_none_or(|backend| backend == app_server.backend_id())
             && (owner == thread_id
                 || app_server
                     .thread_read(owner, /*include_turns*/ false)
@@ -135,6 +196,7 @@ impl App {
             }
         } else if matches!(control, VoiceControl::Toggle)
             && !self.reconnect.offline
+            && !self.archive_blocks_chat()
             && self.ensure_voice_account().await
         {
             // Preserve the ended owner's transcript before allowing another call.
@@ -193,6 +255,16 @@ impl App {
             owner.reset_realtime_conversation();
             owner.finish_closed_turn();
         }
+        // Capture ordering before foreground delivery is queued or a parked owner runs.
+        if matches!(
+            notification,
+            ServerNotification::ThreadRealtimeError(_)
+                | ServerNotification::ThreadRealtimeClosed(_)
+        ) && self.voice_owner_thread_id() == Some(thread_id)
+            && let Some(owner) = self.voice_widget_for_thread(thread_id)
+        {
+            owner.observe_realtime_terminal(notification);
+        }
         if let Some(owner) = self.background_voice.as_mut()
             && owner.thread_id() == Some(thread_id)
         {
@@ -201,7 +273,7 @@ impl App {
         if self
             .background_voice
             .as_ref()
-            .is_some_and(|owner| !owner.may_receive_realtime_transcripts())
+            .is_some_and(|owner| !owner.realtime_conversation_is_running())
         {
             self.retire_background_voice();
         }

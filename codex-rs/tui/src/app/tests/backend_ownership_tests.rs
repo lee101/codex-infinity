@@ -2,7 +2,9 @@
 
 use super::start_recording_app_server;
 use super::*;
+use crate::app_server_session::ResumeClaim;
 use crate::app_server_session::ResumeModelSettings;
+use crate::app_server_session::SideChatStorage;
 use crate::backend_id::BackendId;
 use crate::chatwidget::tests::helpers::assert_pending_steers_unadmitted;
 use crate::session_start::SessionStartAction;
@@ -158,6 +160,199 @@ async fn foreign_backend_selection_cannot_resume_same_id_or_unarchive() -> Resul
 }
 
 #[tokio::test]
+async fn cancelled_saved_opening_keeps_a_concurrent_background_subscription() -> Result<()> {
+    use futures::FutureExt;
+
+    let mut app = make_test_app().await;
+    let (mut server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let target = thread_attachment::Target {
+        backend_id: server.backend_id(),
+        parent: ThreadId::new(),
+        child: ThreadId::new(),
+    };
+    let incoming = thread_attachment::Incoming::begin(&mut app, &mut server, target).await;
+    let sender = server.task_tool_sender(app.app_event_tx.clone());
+    let mut registered = sender
+        .background_resumes
+        .for_thread(target.child)
+        .lock_owned()
+        .await;
+    let mut release = incoming
+        .discard(&mut app, target, /*subscribed*/ true)
+        .await
+        .expect("unclaimed saved opening");
+    assert!(release.as_mut().now_or_never().is_none());
+    *registered = true;
+    drop(registered);
+    release.await?;
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.method != "thread/unsubscribe")
+    );
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_release_preserves_only_a_competing_foreground_resume() -> Result<()> {
+    use futures::FutureExt;
+
+    let mut app = make_test_app().await;
+    let (mut server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let sender = server.task_tool_sender(app.app_event_tx.clone());
+    for reopened in [true, false] {
+        let target = thread_attachment::Target {
+            backend_id: server.backend_id(),
+            parent: ThreadId::new(),
+            child: ThreadId::new(),
+        };
+        let incoming = thread_attachment::Incoming::begin(&mut app, &mut server, target).await;
+        let registered = sender
+            .background_resumes
+            .for_thread(target.child)
+            .lock_owned()
+            .await;
+        // A failed worker retains the saved opening's claim past discard.
+        let worker = server.resume_locks.for_thread(target.child);
+        *worker.lock().await = ResumeClaim::SavedChat;
+        let mut release = incoming
+            .discard(&mut app, target, /*subscribed*/ true)
+            .await
+            .expect("unclaimed saved opening");
+        assert!(release.as_mut().now_or_never().is_none());
+        if reopened {
+            *server.resume_locks.for_thread(target.child).lock().await = ResumeClaim::Foreground;
+            app.ensure_thread_channel(target.child).mark_live();
+        }
+        drop(worker);
+        drop(registered);
+        release.await?;
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "thread/unsubscribe")
+                .count(),
+            usize::from(!reopened),
+        );
+    }
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_background_resume_releases_only_unclaimed_subscriptions() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.bind_test_backend(server.backend_id());
+    let selected = ThreadId::new();
+    app.bind_thread_view(Some(selected));
+    let registered = ThreadId::new();
+    let picker_only = ThreadId::new();
+    let replay = ThreadId::new();
+    let live = ThreadId::new();
+    app.upsert_agent_picker_thread(
+        picker_only,
+        /*agent_nickname*/ None,
+        /*agent_role*/ None,
+        /*is_closed*/ true,
+    );
+    app.ensure_thread_channel(replay).mark_replay_only();
+    app.ensure_thread_channel(live).mark_live();
+    for thread in [replay, live] {
+        app.threads.side_threads.insert(
+            thread,
+            SideThreadState {
+                storage: SideChatStorage::Attached,
+                ..SideThreadState::new(selected)
+            },
+        );
+    }
+    let view = server.request_view();
+    app.threads
+        .overview
+        .dispatched_requests
+        .entry(registered)
+        .or_default();
+    for (thread_id, unclaimed) in [
+        (ThreadId::new(), true),
+        (picker_only, true),
+        (replay, true),
+        (live, false),
+        (selected, false),
+        (registered, false),
+    ] {
+        let (release, receiver) = tokio::sync::oneshot::channel();
+        let event = AppEvent::DynamicToolResumeFailed {
+            backend_id: Some(server.backend_id()),
+            thread_id,
+            release,
+        };
+        Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        let release = receiver.await;
+        assert_eq!(release.is_ok(), unclaimed);
+        if let Ok(reservation) = release {
+            let guard = reservation.lock_owned().await;
+            assert_eq!(*guard, ResumeClaim::Unclaimed);
+            let lock = view.resume_locks.for_thread(thread_id);
+            assert!(lock.try_lock().is_err());
+            drop(guard);
+            assert!(lock.try_lock().is_ok());
+        }
+    }
+    for claim in [ResumeClaim::Unclaimed, ResumeClaim::Foreground] {
+        let thread_id = ThreadId::new();
+        let mut foreground = view.resume_locks.for_thread(thread_id).lock_owned().await;
+        let (release, receiver) = tokio::sync::oneshot::channel();
+        let event = AppEvent::DynamicToolResumeFailed {
+            backend_id: Some(server.backend_id()),
+            thread_id,
+            release,
+        };
+        Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        let reservation = receiver.await?;
+        assert!(reservation.try_lock().is_err());
+        *foreground = claim;
+        drop(foreground);
+        assert_eq!(*reservation.lock().await, claim);
+    }
+    // SavedChatPrepared may still be queued when a failed worker checks
+    // ownership of a thread that currently only has replay data.
+    let mut attachment = server.attachment_view(replay);
+    *attachment.resume_locks.for_thread(replay).lock().await = ResumeClaim::SavedChat;
+    let metadata = attachment.take_attachment_metadata(replay);
+    drop(attachment);
+    assert_eq!(
+        *view.resume_locks.for_thread(replay).lock().await,
+        ResumeClaim::SavedChat
+    );
+    drop(metadata);
+    assert_eq!(
+        *view.resume_locks.for_thread(replay).lock().await,
+        ResumeClaim::Unclaimed
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn selected_view_reserves_its_thread_before_backend_registration() -> Result<()> {
     let mut app = make_test_app().await;
     let owner = app.selected_backend_id();
@@ -205,7 +400,6 @@ async fn startup_fallback_requires_no_established_backend() -> Result<()> {
         target.preserve_selected_backend(&selection);
         let loader = LoaderOverrides::without_managed_config_for_tests();
         let policy = codex_app_server_client::EmbeddedNetworkPolicy::load(&loader).await;
-        let mut state_db = None;
         let result = crate::start_app_server(
             &mut target,
             Default::default(),
@@ -215,10 +409,9 @@ async fn startup_fallback_requires_no_established_backend() -> Result<()> {
             /*strict_config*/ false,
             crate::CloudConfigBundleLoader::default(),
             codex_feedback::CodexFeedback::new(),
-            /*log_db*/ None,
-            &mut state_db,
             Arc::clone(&app.environment_manager),
             policy,
+            &mut codex_app_server_client::EmbeddedStorage::default(),
         )
         .await;
         if matches!(selection, SessionSelection::StartFresh) {
@@ -238,7 +431,6 @@ async fn startup_fallback_requires_no_established_backend() -> Result<()> {
         &daemon_target,
         Vec::new(),
         LoaderOverrides::without_managed_config_for_tests(),
-        /*state_db*/ None,
         Arc::clone(&app.environment_manager),
     )
     .await
@@ -265,7 +457,6 @@ async fn auxiliary_picker_connection_preserves_backend_selection() -> Result<()>
                 &AppServerTarget::Embedded,
                 Vec::new(),
                 LoaderOverrides::without_managed_config_for_tests(),
-                /*state_db*/ None,
                 Arc::clone(&app.environment_manager),
             )
             .await?,

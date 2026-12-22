@@ -825,6 +825,9 @@
           "default": null,
           "description": "Optional feature toggles scoped to this profile.",
           "properties": {
+            "additional_context_getter": {
+              "type": "boolean"
+            },
             "agent_message_board": {
               "type": "boolean"
             },
@@ -1057,6 +1060,9 @@
             "deferred_tool_world_state": {
               "type": "boolean"
             },
+            "direct_tool_namespace_updates": {
+              "type": "boolean"
+            },
             "elevated_windows_sandbox": {
               "type": "boolean"
             },
@@ -1084,6 +1090,9 @@
             "executor_capability_discovery_v2": {
               "type": "boolean"
             },
+            "executor_plugin_reconciliation": {
+              "type": "boolean"
+            },
             "experimental_use_unified_exec_tool": {
               "type": "boolean"
             },
@@ -1100,6 +1109,9 @@
               "type": "boolean"
             },
             "file_backed_tool_audio": {
+              "type": "boolean"
+            },
+            "file_image_token_accounting": {
               "type": "boolean"
             },
             "gateway_setup_wizard": {
@@ -1183,6 +1195,12 @@
             "image_generation_animation": {
               "type": "boolean"
             },
+            "image_generation_minimal_rewrite": {
+              "type": "boolean"
+            },
+            "image_generation_prompt_guidance": {
+              "type": "boolean"
+            },
             "image_resize_notice": {
               "type": "boolean"
             },
@@ -1216,9 +1234,6 @@
             "incremental_tools_legacy": {
               "type": "boolean"
             },
-            "incremental_tools_legacy_gcp": {
-              "type": "boolean"
-            },
             "instant_interrupt": {
               "type": "boolean"
             },
@@ -1247,6 +1262,9 @@
               "type": "boolean"
             },
             "mcp_connection_sharing": {
+              "type": "boolean"
+            },
+            "mcp_direct_call_mixed_output": {
               "type": "boolean"
             },
             "mcp_lazy_stdio_startup": {
@@ -1422,6 +1440,9 @@
             },
             "rollout_budget": {
               "$ref": "#/definitions/FeatureToml_for_RolloutBudgetConfigToml"
+            },
+            "rollout_image_blobs": {
+              "type": "boolean"
             },
             "runtime_agent_instances": {
               "$ref": "#/definitions/FeatureToml_for_RuntimeAgentInstancesConfigToml"
@@ -1799,9 +1820,46 @@
       ],
       "type": "object"
     },
-    "CredentialPermissionsToml": {
+    "CredentialFileRule": {
       "additionalProperties": false,
+      "properties": {
+        "extract": {
+          "description": "Mask capture group 1 of this regular expression, or the whole file if omitted.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Absolute literal path to the credential file.",
+          "type": "string"
+        },
+        "url_prefixes": {
+          "description": "HTTPS destinations where the broker can restore the credential.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "url_prefixes"
+      ],
+      "type": "object"
+    },
+    "CredentialPermissionsToml": {
       "description": "In `requirements.toml`, `[permissions.credentials]` sets shared credential policy and `[permissions.<profile>.credentials]` sets policy for a named profile. Omit the shared table until it contains a supported policy setting. In `config.toml`, credentials use the named-profile form alongside filesystem and network.",
+      "properties": {
+        "files": {
+          "description": "File rules applied when file masking is enabled.",
+          "items": {
+            "$ref": "#/definitions/CredentialFileRule"
+          },
+          "type": "array"
+        },
+        "mask_files": {
+          "description": "Mask credential files for standalone Linux sandbox commands. Managed settings take precedence. Defaults to false.",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "CredentialProviderConfig": {
@@ -2451,7 +2509,7 @@
           "description": "Deprecated and ignored; asynchronous classification always uses conversations."
         },
         "async_elastic_budgeting": {
-          "description": "Use the shared elastic limits for asynchronous scoring. Defaults to false.",
+          "description": "Asynchronous scoring follows synchronous budgeting by default. Set false to use fixed limits.",
           "type": "boolean"
         },
         "async_elastic_sections": {
@@ -2644,6 +2702,14 @@
         "shadow_enabled": {
           "description": "Run shadow reviews alongside Guardian V2 without changing approval decisions. Ignored in project config.",
           "type": "boolean"
+        },
+        "shadow_variant_split": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GuardianV3ShadowVariantSplit"
+            }
+          ],
+          "description": "Percentages of eligible shadow roots. Must total 100. Defaults to all dedicated turns. Ignored in project config. Does not enable shadow reviews."
         }
       },
       "type": "object"
@@ -2728,6 +2794,28 @@
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "GuardianV3ShadowVariantSplit": {
+      "additionalProperties": false,
+      "properties": {
+        "dedicated_turn": {
+          "format": "uint8",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "persistent": {
+          "format": "uint8",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "dedicated_turn",
+        "persistent"
+      ],
       "type": "object"
     },
     "History": {
@@ -3040,6 +3128,40 @@
             "$ref": "#/definitions/HookStateToml"
           },
           "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ImageGenerationStorage": {
+      "description": "Where the app server saves generated images when a write succeeds.",
+      "oneOf": [
+        {
+          "description": "Save on the app server under CODEX_HOME.",
+          "enum": [
+            "codex_home"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Save in the default executor's working directory using its filesystem permissions.",
+          "enum": [
+            "workspace"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ImageGenerationToolConfig": {
+      "additionalProperties": false,
+      "description": "Storage settings for the native image generation tool.",
+      "properties": {
+        "storage": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ImageGenerationStorage"
+            }
+          ],
+          "default": "codex_home"
         }
       },
       "type": "object"
@@ -3632,7 +3754,7 @@
           "type": "boolean"
         },
         "stream_idle_timeout_ms": {
-          "description": "Idle timeout (in milliseconds) to wait for activity on a streaming response before treating the connection as lost.",
+          "description": "Maximum time (in milliseconds) to wait for activity on a streaming response. For Responses over HTTP, this also limits the total time per attempt to upload the request, wait for headers, and read any error body.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
@@ -4116,6 +4238,24 @@
       },
       "type": "object"
     },
+    "NotesToolConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "Expose Notes tools for reading and writing notes on demand.",
+          "type": "boolean"
+        },
+        "recent": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RecentNotes"
+            }
+          ],
+          "description": "What to preload when opening a window, independent of tool access. If omitted, preload only when Notes tools are enabled."
+        }
+      },
+      "type": "object"
+    },
     "Notice": {
       "additionalProperties": false,
       "properties": {
@@ -4354,6 +4494,13 @@
             }
           ],
           "description": "Metrics exporter. Defaults to `statsig`, which follows `analytics.enabled`. Custom OTLP exporters are independent of `analytics.enabled`; `none` disables metrics export."
+        },
+        "resource_attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Resource attributes for explicitly configured OTLP logs, traces, and metrics. Codex-owned attributes take precedence. Not sent to built-in analytics.",
+          "type": "object"
         },
         "span_attributes": {
           "additionalProperties": {
@@ -4993,6 +5140,31 @@
           "description": "Option to disable reasoning summaries.",
           "enum": [
             "none"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "RecentNotes": {
+      "oneOf": [
+        {
+          "description": "Skip the recent notes lookup.",
+          "enum": [
+            "none"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "List paths and metadata.",
+          "enum": [
+            "names"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Include bounded note text where supported, otherwise list paths and metadata.",
+          "enum": [
+            "content"
           ],
           "type": "string"
         }
@@ -5671,6 +5843,16 @@
         "experimental_request_user_input": {
           "$ref": "#/definitions/ExperimentalRequestUserInput"
         },
+        "history": {
+          "description": "Expose History tools and request history ingestion.",
+          "type": "boolean"
+        },
+        "image_generation": {
+          "$ref": "#/definitions/ImageGenerationToolConfig"
+        },
+        "notes": {
+          "$ref": "#/definitions/NotesToolConfig"
+        },
         "update_plan": {
           "$ref": "#/definitions/UpdatePlanToolConfig"
         },
@@ -5742,6 +5924,11 @@
         "auto_recap": {
           "default": true,
           "description": "Generate automatic conversation recaps when the terminal is unfocused. Defaults to `true`. Disabling this leaves `/recap` available on demand.",
+          "type": "boolean"
+        },
+        "close_command_center_on_chat_switch": {
+          "default": false,
+          "description": "Close the Command Center sidebar after you switch chats in `/agents`. Defaults to `false`.",
           "type": "boolean"
         },
         "collapse_turn_details": {
@@ -5900,6 +6087,7 @@
               "focus_pane_right": null,
               "focus_sidebar_content": null,
               "focus_sidebar_tabs": null,
+              "hide_all_sidebars": null,
               "hide_pane": null,
               "leader": null,
               "maximize_pane_width": null,
@@ -6112,6 +6300,11 @@
         "raw_output_mode": {
           "default": false,
           "description": "Start the TUI in raw scrollback mode for copy-friendly transcript output. Defaults to `false`.",
+          "type": "boolean"
+        },
+        "recap_2026_seen": {
+          "default": false,
+          "description": "The 2026 recap has been watched or explicitly dismissed on this device.",
           "type": "boolean"
         },
         "rendering": {
@@ -6878,6 +7071,14 @@
           ],
           "description": "Open the sidebar tab chooser."
         },
+        "hide_all_sidebars": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Hide Command Center and the sidebar with a key chord (default `leader o`)."
+        },
         "hide_pane": {
           "allOf": [
             {
@@ -7177,6 +7378,7 @@
             "focus_pane_right": null,
             "focus_sidebar_content": null,
             "focus_sidebar_tabs": null,
+            "hide_all_sidebars": null,
             "hide_pane": null,
             "leader": null,
             "maximize_pane_width": null,
@@ -8514,6 +8716,9 @@
       "default": null,
       "description": "Centralized feature flags (new). Prefer this over individual toggles.",
       "properties": {
+        "additional_context_getter": {
+          "type": "boolean"
+        },
         "agent_message_board": {
           "type": "boolean"
         },
@@ -8746,6 +8951,9 @@
         "deferred_tool_world_state": {
           "type": "boolean"
         },
+        "direct_tool_namespace_updates": {
+          "type": "boolean"
+        },
         "elevated_windows_sandbox": {
           "type": "boolean"
         },
@@ -8773,6 +8981,9 @@
         "executor_capability_discovery_v2": {
           "type": "boolean"
         },
+        "executor_plugin_reconciliation": {
+          "type": "boolean"
+        },
         "experimental_use_unified_exec_tool": {
           "type": "boolean"
         },
@@ -8789,6 +9000,9 @@
           "type": "boolean"
         },
         "file_backed_tool_audio": {
+          "type": "boolean"
+        },
+        "file_image_token_accounting": {
           "type": "boolean"
         },
         "gateway_setup_wizard": {
@@ -8872,6 +9086,12 @@
         "image_generation_animation": {
           "type": "boolean"
         },
+        "image_generation_minimal_rewrite": {
+          "type": "boolean"
+        },
+        "image_generation_prompt_guidance": {
+          "type": "boolean"
+        },
         "image_resize_notice": {
           "type": "boolean"
         },
@@ -8905,9 +9125,6 @@
         "incremental_tools_legacy": {
           "type": "boolean"
         },
-        "incremental_tools_legacy_gcp": {
-          "type": "boolean"
-        },
         "instant_interrupt": {
           "type": "boolean"
         },
@@ -8936,6 +9153,9 @@
           "type": "boolean"
         },
         "mcp_connection_sharing": {
+          "type": "boolean"
+        },
+        "mcp_direct_call_mixed_output": {
           "type": "boolean"
         },
         "mcp_lazy_stdio_startup": {
@@ -9111,6 +9331,9 @@
         },
         "rollout_budget": {
           "$ref": "#/definitions/FeatureToml_for_RolloutBudgetConfigToml"
+        },
+        "rollout_image_blobs": {
+          "type": "boolean"
         },
         "runtime_agent_instances": {
           "$ref": "#/definitions/FeatureToml_for_RuntimeAgentInstancesConfigToml"

@@ -1,7 +1,6 @@
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_otel::BlockingHttpService;
-use codex_otel::BlockingMetricsDestination;
 use codex_otel::EXEC_SERVER_CLIENT_REQUEST_COUNT_METRIC;
 use codex_otel::OtelExporter;
 use codex_otel::OtelHttpProtocol;
@@ -163,7 +162,7 @@ fn write_http_response(stream: &mut TcpStream, status: &str) -> std::io::Result<
 }
 
 #[test]
-fn otlp_http_exporter_honors_cumulative_temporality_env() -> Result<()> {
+fn otlp_http_exports_paired_histograms_with_cumulative_temporality() -> Result<()> {
     // Isolate the environment setting from other tests, including under Bazel/libtest.
     const CHILD_ENV: &str = "CODEX_OTEL_TEMPORALITY_TEST_CHILD";
     if std::env::var_os(CHILD_ENV).is_none() {
@@ -180,6 +179,10 @@ fn otlp_http_exporter_honors_cumulative_temporality_env() -> Result<()> {
                 "cumulative",
             )
             .env("OTEL_METRIC_EXPORT_INTERVAL", "60000")
+            .env(
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "deployment.team.name=detected,test.detected=retained,service.name=spoofed-service",
+            )
             .output()
             .expect("run test with cumulative temporality configured");
         assert!(
@@ -195,83 +198,159 @@ fn otlp_http_exporter_honors_cumulative_temporality_env() -> Result<()> {
     let addr = listener.local_addr().expect("local_addr");
     listener.set_nonblocking(true).expect("set_nonblocking");
 
-    let (tx, rx) = mpsc::channel::<Vec<CapturedRequest>>();
     let server = thread::spawn(move || {
-        let mut captured = Vec::new();
+        let mut batches = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(3);
-
         while Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let result = read_http_request(&mut stream);
-                    let _ = write_http_response(&mut stream, "202 Accepted");
-                    if let Ok((path, headers, body)) = result {
-                        captured.push(CapturedRequest {
-                            path,
-                            content_type: headers.get("content-type").cloned(),
-                            body,
-                        });
-                    }
-                }
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
-                Err(_) => break,
+                Err(err) => panic!("accept OTLP request: {err}"),
+            };
+            let (path, headers, body) = read_http_request(&mut stream).expect("metrics request");
+            assert_eq!(path, "/v1/metrics");
+            assert!(headers["content-type"].starts_with("application/json"));
+            let payload: serde_json::Value = serde_json::from_slice(&body).expect("OTLP JSON");
+            let resource = payload["resourceMetrics"][0]["resource"]["attributes"]
+                .as_array()
+                .expect("resource attributes")
+                .iter()
+                .map(|attribute| {
+                    (
+                        attribute["key"].as_str().unwrap(),
+                        attribute["value"]["stringValue"].as_str().unwrap(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                resource
+                    .iter()
+                    .filter(|(key, _)| matches!(
+                        **key,
+                        "deployment.team.name"
+                            | "service.name"
+                            | "service.version"
+                            | "env"
+                            | "test.detected"
+                    ))
+                    .map(|(key, value)| (*key, *value))
+                    .collect::<BTreeMap<_, _>>(),
+                BTreeMap::from([
+                    ("deployment.team.name", "platform"),
+                    ("service.name", "codex-cli"),
+                    ("service.version", env!("CARGO_PKG_VERSION")),
+                    ("env", "test"),
+                    ("test.detected", "retained")
+                ])
+            );
+            let mut batch = BTreeMap::new();
+            for metric in payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+                .as_array()
+                .expect("metrics")
+            {
+                let name = metric["name"].as_str().expect("metric name");
+                assert!(
+                    batch.insert(name.to_owned(), metric.clone()).is_none(),
+                    "duplicate {name}"
+                );
             }
+            // Simulate a collector that rejects any batch containing exponential histograms.
+            let status = if batch
+                .values()
+                .any(|m| m["exponentialHistogram"].is_object())
+            {
+                "400 Bad Request"
+            } else {
+                "202 Accepted"
+            };
+            write_http_response(&mut stream, status).expect("respond to exporter");
+            batches.push(batch);
         }
-
-        let _ = tx.send(captured);
+        batches
     });
 
-    let provider = blocking_service()
-        .metrics(BlockingMetricsDestination::OtlpJson(&format!(
-            "http://{addr}/v1/metrics"
-        )))
-        .expect("set up a metrics-only provider")
-        .expect("metrics enabled");
+    let provider = OtelProvider::try_new(&OtelSettings {
+        headers_helper: None,
+        http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        environment: "test".to_string(),
+        service_name: "codex-cli".to_string(),
+        service_version: env!("CARGO_PKG_VERSION").to_string(),
+        exporter: OtelExporter::None,
+        trace_exporter: OtelExporter::None,
+        metrics_exporter: OtelExporter::OtlpHttp {
+            auth: None,
+            endpoint: format!("http://{addr}/v1/metrics"),
+            headers: HashMap::new(),
+            protocol: OtelHttpProtocol::Json,
+            tls: None,
+        },
+        runtime_metrics: false,
+        span_attributes: HashMap::new(),
+        resource_attributes: HashMap::from([
+            ("deployment.team.name".to_string(), "platform".to_string()),
+            ("service.name".to_string(), "spoofed".to_string()),
+            ("service.version".to_string(), "spoofed".to_string()),
+            ("env".to_string(), "spoofed".to_string()),
+        ]),
+        tracestate: BTreeMap::new(),
+    })
+    .expect("provider setup")
+    .expect("metrics provider");
     assert!(provider.logger.is_none());
     assert!(provider.tracer_provider.is_none());
     let metrics = provider.metrics().expect("metrics client");
 
     metrics.counter("codex.turns", /*inc*/ 1, &[("source", "test")])?;
-    metrics.counter("codex.api_request", /*inc*/ 1, &[("status", "200")])?;
+    // Custom OTLP must retain names excluded from the built-in Statsig route.
+    let counters = [
+        "codex.api_request",
+        "codex.conversation.turn.count",
+        "codex.tool.call",
+    ];
+    for name in counters {
+        metrics.counter(name, /*inc*/ 1, &[])?;
+    }
     metrics.counter_with_description(
         EXEC_SERVER_CLIENT_REQUEST_COUNT_METRIC,
         "Client-side exec-server RPC attempts.",
         /*inc*/ 1,
         &[("method", "fs/readFile")],
     )?;
-    metrics.record_duration(
+    let durations = [
         "codex.api_request.duration_ms",
-        Duration::from_millis(100),
-        &[("status", "200")],
-    )?;
-    metrics.counter("codex.conversation.turn.count", /*inc*/ 1, &[])?;
-    metrics.record_duration(
         "codex.responses_api_engine_iapi_ttft.duration_ms",
-        Duration::from_millis(100),
-        &[],
-    )?;
-    metrics.record_duration(
         "codex.responses_api_engine_service_tbt.duration_ms",
-        Duration::from_millis(100),
-        &[],
-    )?;
-    metrics.record_duration(
         "codex.responses_api_engine_service_ttft.duration_ms",
-        Duration::from_millis(100),
+    ];
+    for name in durations {
+        metrics.record_duration(name, Duration::from_millis(100), &[])?;
+    }
+    for ms in [150, 165, 240] {
+        metrics.record_duration(
+            "codex.tool.call.duration_ms",
+            Duration::from_millis(ms),
+            &[("tool", "test")],
+        )?;
+    }
+    metrics.record_duration_seconds_with_description(
+        "exec_server_request_duration_seconds",
+        "Request duration.",
+        Duration::from_millis(125),
         &[],
-    )?;
-    metrics.counter("codex.tool.call", /*inc*/ 1, &[("tool", "test")])?;
-    metrics.record_duration(
-        "codex.tool.call.duration_ms",
-        Duration::from_millis(42),
-        &[("tool", "test")],
     )?;
     metrics.histogram(
         "codex.turn.token_usage",
         /*value*/ 100,
         &[("token_type", "total")],
+    )?;
+    metrics.histogram_with_boundaries(
+        "codex.payload_bytes",
+        /*value*/ 128,
+        &[64.0, 256.0, 1024.0],
+        &[("source", "test")],
     )?;
     metrics.gauge_with_description(
         "codex.active",
@@ -279,100 +358,97 @@ fn otlp_http_exporter_honors_cumulative_temporality_env() -> Result<()> {
         /*value*/ 1,
         &[("component", "test")],
     )?;
-    provider.shutdown();
+    // Rejecting the v2 batch must not turn a successful legacy flush into an error.
+    metrics.shutdown()?;
 
-    server.join().expect("server join");
-    let captured = rx.recv_timeout(Duration::from_secs(1)).expect("captured");
-
-    let request = captured
+    let batches = server.join().expect("collector");
+    // Independent readers can arrive in either order and repeat cumulative data at shutdown.
+    let original = batches
         .iter()
-        .find(|req| req.path == "/v1/metrics")
-        .expect("/v1/metrics request should be captured");
-    let content_type = request
-        .content_type
-        .as_deref()
-        .unwrap_or("<missing content-type>");
-    assert!(
-        content_type.starts_with("application/json"),
-        "unexpected content-type: {content_type}"
-    );
-
-    let payload: serde_json::Value = serde_json::from_slice(&request.body).expect("OTLP JSON");
-    let counter = payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
-        .as_array()
-        .expect("exported metrics")
+        .find(|batch| batch.contains_key("codex.turns"))
+        .expect("original batch");
+    let v2 = batches
         .iter()
-        .find(|metric| metric["name"] == "codex.turns")
-        .expect("exported counter");
+        .find(|batch| batch.contains_key("codex.tool.call.v2.duration_ms"))
+        .expect("v2 batch");
+    for name in counters
+        .into_iter()
+        .chain([EXEC_SERVER_CLIENT_REQUEST_COUNT_METRIC])
+    {
+        assert!(original[name]["sum"].is_object());
+    }
+    assert_eq!(original["codex.turns"]["sum"]["aggregationTemporality"], 2);
     assert_eq!(
-        counter["sum"]["aggregationTemporality"],
-        serde_json::json!(2)
+        original["codex.active"]["gauge"]["dataPoints"][0]["attributes"][0],
+        serde_json::json!({"key":"component","value":{"stringValue":"test"}})
     );
+    for name in durations {
+        assert!(original[name]["histogram"].is_object());
+    }
+    assert_eq!(
+        v2.len(),
+        original
+            .values()
+            .filter(|m| m["histogram"].is_object())
+            .count()
+    );
+    assert!(v2.values().all(|m| m["exponentialHistogram"].is_object()));
 
-    let body = String::from_utf8_lossy(&request.body);
-    assert!(
-        body.contains("codex.turns"),
-        "expected metric name not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
+    fn cumulative_point(histogram: &serde_json::Value) -> &serde_json::Value {
+        assert_eq!(histogram["aggregationTemporality"], 2);
+        let [point] = histogram["dataPoints"]
+            .as_array()
+            .expect("histogram points")
+            .as_slice()
+        else {
+            panic!("expected one histogram point");
+        };
+        point
+    }
+
+    for (name, versioned) in [
+        ("codex.turn.token_usage", "codex.turn.v2.token_usage"),
+        ("codex.payload_bytes", "codex.v2.payload_bytes"),
+        (
+            "codex.tool.call.duration_ms",
+            "codex.tool.call.v2.duration_ms",
+        ),
+        (
+            "exec_server_request_duration_seconds",
+            "exec_server_request_v2_duration_seconds",
+        ),
+    ] {
+        let fixed = &original[name];
+        let copy = &v2[versioned];
+        assert_eq!(copy["unit"], fixed["unit"]);
+        assert_eq!(copy["description"], fixed["description"]);
+        let original_point = cumulative_point(&fixed["histogram"]);
+        let v2_point = cumulative_point(&copy["exponentialHistogram"]);
+        for key in ["attributes", "count", "sum"] {
+            assert_eq!(v2_point[key], original_point[key], "{name} {key}");
+        }
+    }
+    let payload = &original["codex.payload_bytes"]["histogram"]["dataPoints"][0];
+    assert_eq!(
+        payload["explicitBounds"],
+        serde_json::json!([64.0, 256.0, 1024.0])
     );
-    assert!(
-        body.contains("codex.active"),
-        "expected gauge not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("\"codex.api_request\""),
-        "expected API-request counter not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains(EXEC_SERVER_CLIENT_REQUEST_COUNT_METRIC),
-        "custom OTLP must retain the exec-server client counter excluded from built-in Statsig"
-    );
-    assert!(
-        body.contains("\"codex.api_request.duration_ms\""),
-        "expected API-request duration not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("\"codex.conversation.turn.count\""),
-        "expected conversation turn count not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("\"codex.responses_api_engine_iapi_ttft.duration_ms\""),
-        "expected engine IAPI TTFT duration not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("\"codex.responses_api_engine_service_tbt.duration_ms\""),
-        "expected engine service TBT duration not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("\"codex.responses_api_engine_service_ttft.duration_ms\""),
-        "expected engine service TTFT duration not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("\"codex.tool.call\""),
-        "expected tool-call counter not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("\"codex.turn.token_usage\""),
-        "expected turn-token histogram not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("\"codex.tool.call.duration_ms\""),
-        "expected tool-call duration not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
-    );
-    assert!(
-        body.contains("component") && body.contains("test"),
-        "expected gauge tag not found; body prefix: {}",
-        body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
+    assert_eq!(payload["bucketCounts"], serde_json::json!([0, 1, 0, 0]));
+    let populated_buckets = |counts: &serde_json::Value| {
+        counts
+            .as_array()
+            .expect("bucket counts")
+            .iter()
+            .filter_map(serde_json::Value::as_u64)
+            .filter(|&count| count > 0)
+            .collect::<Vec<_>>()
+    };
+    let fixed = &original["codex.tool.call.duration_ms"]["histogram"]["dataPoints"][0];
+    let copy = &v2["codex.tool.call.v2.duration_ms"]["exponentialHistogram"]["dataPoints"][0];
+    assert_eq!(populated_buckets(&fixed["bucketCounts"]), vec![3]);
+    assert_eq!(
+        populated_buckets(&copy["positive"]["bucketCounts"]),
+        vec![1, 1, 1]
     );
 
     Ok(())
@@ -429,6 +505,13 @@ fn otlp_http_exporter_sends_logs_to_collector()
         trace_exporter: OtelExporter::None,
         metrics_exporter: OtelExporter::None,
         runtime_metrics: false,
+        resource_attributes: HashMap::from([
+            ("deployment.team.name".to_string(), "platform".to_string()),
+            ("service.name".to_string(), "spoofed".to_string()),
+            ("service.version".to_string(), "spoofed".to_string()),
+            ("env".to_string(), "spoofed".to_string()),
+            ("host.name".to_string(), "spoofed".to_string()),
+        ]),
         span_attributes: HashMap::new(),
         tracestate: BTreeMap::new(),
     })?
@@ -469,6 +552,35 @@ fn otlp_http_exporter_sends_logs_to_collector()
         "expected exported log event not found; body prefix: {}",
         body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
     );
+    let payload: serde_json::Value = serde_json::from_slice(&request.body)?;
+    let resource = payload["resourceLogs"][0]["resource"]["attributes"]
+        .as_array()
+        .expect("resource attributes")
+        .iter()
+        .map(|attribute| {
+            (
+                attribute["key"].as_str().unwrap(),
+                attribute["value"]["stringValue"].as_str().unwrap(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        resource
+            .iter()
+            .filter(|(key, _)| matches!(
+                **key,
+                "deployment.team.name" | "service.name" | "service.version" | "env"
+            ))
+            .map(|(key, value)| (*key, *value))
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([
+            ("deployment.team.name", "platform"),
+            ("service.name", "codex-cli"),
+            ("service.version", env!("CARGO_PKG_VERSION")),
+            ("env", "test")
+        ])
+    );
+    assert_ne!(resource.get("host.name"), Some(&"spoofed"));
     Ok(())
 }
 
@@ -490,6 +602,7 @@ fn otel_provider_rejects_header_unsafe_configured_tracestate() {
         },
         metrics_exporter: OtelExporter::None,
         runtime_metrics: false,
+        resource_attributes: Default::default(),
         span_attributes: HashMap::new(),
         tracestate: BTreeMap::from([(
             "example".to_string(),
@@ -561,6 +674,13 @@ fn otlp_http_exporter_sends_traces_to_collector()
             "test.configured_attribute".to_string(),
             "configured-value".to_string(),
         )]),
+        resource_attributes: HashMap::from([
+            ("deployment.team.name".to_string(), "platform".to_string()),
+            ("service.name".to_string(), "spoofed".to_string()),
+            ("service.version".to_string(), "spoofed".to_string()),
+            ("env".to_string(), "spoofed".to_string()),
+            ("host.name".to_string(), "spoofed".to_string()),
+        ]),
         tracestate: BTreeMap::from([(
             "example".to_string(),
             BTreeMap::from([
@@ -631,6 +751,35 @@ fn otlp_http_exporter_sends_traces_to_collector()
         "expected span name not found; body prefix: {}",
         body.chars().take(MAX_BODY_PREFIX_CHARS).collect::<String>()
     );
+    let payload: serde_json::Value = serde_json::from_slice(&request.body)?;
+    let resource = payload["resourceSpans"][0]["resource"]["attributes"]
+        .as_array()
+        .expect("resource attributes")
+        .iter()
+        .map(|attribute| {
+            (
+                attribute["key"].as_str().unwrap(),
+                attribute["value"]["stringValue"].as_str().unwrap(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        resource
+            .iter()
+            .filter(|(key, _)| matches!(
+                **key,
+                "deployment.team.name" | "service.name" | "service.version" | "env"
+            ))
+            .map(|(key, value)| (*key, *value))
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([
+            ("deployment.team.name", "platform"),
+            ("service.name", "codex-cli"),
+            ("service.version", env!("CARGO_PKG_VERSION")),
+            ("env", "test")
+        ])
+    );
+    assert_ne!(resource.get("host.name"), Some(&"spoofed"));
     assert!(
         body.contains("codex-cli"),
         "expected service name not found; body prefix: {}",
@@ -676,6 +825,7 @@ async fn otlp_http_exporter_sends_traces_to_collector_with_bounded_shutdown_in_t
         },
         metrics_exporter: OtelExporter::None,
         runtime_metrics: false,
+        resource_attributes: Default::default(),
         span_attributes: HashMap::new(),
         tracestate: BTreeMap::new(),
     })?
@@ -806,6 +956,7 @@ fn otlp_http_exporter_times_out_when_collector_stalls_during_bounded_shutdown() 
             },
             metrics_exporter: OtelExporter::None,
             runtime_metrics: false,
+            resource_attributes: Default::default(),
             span_attributes: HashMap::new(),
             tracestate: BTreeMap::new(),
         })

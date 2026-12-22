@@ -44,6 +44,27 @@ use tempfile::tempdir;
 use toml::Value as TomlValue;
 
 #[tokio::test]
+async fn native_tool_overrides_leave_compaction_unchanged() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    for rollover in [false, true] {
+        let settings = format!(
+            "features.token_budget = {rollover}\n[tools]\nhistory = true\nnotes = {{ enabled = false, recent = 'names' }}"
+        );
+        let config = load_base_config(home.abs(), toml::from_str(&settings)?).await?;
+        assert_eq!(config.features.enabled(Feature::TokenBudget), rollover);
+        assert_eq!(
+            config.history_notes(),
+            HistoryNotesConfig {
+                history: true,
+                notes: false,
+                recent_notes: RecentNotes::Names,
+            }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_thread_unload_delay() -> anyhow::Result<()> {
     let codex_home = tempdir()?;
     for (toml, seconds) in [
@@ -234,7 +255,7 @@ async fn load_config_resolves_experimental_request_user_input_enabled() -> std::
                 experimental_request_user_input: Some(ExperimentalRequestUserInput {
                     enabled: false,
                 }),
-                update_plan: None,
+                ..ToolsToml::default()
             }),
             ..ConfigToml::default()
         },
@@ -242,6 +263,31 @@ async fn load_config_resolves_experimental_request_user_input_enabled() -> std::
     .await?;
 
     assert!(!config.experimental_request_user_input_enabled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn load_config_resolves_image_generation_storage() -> std::io::Result<()> {
+    let home = tempdir()?;
+    for (toml, expected) in [
+        ("", ImageGenerationStorage::CodexHome),
+        (
+            "[tools.image_generation]",
+            ImageGenerationStorage::CodexHome,
+        ),
+        (
+            r#"tools.image_generation.storage = "codex_home""#,
+            ImageGenerationStorage::CodexHome,
+        ),
+        (
+            r#"tools.image_generation.storage = "workspace""#,
+            ImageGenerationStorage::Workspace,
+        ),
+    ] {
+        let config = load_base_toml(home.abs(), toml).await?;
+
+        assert_eq!(config.image_generation_storage, expected, "{toml}");
+    }
     Ok(())
 }
 
@@ -958,6 +1004,31 @@ async fn log_dir_routes_logs_without_moving_state() -> std::io::Result<()> {
             Some(diagnostics.as_path())
         ),
     );
+    let state = config.sqlite.state_db_path();
+    let db_dir = home.path().join("missing");
+    let name = state.file_name().unwrap();
+    #[cfg(unix)]
+    let alias = TempDir::new()?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(home.path(), alias.path().join("home"))?;
+    for path in [
+        db_dir.join(name),
+        db_dir.join(name).with_extension("sqlite-wal"),
+        #[cfg(unix)]
+        alias.path().join("home/missing").join(name),
+    ] {
+        std::fs::write(
+            home.path().join(CONFIG_TOML_FILE),
+            format!("sqlite_home = {db_dir:?}\nlog_dir = {path:?}\n"),
+        )?;
+        let error = ConfigBuilder::without_managed_config_for_tests()
+            .codex_home(home.path().to_path_buf())
+            .fallback_cwd(Some(home.path().to_path_buf()))
+            .build()
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
     Ok(())
 }
 
@@ -1280,6 +1351,9 @@ headers_helper_refresh_interval_ms = 900000
 [otel.span_attributes]
 "example.trace_attr" = "enabled"
 
+[otel.resource_attributes]
+"deployment.team.name" = "platform"
+
 [otel.tracestate.example]
 alpha = "one"
 beta = "two"
@@ -1302,6 +1376,10 @@ beta = "two"
     assert_eq!(
         config.otel.span_attributes,
         HashMap::from([("example.trace_attr".to_string(), "enabled".to_string())])
+    );
+    assert_eq!(
+        config.otel.resource_attributes,
+        HashMap::from([("deployment.team.name".to_string(), "platform".to_string())])
     );
     assert_eq!(
         config.otel.tracestate,
@@ -1328,6 +1406,10 @@ environment = "test"
 "" = "missing-key"
 "example.trace_attr" = "enabled"
 
+[otel.resource_attributes]
+"" = "missing-key"
+"deployment.team.name" = "platform"
+
 [otel.tracestate.example]
 alpha = "one"
 beta = "two\ntoo"
@@ -1339,6 +1421,11 @@ alpha = "one\ntwo"
     .await?;
 
     assert_eq!(config.otel.environment, "test");
+    assert_eq!(
+        config.otel.resource_attributes,
+        HashMap::from([("deployment.team.name".to_string(), "platform".to_string())])
+    );
+    assert!(config.startup_warnings.iter().any(|warning| warning.contains("Ignoring invalid `otel.resource_attributes` config: configured resource attribute key must not be empty")));
     assert_eq!(
         config.otel.span_attributes,
         HashMap::from([("example.trace_attr".to_string(), "enabled".to_string())])

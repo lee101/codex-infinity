@@ -123,6 +123,7 @@ pub(super) async fn run_cloud(
     turn: PreparedTurn,
     config: &Config,
     model: Option<String>,
+    effort: Option<codex_protocol::openai_models::ReasoningEffort>,
     saved_environment: Option<String>,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
@@ -144,7 +145,7 @@ pub(super) async fn run_cloud(
         }
         None => None,
     };
-    run_turn(client, turn, model, /*effort*/ None, environment).await
+    run_turn(client, turn, model, effort, environment).await
 }
 
 pub(super) struct PreparedTurn {
@@ -163,7 +164,7 @@ pub(super) fn prepare(
     json: bool,
 ) -> anyhow::Result<PreparedTurn> {
     let (session_id, prompt) = match command {
-        None => (None, resolve_root_prompt(prompt)),
+        None => (None, prompt),
         Some(ExecCommand::Resume(args)) => {
             anyhow::ensure!(
                 !args.last && !args.all,
@@ -174,10 +175,11 @@ pub(super) fn prepare(
                 .filter(|id| Uuid::parse_str(id).is_ok())
                 .ok_or_else(|| anyhow::anyhow!("remote resume requires a thread UUID"))?;
             images.extend(args.images);
-            (Some(id), resolve_prompt(args.prompt.or(prompt)))
+            (Some(id), args.prompt.or(prompt))
         }
         _ => anyhow::bail!("--remote supports exec and exec resume"),
     };
+    let prompt = resolve_prompt_with_stdin_context(prompt);
     let mut input = Vec::new();
     // Bound aggregate memory while preparing inline images. The Cloud client
     // enforces the tighter encoded request limit before submitting the turn.

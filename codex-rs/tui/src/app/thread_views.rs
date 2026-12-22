@@ -46,6 +46,7 @@ pub(crate) struct ThreadView {
     pub(super) focus_updates: VecDeque<super::AppEvent>,
     pub(super) parked: Option<ParkedView>,
     pub(crate) chat_widget: ChatWidget,
+    pub(super) provider_fallback: Option<crate::app_server_session::ProviderModelFallback>,
     pub(crate) transcript_cells: Vec<Arc<dyn HistoryCell>>,
     pub(crate) transcript_view: TranscriptView,
     /// Reading revision to rebind when the new snapshot has finished replaying.
@@ -129,6 +130,7 @@ impl ThreadView {
             focus_updates: VecDeque::new(),
             parked: None,
             chat_widget,
+            provider_fallback: None,
             transcript_cells: Vec::new(),
             transcript_view: TranscriptView::default(),
             before_replay: None,
@@ -385,7 +387,9 @@ impl App {
             .collect();
         let selected = self.thread_views.selected;
         self.thread_views.views.retain(|key, view| {
-            if *key == selected {
+            if *key == selected
+                || (keep_subscribed_views && view.chat_widget.cloud_connection_pending())
+            {
                 return true;
             }
             if keep_subscribed_views
@@ -417,7 +421,7 @@ impl App {
                 .backend_id
                 .is_none_or(|owner| owner == key.backend_id)
         {
-            channel.history_may_be_incomplete = true;
+            channel.mark_history_gap();
         }
         if self
             .thread_views
@@ -517,6 +521,7 @@ impl App {
     }
 
     pub(super) fn refresh_parked_plugin_inventory(&mut self, owner: BackendId) {
+        self.invalidate_cloud_account_skills(owner);
         let selected = self.thread_views.current_key();
         for (key, widget) in self.displayed_backend_editors(owner) {
             if key != selected {

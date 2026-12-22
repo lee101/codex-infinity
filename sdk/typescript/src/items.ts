@@ -20,9 +20,12 @@ export type CommandExecutionItem = {
 /** Indicates the type of the file change. */
 export type PatchChangeKind = "add" | "delete" | "update";
 
-/** A set of file changes by the agent. */
+/** One changed file. Older servers may provide only the native path. */
 export type FileUpdateChange = {
   path: string;
+  /** Environment-qualified source and rename destination, when known. */
+  path_uri?: string;
+  move_path_uri?: string;
   kind: PatchChangeKind;
 };
 
@@ -97,6 +100,8 @@ export type McpToolCallItem = {
   tool: string;
   /** Arguments forwarded to the tool invocation. */
   arguments: unknown;
+  /** Latest task status message on `item.updated` events. */
+  progress?: string;
   /** Result payload returned by the MCP server for successful calls. */
   result?: {
     content: McpContentBlock[];

@@ -49,7 +49,7 @@ async fn apply_verified_patch(root: &Path, patch: &str) -> AppliedPatchDelta {
 fn tracker_with_root(root: &Path) -> TurnDiffTracker {
     let mut tracker = TurnDiffTracker::with_file_edits();
     tracker.update_environment_display_roots([(
-        "".to_string(),
+        "local".to_string(),
         PathUri::from_host_native_path(root).expect("absolute display root"),
     )]);
     tracker
@@ -65,14 +65,14 @@ async fn accumulates_add_then_update_as_single_add() {
         "*** Begin Patch\n*** Add File: a.txt\n+foo\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &add);
+    tracker.track_delta("local", &add);
 
     let update = apply_verified_patch(
         dir.path(),
         "*** Begin Patch\n*** Update File: a.txt\n@@\n foo\n+bar\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &update);
+    tracker.track_delta("local", &update);
 
     let right_oid = git_blob_sha1_hex("foo\nbar\n");
     let expected = format!(
@@ -93,7 +93,7 @@ index {ZERO_OID}..{right_oid}
         "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &delete);
+    tracker.track_delta("local", &delete);
     assert_eq!(tracker.get_unified_diff(), None);
     assert_eq!(tracker.file_edits(), None);
 }
@@ -108,9 +108,12 @@ async fn invalidated_tracker_suppresses_existing_diff() {
         "*** Begin Patch\n*** Add File: a.txt\n+foo\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &add);
+    tracker.track_delta("local", &add);
 
     tracker.invalidate();
+    tracker.update_environment_count(/*count*/ 2);
+    assert!(!tracker.needs_display_root("remote"));
+    tracker.track_delta("remote", &add);
     assert_eq!(tracker.file_edits(), None);
 
     assert_eq!(tracker.get_unified_diff(), None);
@@ -127,10 +130,11 @@ async fn tracks_same_absolute_path_across_multiple_environments() {
 
     let mut tracker = TurnDiffTracker::with_file_edits();
     let root = PathUri::from_host_native_path(dir.path()).expect("absolute display root");
-    tracker.update_environment_display_roots([("local".to_string(), root.clone())]);
-    tracker.track_delta("local", &add);
-    tracker.update_environment_display_roots([("remote".to_string(), root)]);
+    tracker.update_environment_display_roots([("remote".to_string(), root.clone())]);
     tracker.track_delta("remote", &add);
+    assert_eq!(tracker.file_edits(), None);
+    tracker.update_environment_display_roots([("local".to_string(), root)]);
+    tracker.track_delta("local", &add);
 
     let right_oid = git_blob_sha1_hex("content\n");
     let expected = format!(
@@ -168,7 +172,8 @@ fn windows_case_aliases_render_once_in_display_order() {
     let mut tracker = TurnDiffTracker::new();
     let root = PathUri::parse("file:///C:/workspace").expect("valid Windows display root");
     tracker.update_environment_display_roots([("windows".to_string(), root.clone())]);
-    let path = |name: &str| TrackedPath::new("windows", &root.join(name).expect("valid path"));
+    let path =
+        |name: &str| RegisteredPath::new("windows".into(), root.join(name).expect("valid path"));
     tracker.apply_delete(path("a.txt"), "before\n");
     tracker.apply_add(path("A.txt"), "after\n", /*overwritten_content*/ None);
     tracker.apply_add(path("B.txt"), "other\n", /*overwritten_content*/ None);
@@ -190,13 +195,17 @@ fn displays_foreign_paths_relative_to_their_environment_root() {
         "windows".to_string(),
         PathUri::parse("file:///C:/workspace/project").expect("valid Windows display root"),
     )]);
-    let path = TrackedPath::new(
-        "windows",
-        &PathUri::parse("file:///C:/workspace/project/src/main.rs")
+    let path = RegisteredPath::new(
+        "windows".into(),
+        PathUri::parse("file:///C:/workspace/project/src/main.rs")
             .expect("valid Windows file path"),
     );
 
     assert_eq!(tracker.display_path(&path), r"src\main.rs");
+
+    tracker.update_environment_count(/*count*/ 2);
+    tracker.update_environment_count(/*count*/ 1);
+    assert_eq!(tracker.display_path(&path), r"windows/src\main.rs");
 }
 
 #[tokio::test]
@@ -210,7 +219,7 @@ async fn accumulates_delete() {
         "*** Begin Patch\n*** Delete File: b.txt\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &delete);
+    tracker.track_delta("local", &delete);
 
     let left_oid = git_blob_sha1_hex("x\n");
     let expected = format!(
@@ -237,7 +246,7 @@ async fn accumulates_move_and_update() {
         "*** Begin Patch\n*** Update File: src.txt\n*** Move to: dst.txt\n@@\n-line\n+line2\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &update);
+    tracker.track_delta("local", &update);
 
     let left_oid = git_blob_sha1_hex("line\n");
     let right_oid = git_blob_sha1_hex("line2\n");
@@ -265,7 +274,7 @@ async fn pure_rename_yields_no_diff() {
         "*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n@@\n same\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &rename);
+    tracker.track_delta("local", &rename);
 
     assert_eq!(tracker.get_unified_diff(), None);
     let edits = tracker.file_edits().expect("pure rename");
@@ -285,7 +294,7 @@ async fn add_over_existing_file_becomes_update() {
         "*** Begin Patch\n*** Add File: dup.txt\n+after\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &add);
+    tracker.track_delta("local", &add);
 
     let left_oid = git_blob_sha1_hex("before\n");
     let right_oid = git_blob_sha1_hex("after\n");
@@ -313,14 +322,14 @@ async fn delete_then_readd_same_path_becomes_update() {
         "*** Begin Patch\n*** Delete File: cycle.txt\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &delete);
+    tracker.track_delta("local", &delete);
 
     let add = apply_verified_patch(
         dir.path(),
         "*** Begin Patch\n*** Add File: cycle.txt\n+after\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &add);
+    tracker.track_delta("local", &add);
 
     let left_oid = git_blob_sha1_hex("before\n");
     let right_oid = git_blob_sha1_hex("after\n");
@@ -349,7 +358,7 @@ async fn move_over_existing_destination_without_content_change_deletes_source_on
         "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n same\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &move_overwrite);
+    tracker.track_delta("local", &move_overwrite);
 
     let left_oid = git_blob_sha1_hex("same\n");
     let expected = format!(
@@ -378,7 +387,7 @@ async fn move_over_existing_destination_with_content_change_deletes_source_and_u
         "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-from\n+new\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &move_overwrite);
+    tracker.track_delta("local", &move_overwrite);
 
     let left_oid_a = git_blob_sha1_hex("from\n");
     let left_oid_b = git_blob_sha1_hex("existing\n");
@@ -415,7 +424,7 @@ async fn preserves_committed_change_order_with_delete_then_move_overwrite() {
         "*** Begin Patch\n*** Delete File: b.txt\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-from\n+new\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &ordered_patch);
+    tracker.track_delta("local", &ordered_patch);
 
     let left_oid_a = git_blob_sha1_hex("from\n");
     let left_oid_b = git_blob_sha1_hex("existing\n");
@@ -450,7 +459,7 @@ async fn reuses_rendered_diffs_for_unchanged_paths() {
         "*** Begin Patch\n*** Add File: a.txt\n+one\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &add_a);
+    tracker.track_delta("local", &add_a);
     assert_eq!(tracker.rendered_diff_count(), 1);
 
     let add_b = apply_verified_patch(
@@ -458,7 +467,7 @@ async fn reuses_rendered_diffs_for_unchanged_paths() {
         "*** Begin Patch\n*** Add File: b.txt\n+two\n*** End Patch",
     )
     .await;
-    tracker.track_delta("", &add_b);
+    tracker.track_delta("local", &add_b);
 
     assert_eq!(tracker.rendered_diff_count(), 2);
     assert_eq!(
@@ -478,7 +487,7 @@ async fn repeated_updates_only_rerender_the_touched_path() {
         "*** Begin Patch\n*** Add File: stable.txt\n+stable\n*** End Patch".to_string(),
         "*** Begin Patch\n*** Add File: hot.txt\n+value 0\n*** End Patch".to_string(),
     ] {
-        tracker.track_delta("", &apply_verified_patch(dir.path(), &patch).await);
+        tracker.track_delta("local", &apply_verified_patch(dir.path(), &patch).await);
     }
 
     for value in 1..=40 {
@@ -486,7 +495,7 @@ async fn repeated_updates_only_rerender_the_touched_path() {
             "*** Begin Patch\n*** Update File: hot.txt\n@@\n-value {}\n+value {value}\n*** End Patch",
             value - 1,
         );
-        tracker.track_delta("", &apply_verified_patch(dir.path(), &patch).await);
+        tracker.track_delta("local", &apply_verified_patch(dir.path(), &patch).await);
     }
 
     assert_eq!(tracker.rendered_diff_count(), 42);
@@ -529,7 +538,7 @@ fn large_rewrite_returns_promptly_and_preserves_exact_content() {
     );
     let tracker = tracker_with_root(dir.path());
     let path_uri = PathUri::from_host_native_path(&path).expect("absolute tracked path");
-    let tracked_path = TrackedPath::new("", &path_uri);
+    let tracked_path = RegisteredPath::new("local".into(), path_uri);
 
     let started = Instant::now();
     let diff = tracker

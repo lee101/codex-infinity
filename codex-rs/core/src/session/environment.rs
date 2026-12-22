@@ -316,7 +316,7 @@ impl Session {
             let active = self.active_turn.lock().await;
             let state = self.state.lock().await;
             // Another task may have started while this one was preparing its settings.
-            if active.as_ref().is_none_or(|turn| turn.task.is_none()) {
+            if active.as_ref().is_none_or(|turn| turn.task().is_none()) {
                 let mut environments = configuration.environments.clone();
                 let latest_environments = &state.session_configuration.environments;
                 for environment in &mut environments {
@@ -359,21 +359,9 @@ impl Session {
     }
 
     /// Installs the original owner's first result through this session's usual configuration checks.
-    pub(super) fn follow_inherited_environment_configurations(
-        self: &Arc<Self>,
-        inherited: &TurnEnvironmentSnapshot,
-        selected: &[TurnEnvironmentSelection],
-    ) {
-        for starting in inherited.starting().filter(|starting| {
-            selected.iter().any(|selection| {
-                selection.has_same_workspace(&starting.selection)
-                    && matches!(selection.config, EnvironmentConfigState::Pending)
-            })
-        }) {
-            let Some(configuration) = starting.owner_configuration() else {
-                continue;
-            };
-            let selection = starting.selection.clone();
+    pub(super) fn follow_inherited_environment_configurations(self: &Arc<Self>) {
+        for (selection, configuration) in self.services.turn_environments.inherited_configurations()
+        {
             let session = Arc::downgrade(self);
             let mut status = self.agent_status.subscribe();
             drop(tokio::spawn(async move {
@@ -417,13 +405,20 @@ impl Session {
             environment.has_same_workspace(selection)
                 && (!inherited || matches!(environment.config, EnvironmentConfigState::Pending))
         };
+        let (active, configured) = self
+            .services
+            .turn_environments
+            .configuration_targets(selection, inherited);
         let environments = (
-            current.iter_mut().find(|environment| matches(environment)),
-            future.iter_mut().find(|environment| matches(environment)),
+            current.iter_mut().find(|env| active && matches(env)),
+            future.iter_mut().find(|env| configured && matches(env)),
         );
         // Ignore the parent's result if neither the running turn nor future turns are still
         // waiting for this environment's configuration.
         if inherited && matches!(environments, (None, None)) {
+            self.services
+                .turn_environments
+                .finish_inherited_configuration(selection);
             return Ok(());
         }
         if let Ok(config) = &result {
@@ -488,6 +483,11 @@ impl Session {
             // Invalidate MCP before installed configuration can wake a waiting turn.
             self.mark_mcp_runtime_dirty(McpRefreshReason::CurrentEnvironmentsChanged);
             self.services.turn_environments.update_selections(&current);
+        }
+        if inherited {
+            self.services
+                .turn_environments
+                .finish_inherited_configuration(selection);
         }
         Ok(())
     }

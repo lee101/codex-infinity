@@ -50,6 +50,8 @@ impl App {
                 "focus_sidebar_content" if side => (0, "Hide sidebar"),
                 "focus_sidebar_content" if self.sidebar_is_hidden() => (0, "Restore sidebar"),
                 "focus_sidebar_content" => (0, "Sidebar content"),
+                "hide_all_sidebars" if self.can_hide_all_sidebars() => (0, "Conversation only"),
+                "hide_all_sidebars" => continue,
                 "resize_panes" if can_size => (2, "Resize panes"),
                 "resize_panes" => continue,
                 "minimize_pane_width" if can_size => (2, "Minimum width"),
@@ -61,7 +63,10 @@ impl App {
                 "toggle_pane_zoom" if self.zoomed_thread.is_some() => (2, "Restore layout"),
                 "toggle_pane_zoom" => (2, "Zoom pane"),
                 "move_divider_left" | "move_divider_right" => continue,
-                "close_sidebar_tab" if self.active_side_parent_thread_id().is_some() => {
+                "close_sidebar_tab"
+                    if self.active_side_parent_thread_id().is_some()
+                        || self.focused_document().is_some() =>
+                {
                     (2, "Close tab")
                 }
                 "close_sidebar_tab" => continue,
@@ -91,6 +96,9 @@ impl App {
             };
             let key = keys.join(" / ").fg(crate::style::accent_color());
             groups[group].1.push((key, label.replace('_', " ")));
+        }
+        if groups.iter().all(|(_, items)| items.is_empty()) {
+            return None;
         }
         let origin = if center {
             "Command Center"

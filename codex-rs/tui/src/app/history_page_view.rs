@@ -63,7 +63,7 @@ impl App {
 }
 
 impl ThreadView {
-    /// Returns whether the page exhausted the history needed by an inline backtrack overlay.
+    /// Returns the prepended range and whether the inline backtrack overlay should close.
     pub(super) fn insert_older_page(
         &mut self,
         mut overlay: Option<&mut Overlay>,
@@ -72,7 +72,7 @@ impl ThreadView {
         split_insertion: Option<usize>,
         turns: &[Turn],
         has_older: bool,
-    ) -> bool {
+    ) -> (Range<usize>, bool) {
         let images = split_insertion.and_then(|index| {
             if split_images.is_empty() {
                 return None;
@@ -100,7 +100,7 @@ impl ThreadView {
                 "No previous message to edit.".to_string(),
                 /*hint*/ None,
             );
-            return close_overlay;
+            return (inserted, close_overlay);
         }
         if self.backtrack.overlay_preview_active {
             self.update_backtrack_selection(self.backtrack.nth_user_message, overlay);
@@ -109,7 +109,7 @@ impl ThreadView {
                 self.transcript_view.cancel_beginning();
             }
         }
-        false
+        (inserted, false)
     }
 
     /// Returns whether removing a prompt canceled an inline backtrack overlay.
@@ -146,6 +146,20 @@ impl ThreadView {
                     .saturating_sub(removed_visible_users);
             }
         }
+        // A paused revision received the same older pages, but not newer prompts.
+        let current = &self.transcript_cells;
+        let hidden = |cells: &[Arc<dyn HistoryCell>]| {
+            let user = |cell: &Arc<dyn HistoryCell>| cell.as_any().is::<UserHistoryCell>();
+            let prompts = current
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| user(cell))
+                .take(cells.iter().filter(|c| user(c)).count())
+                .map(|(i, cell)| (indices.contains(&i), Arc::clone(cell)))
+                .collect();
+            hidden_transcript_indices(cells, prompts)
+        };
+        self.transcript_view.hide_prompts(current, &indices, hidden);
         for index in indices {
             self.transcript_cells.remove(index);
         }

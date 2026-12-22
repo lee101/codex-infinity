@@ -20,7 +20,8 @@ use crate::session::TurnInput;
 use crate::session::UserInputMetadata;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
-use crate::session::turn::run_hooks_and_record_input_entries;
+use crate::session::turn_recording::Recording;
+use crate::session::turn_recording::run_hooks_and_record_input_entries;
 
 const WAV: &str =
     "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQIAAAAAAA==";
@@ -110,14 +111,17 @@ async fn teardown_records_accepted_siblings_without_starting_asr(reason: TurnAbo
     );
     turn.park_initial_input(vec![
         user_input(local_clip()),
-        TurnInput::FunctionCallOutput(standalone),
+        TurnInput::FunctionCallOutput {
+            item: standalone,
+            kind: None,
+            is_steer: false,
+        },
         user_input(local_clip()),
         user_input(ResolvedUserInput::text("After".into())),
     ]);
     task.cancel();
-    let state = tokio::sync::Mutex::new(crate::state::TurnState::default());
-    session
-        .record_pending_initial_input(&turn, &state, Some(&reason))
+    crate::session::TurnInputQueue::default()
+        .record_parked_input(&session, &turn, Some(&reason))
         .await
         .unwrap();
     let history = session.clone_history().await;
@@ -209,12 +213,16 @@ async fn cancelling_pending_asr_preserves_the_drained_batch(steer: Steer) {
         Steer::Injected => TurnInput::ResponseItem(ResponseItemEnvelope::new(
             session.response_item_from_user_input(&[audio]),
         )),
-        Steer::Standalone => TurnInput::FunctionCallOutput(ResponseItemEnvelope::new(
-            serde_json::from_value(
-                json!({"type":"function_call_output", "name":"listen", "output":[job,clip]}),
-            )
-            .unwrap(),
-        )),
+        Steer::Standalone => TurnInput::FunctionCallOutput {
+            item: ResponseItemEnvelope::new(
+                serde_json::from_value(
+                    json!({"type":"function_call_output", "name":"listen", "output":[job,clip]}),
+                )
+                .unwrap(),
+            ),
+            kind: None,
+            is_steer: true,
+        },
     };
     inputs.push(pending.into());
     inputs.push(user_input(ResolvedUserInput::text("After".into())).into());
@@ -226,7 +234,7 @@ async fn cancelling_pending_asr_preserves_the_drained_batch(steer: Steer) {
             turn.model_info(),
             /*initial_input*/ None,
             &inputs,
-            PersistContext::SteeredUserInput,
+            Recording::Live(PersistContext::SteeredUserInput),
         ),
     )
     .await

@@ -5,6 +5,7 @@
 use super::super::RequirementsLayerEntry;
 use super::RequirementsCompositionError;
 use super::compose_requirements_for_hostname;
+use crate::ConfigLayerStack;
 use crate::ConfigRequirements;
 use crate::ConfigRequirementsToml;
 use crate::ConfigRequirementsWithSources;
@@ -66,6 +67,50 @@ fn assert_composed(low: &str, high: &str, expected: &str) {
 fn empty_layers_compose_to_none() {
     let composed = compose(Vec::new()).expect("compose empty layers");
     assert_eq!(composed, None);
+}
+
+#[test]
+fn higher_priority_workspace_announcements_replace_the_list_in_file_order() {
+    let low = r#"workspace_announcements = [{ id = "old", message = "Old notice" }]"#;
+    let message = "é".repeat(500);
+    let title = "界".repeat(100);
+    let button_label = "✓".repeat(100);
+    let high = format!(
+        r#"
+[[workspace_announcements]]
+id = "z"
+message = "{message}"
+title = "{title}"
+
+[[workspace_announcements]]
+id = "a"
+message = "Another notice"
+button_label = "{button_label}"
+"#
+    );
+    let composed = compose(vec![layer("low", "Low", low), layer("high", "High", &high)])
+        .expect("compose workspace announcements")
+        .expect("announcements alone are requirements");
+    assert_eq!(
+        composed.workspace_announcements,
+        Some(vec![
+            crate::WorkspaceAnnouncementToml {
+                id: "z".to_string(),
+                message,
+                title: Some(title),
+                button_label: None,
+            },
+            crate::WorkspaceAnnouncementToml {
+                id: "a".to_string(),
+                message: "Another notice".to_string(),
+                title: None,
+                button_label: Some(button_label),
+            },
+        ])
+    );
+
+    let clear = "workspace_announcements = []";
+    assert_composed(low, clear, clear);
 }
 
 #[test]
@@ -391,6 +436,7 @@ exporter = { otlp-http = { endpoint = "https://low.example", protocol = "json", 
 trace_exporter = { otlp-grpc = { endpoint = "https://low.example", tls = { client-certificate = "low-client.pem" } } }
 metrics_exporter = "statsig"
 span_attributes = { shared = "low", lower = "preserved" }
+resource_attributes = { shared = "low", lower = "preserved" }
 tracestate = { shared = { tenant = "low", region = "us" }, lower = { tenant = "preserved" }, empty = {} }
 "#,
     )
@@ -406,6 +452,7 @@ environment = "high"
 exporter = { otlp-http = { endpoint = "https://high.example", protocol = "binary", tls = { ca-certificate = "high-ca.pem" } } }
 metrics_exporter = "none"
 span_attributes = { shared = "high", higher = "added" }
+resource_attributes = { shared = "high", higher = "added" }
 tracestate = { shared = { tenant = "replacement" }, lower = {}, higher = { tenant = "added" } }
 "#,
     )
@@ -418,7 +465,7 @@ tracestate = { shared = { tenant = "replacement" }, lower = {}, higher = { tenan
             layer(
                 "empty",
                 "Empty",
-                "[otel]\nspan_attributes = {}\ntracestate = { lower = {} }",
+                "[otel]\nspan_attributes = {}\nresource_attributes = {}\ntracestate = { lower = {} }",
             ),
         ],
         /*hostname*/ None,
@@ -438,6 +485,7 @@ exporter = { otlp-http = { endpoint = "https://high.example", protocol = "binary
 trace_exporter = { otlp-grpc = { endpoint = "https://low.example", tls = { client-certificate = '$LOW_CLIENT' } } }
 metrics_exporter = "none"
 span_attributes = { shared = "high", lower = "preserved", higher = "added" }
+resource_attributes = { shared = "high", lower = "preserved", higher = "added" }
 tracestate = { shared = { tenant = "replacement", region = "us" }, lower = { tenant = "preserved" }, higher = { tenant = "added" } }
 "#
     .replace(
@@ -464,6 +512,7 @@ tracestate = { shared = { tenant = "replacement", region = "us" }, lower = { ten
     for empty in [
         "[otel]",
         "[otel.span_attributes]",
+        "[otel.resource_attributes]",
         "[otel.tracestate.empty]",
     ] {
         assert_eq!(
@@ -989,6 +1038,41 @@ fn webmcp_requirements_preserve_managed_layer_precedence() {
 }
 
 #[test]
+fn browser_network_bypass_requirements_preserve_managed_layer_precedence() {
+    for (lower, higher, expected) in [
+        ("true", "[browser_use]", true),
+        ("false", "[browser_use]", false),
+        (
+            "true",
+            "[browser_use]\nbypass_network_sandbox_policy = false",
+            false,
+        ),
+        (
+            "false",
+            "[browser_use]\nbypass_network_sandbox_policy = true",
+            true,
+        ),
+    ] {
+        let lower = format!("[browser_use]\nbypass_network_sandbox_policy = {lower}");
+        let composed = compose(vec![
+            layer("req_low", "Low", &lower),
+            layer("req_high", "High", higher),
+        ])
+        .expect("compose managed Browser Use network bypass policy");
+        assert_eq!(
+            composed,
+            Some(ConfigRequirementsToml {
+                browser_use: Some(crate::BrowserUseRequirementsToml {
+                    bypass_network_sandbox_policy: Some(expected),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+    }
+}
+
+#[test]
 fn windows_requirements_use_regular_toml_merge() {
     let low = r#"
 [windows]
@@ -1169,13 +1253,17 @@ scopes = ["gateway.access", "offline_access"]
 "#;
 
 fn mdm_gateway() -> RequirementsLayerEntry {
+    mdm_gateway_with("")
+}
+
+fn mdm_gateway_with(settings: &str) -> RequirementsLayerEntry {
     RequirementsLayerEntry::from_toml(
         RequirementSource::MdmManagedPreferences {
             domain: "com.openai.codex".into(),
             key: "requirements_toml_base64".into(),
         },
         format!(
-            "[gateway]\nbase_url = 'https://new.example/team/'\n[gateway.auth]\n{GATEWAY_AUTH}"
+            "{settings}\n[gateway]\nbase_url = 'https://new.example/team/'\n[gateway.auth]\n{GATEWAY_AUTH}"
         ),
     )
 }
@@ -1234,7 +1322,7 @@ requires_openai_auth = false
 }
 
 #[test]
-fn gateway_adds_itself_to_the_winning_list_without_trusting_a_lower_local_file() {
+fn mdm_gateway_accepts_server_providers_without_trusting_a_lower_local_file() {
     let system = RequirementsLayerEntry::from_toml(
         RequirementSource::SystemRequirementsToml {
             file: AbsolutePathBuf::from_absolute_path(
@@ -1252,6 +1340,9 @@ fn gateway_adds_itself_to_the_winning_list_without_trusting_a_lower_local_file()
     let policy = compose(vec![system.clone(), cloud.clone(), mdm_gateway()])
         .unwrap()
         .unwrap();
+    let mdm = mdm_gateway_with("allowed_model_providers = []");
+    let empty = compose(vec![system, cloud, mdm]).unwrap().unwrap();
+    assert_eq!(empty, policy);
     assert_eq!(
         policy.allowed_model_providers,
         Some(vec!["gateway".into(), "company".into(), "openai".into()])
@@ -1259,18 +1350,55 @@ fn gateway_adds_itself_to_the_winning_list_without_trusting_a_lower_local_file()
     assert_eq!(policy.chatgpt_base_url, None);
     assert_eq!(policy.model_provider, None);
     assert_eq!(policy.model_providers.unwrap()["company"].base_url, None);
+}
 
-    let mdm = RequirementsLayerEntry::from_toml(
-        mdm_gateway().source,
-        "allowed_model_providers = []\n[gateway]\nbase_url = 'https://gateway.example'",
+#[test]
+fn mdm_gateway_falls_back_only_for_a_stale_saved_provider() -> anyhow::Result<()> {
+    let mdm = mdm_gateway_with("allowed_model_providers = []");
+    let cloud = layer("remote", "Policy", "allowed_model_providers = ['openai']");
+    let policy = super::compose_requirements([cloud, mdm])?.unwrap();
+    let requirements = ConfigRequirements::try_from(policy.clone())?;
+    let stack = ConfigLayerStack::new(vec![], requirements, policy.into_toml())?;
+    let file = AbsolutePathBuf::from_absolute_path(std::env::temp_dir().join("config.toml"))?;
+    let ollama = toml::toml! { model_provider = "ollama" };
+    let openai = toml::toml! { model_provider = "openai" };
+    let stale = stack.with_user_config(&file, ollama.clone().into())?;
+    let approved = stack.with_user_config(&file, openai.into())?;
+    let explicit = stale.clone().with_session_config(ollama.into())?;
+    assert!(!explicit.requirements_toml().allows_model_provider("ollama"));
+
+    let cases = [
+        (stale, "gateway"),
+        (approved, "openai"),
+        (explicit, "ollama"),
+    ];
+    for (layers, expected) in cases {
+        let config = layers.effective_config();
+        assert_eq!(config["model_provider"].as_str(), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn mdm_gateway_combines_its_providers_with_only_the_effective_server_list() -> anyhow::Result<()> {
+    let baseline = layer("base", "Baseline", "allowed_model_providers = ['removed']");
+    let cloud = layer(
+        "remote",
+        "Policy",
+        "allowed_model_providers = ['shared', 'gateway', 'openai']",
     );
-    let policy = compose(vec![system, cloud, mdm]).unwrap().unwrap();
-    assert_eq!(
-        policy.chatgpt_base_url.as_deref(),
-        Some("https://local.example")
+    let mdm = mdm_gateway_with(
+        "allowed_model_providers = ['company', 'shared']\nmodel_provider = 'gateway'",
     );
-    assert_eq!(policy.allowed_model_providers, Some(vec!["gateway".into()]));
-    assert_eq!(policy.model_provider.as_deref(), Some("gateway"));
+    let source = RequirementSource::composite([mdm.source.clone(), cloud.source.clone()]);
+    let policy = super::compose_requirements([baseline, cloud, mdm])?.unwrap();
+    let allowed = policy.allowed_model_providers.as_ref().unwrap();
+    assert_eq!(allowed.value, ["gateway", "company", "shared", "openai"]);
+    assert_eq!(allowed.source, source);
+    let policy = policy.into_toml();
+    assert!(policy.allows_model_provider("gateway"));
+    assert!(!policy.allows_model_provider("openai"));
+    Ok(())
 }
 
 #[test]

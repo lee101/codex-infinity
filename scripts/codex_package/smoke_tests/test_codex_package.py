@@ -305,7 +305,10 @@ def test_packaged_executor_matches_subcommand_startup(
     temporary = tmp_path / "tmp"
     home.mkdir()
     temporary.mkdir()
-    (home / "config.toml").write_text("unknown_executor_option = true\n")
+    # Release builds can log timestamped Statsig failures before rejecting --listen.
+    (home / "config.toml").write_text(
+        "unknown_executor_option = true\nfeatures.statsig_gates = false\n"
+    )
     # Release builds require the helper directory to live outside their temp root.
     environment = {
         **package.environment,
@@ -364,6 +367,19 @@ def test_packaged_executor_matches_subcommand_startup(
                 )
             )
         assert outputs[0] == outputs[1], arguments
+
+
+def test_musl_packages_ship_static_ripgrep(package: SmokePackage) -> None:
+    """A glibc runner can run a dynamic rg even when it won't start on Alpine."""
+    if not package.target.endswith("-linux-musl"):
+        pytest.skip("only musl packages require a static ripgrep")
+
+    for path_dir in (package.cli_path_dir, package.app_server_path_dir):
+        rg = path_dir / "rg"
+        headers = subprocess.check_output(
+            ["readelf", "--program-headers", rg], text=True, timeout=45
+        )
+        assert "INTERP" not in headers, f"{rg} requires a dynamic loader:\n{headers}"
 
 
 @pytest.mark.parametrize("entrypoint", ["codex", "codex-app-server"])

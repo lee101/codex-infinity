@@ -541,6 +541,7 @@ mod diagnostics;
 mod environment_processor;
 mod feedback_doctor_report;
 mod feedback_processor;
+mod feedback_rollout_attachment;
 mod feedback_rollout_history;
 mod feedback_thread_index;
 mod fs_processor;
@@ -644,7 +645,7 @@ fn apply_thread_view_settings(
     environments: Vec<ThreadEnvironment>,
 ) {
     thread.daybreak_program_propagation_enrolled =
-        Some(loaded_thread.daybreak_program_propagation_enrolled());
+        Some(loaded_thread.enabled(Feature::DaybreakProgramPropagation));
     thread.model = Some(model);
     thread.reasoning_effort = reasoning_effort;
     thread.environments = Some(environments);

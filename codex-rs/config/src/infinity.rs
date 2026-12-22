@@ -48,6 +48,7 @@ fn add_from_api_key(servers: &mut HashMap<String, McpServerConfig>, api_key: Opt
             tools: HashMap::new(),
             startup_readiness: Default::default(),
             tool_input_schema_max_bytes: None,
+            upstream_url: None,
         });
 }
 

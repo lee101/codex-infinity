@@ -12,6 +12,8 @@ const IMAGE_PASTE_REPEAT_WINDOW: Duration = Duration::from_millis(/*millis*/ 250
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClipboardPasteContext {
     Composer,
+    /// An empty bracketed paste may have no image, so clipboard misses stay silent.
+    EmptyPaste,
     DraftHandoff,
 }
 
@@ -53,7 +55,9 @@ impl ChatWidget {
                 if context == ClipboardPasteContext::DraftHandoff {
                     self.bottom_pane.settle_before_handoff_image();
                 }
-                self.bottom_pane.reserve_image_paste(job.cancel.clone());
+                let implicit = context == ClipboardPasteContext::EmptyPaste;
+                self.bottom_pane
+                    .reserve_image_paste(job.cancel.clone(), implicit);
                 self.pending_image_paste = Some(PendingImagePaste {
                     job,
                     thread: self.thread_id,
@@ -61,6 +65,7 @@ impl ChatWidget {
                 });
                 self.request_redraw();
             }
+            Err(_) if context == ClipboardPasteContext::EmptyPaste => {}
             Err(error) => self.add_error_message(format!("Failed to paste image: {error}")),
         }
     }
@@ -91,6 +96,7 @@ impl ChatWidget {
                     self.refresh_startup_recovery();
                 }
             }
+            Err(_) if context == ClipboardPasteContext::EmptyPaste => {}
             Err(error) => self.add_error_message(format!("Failed to paste image: {error}")),
         }
         self.cancel_image_paste();
@@ -103,14 +109,9 @@ impl ChatWidget {
             .map(|paste| paste.job.deadline)
     }
 
-    /// Recognize image paste shortcuts, including presses consumed by repeat suppression.
-    pub(super) fn image_paste_key_action(
-        &mut self,
-        key: KeyEvent,
-        context: ClipboardPasteContext,
-    ) -> Option<KeyEventAction> {
+    pub(crate) fn is_image_paste_key(&self, key: KeyEvent) -> bool {
         let shift_insert = cfg!(windows) && key_hint::shift(KeyCode::Insert).is_press(key);
-        let image_paste = key.kind == KeyEventKind::Press
+        key.kind == KeyEventKind::Press
             && ((matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
                 && key
                     .modifiers
@@ -119,8 +120,16 @@ impl ChatWidget {
                     .bottom_pane
                     .keymap()
                     .allows_image_paste(key, self.keymap_contexts()))
-                || shift_insert);
-        if !image_paste {
+                || shift_insert)
+    }
+
+    /// Recognize image paste shortcuts, including presses consumed by repeat suppression.
+    pub(super) fn image_paste_key_action(
+        &mut self,
+        key: KeyEvent,
+        context: ClipboardPasteContext,
+    ) -> Option<KeyEventAction> {
+        if !self.is_image_paste_key(key) {
             if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Release) {
                 self.suppress_image_paste_until = Instant::now();
             }
@@ -135,7 +144,7 @@ impl ChatWidget {
         let local_linux = cfg!(target_os = "linux")
             && !crate::terminal_capabilities::is_ssh_session()
             && !crate::terminal_capabilities::is_wsl_session();
-        let text_fallback = (shift_insert
+        let text_fallback = (key.code == KeyCode::Insert
             || (key.modifiers == KeyModifiers::CONTROL && (cfg!(windows) || local_linux)))
             .then_some(key.code);
         if text_fallback.is_some() && context == ClipboardPasteContext::Composer {

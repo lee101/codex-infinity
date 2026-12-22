@@ -24,6 +24,7 @@ use codex_protocol::protocol::InterAgentCommunication;
 use crate::ContextSection;
 use crate::ConversationTranscriptEntry;
 use crate::ConversationTranscriptEntryKind;
+use crate::HistoryScope;
 use crate::PlannedAction;
 use crate::PlannedActionKind;
 use crate::SectionContributor;
@@ -173,6 +174,7 @@ fn collect_transcript_for_review(
     enclosing_invocation_id: Option<&str>,
     is_selected_exec_output: Option<&crate::SelectedExecOutputPredicate<'_>>,
 ) -> Vec<ConversationTranscriptEntry> {
+    let scope = history.scope();
     let mut entries = Vec::new();
     let mut enclosing_invocation_entry = None;
     let mut enclosing_invocations = 0;
@@ -184,6 +186,13 @@ fn collect_transcript_for_review(
         .filter(|context| !crate::retained_instructions::has_legacy_order(context));
 
     for (item, source, metadata) in history.items_with_sources() {
+        if scope != HistoryScope::Conversation
+            && (metadata.is_some_and(|m| m.inherited_user_message || m.compaction_output)
+                || matches!(item, ResponseItem::Message { role, .. } if role != "assistant")
+                || matches!(item, ResponseItem::Reasoning { .. }))
+        {
+            continue;
+        }
         entries.extend(
             history
                 .audio_transcripts_for(item, metadata)
@@ -273,12 +282,15 @@ fn collect_transcript_for_review(
                     .iter()
                     .any(|part| matches!(part, AgentMessageInputContent::EncryptedContent { .. }))
                 {
-                    // Preserve ciphertext whole; preparation charges serialized bytes
-                    // and decides whether it fits the request's entry limits.
+                    let content = if scope == HistoryScope::ShadowMail {
+                        TranscriptContent::Text(TRANSCRIPT_OMISSION_NOTICE.to_owned())
+                    } else {
+                        TranscriptContent::NativeMessage(Box::new(item.clone()))
+                    };
                     let bytes = crate::budget::ByteCount::item(item);
                     entries.push(ConversationTranscriptEntry {
                         kind: ConversationTranscriptEntryKind::Assistant,
-                        content: TranscriptContent::NativeMessage(Box::new(item.clone())),
+                        content,
                         original_bytes: bytes,
                         retained_source: None,
                     });
@@ -355,7 +367,12 @@ fn collect_transcript_for_review(
                     });
                     continue;
                 }
-                (kind, arguments.clone())
+                if scope != HistoryScope::Conversation && arguments.trim().is_empty() {
+                    // A pending call already occupies this position in the delta cursor.
+                    (kind, TRANSCRIPT_OMISSION_NOTICE.to_owned())
+                } else {
+                    (kind, arguments.clone())
+                }
             }
             ResponseItem::FunctionCallOutput {
                 call_id: Some(call_id),

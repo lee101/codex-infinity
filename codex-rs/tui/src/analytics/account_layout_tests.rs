@@ -14,6 +14,7 @@ fn account_layouts_show_reports_and_wrap_navigation() {
             vec![
                 Section::Summary,
                 Section::Usage,
+                Section::Plan,
                 Section::Activity,
                 Section::Plugins,
                 Section::Skills,
@@ -84,7 +85,7 @@ async fn changing_ranges_and_grouping_preserves_other_reports_and_focus() {
         ),
         context
     );
-    press(&mut view, KeyCode::Char('3'));
+    view.select_section(Section::Activity);
     press(&mut view, KeyCode::Char('r'));
     test_support::settle(&mut view).await;
     assert_eq!(view.ranges, [1, 1, 0]);
@@ -158,12 +159,10 @@ async fn business_tokens_filter_models() {
 
 #[tokio::test]
 async fn account_pending_and_error_do_not_start_reports() {
-    let mut view = AnalyticsView::new(RuntimeKeymap::default_list());
-    let (send, receive) = tokio::sync::oneshot::channel();
-    view.account = Load::start(
-        async move { receive.await.unwrap() },
-        FrameRequester::test_dummy(),
-    );
+    let http = test_support::server().await;
+    let (login, _server, mut view) = client::tests::connected_view(&http, "plus").await;
+    login.send_modify(|auth| auth["authToken"] = serde_json::Value::Null);
+    view.refresh();
     screen(&mut view, /*width*/ 80, /*height*/ 24);
     assert!(
         view.sections
@@ -171,11 +170,9 @@ async fn account_pending_and_error_do_not_start_reports() {
             .iter()
             .all(|state| matches!(state.history, Load::Unavailable))
     );
-    send.send(Err("Sign in again to view Analytics.".to_string()))
-        .unwrap();
-    tokio::task::yield_now().await;
-    let error = screen(&mut view, /*width*/ 80, /*height*/ 24);
-    assert!(error.contains("Sign in again"));
+    test_support::settle(&mut view).await;
+    insta::assert_snapshot!(screen(&mut view, /*width*/ 80, /*height*/ 10));
+    assert!(http.received_requests().await.unwrap().is_empty());
     assert!(
         view.sections
             .0
@@ -209,23 +206,25 @@ async fn account_reports_request_only_eligible_endpoints_and_refresh() {
             .await;
         let (_home, _app_server, mut view) = client::tests::connected_view(&server, plan).await;
         test_support::settle(&mut view).await;
-        let mut expected = [
-            "accounts/check",
+        let mut expected = vec![
             usage,
             activity,
             "analytics/daily-plugin-usage-metrics",
             "analytics/daily-skill-usage-metrics",
             "profiles/me",
-        ]
-        .map(|endpoint| format!("/backend-api/wham/{endpoint}"));
+        ];
+        if plan == "plus" {
+            expected.push("usage/plan_limit_history");
+            assert!(view.plan.report.ready().is_some());
+        } else {
+            assert!(!view.visible_sections().contains(&Section::Plan));
+            assert!(matches!(view.plan.report, Load::Unavailable));
+        }
         expected.sort();
-        let mut paths = server
-            .received_requests()
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|request| request.url.path().starts_with("/backend-api/wham/"))
-            .map(|request| request.url.path().to_string())
+        let requests = server.received_requests().await.unwrap();
+        let mut paths = requests
+            .iter()
+            .filter_map(|request| request.url.path().strip_prefix("/backend-api/wham/"))
             .collect::<Vec<_>>();
         paths.sort();
         assert_eq!(paths, expected);
@@ -259,7 +258,7 @@ async fn account_reports_request_only_eligible_endpoints_and_refresh() {
                 .iter()
                 .filter(|request| request.url.path().starts_with("/backend-api/wham/"))
                 .count(),
-            12
+            expected.len() * 2
         );
         view.cancel_loads();
     }
@@ -333,16 +332,23 @@ fn business_chats_display_only_supplied_dollars() {
 
 #[tokio::test]
 async fn unsupported_workspace_plans_hide_top_chats_and_skip_loading() {
-    for plan in [
+    assert_top_chats_unavailable(&[
         "team",
         "self_serve_business_prolite",
         "self_serve_business_usage_based",
         "enterprise",
         "ent26",
-        "edu",
-        "edu_plus",
-        "edu_pro",
-    ] {
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn education_plans_hide_top_chats_and_skip_loading() {
+    assert_top_chats_unavailable(&["edu", "edu_plus", "edu_pro"]).await;
+}
+
+async fn assert_top_chats_unavailable(plans: &[&str]) {
+    for &plan in plans {
         let server = test_support::server().await;
         let (_home, _app_server, mut view) = client::tests::connected_view(&server, plan).await;
         test_support::settle(&mut view).await;
@@ -362,6 +368,10 @@ async fn unsupported_workspace_plans_hide_top_chats_and_skip_loading() {
         press(&mut view, KeyCode::Char('6'));
         assert_eq!(view.section, selected);
     }
+}
+
+#[tokio::test]
+async fn supported_workspace_plans_enable_top_chats() {
     for plan in [
         "business",
         "enterprise_cbp_usage_based",
@@ -410,13 +420,7 @@ async fn unknown_plan_keeps_summary_available_without_billing_reports() {
         .filter(|request| request.url.path().starts_with("/backend-api/wham/"))
         .map(|request| request.url.path().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(
-        paths,
-        [
-            "/backend-api/wham/accounts/check",
-            "/backend-api/wham/profiles/me"
-        ]
-    );
+    assert_eq!(paths, ["/backend-api/wham/profiles/me"]);
 }
 
 #[test]
@@ -435,7 +439,8 @@ fn navigation_keeps_its_row_when_sections_change() {
             positions.push(
                 rendered
                     .lines()
-                    .position(|line| line.contains("Overview") && line.contains("Usage"))
+                    .skip(/*n*/ 1)
+                    .position(|line| line.contains(view.tab_label(section)))
                     .unwrap(),
             );
         }

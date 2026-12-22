@@ -14,7 +14,6 @@ use codex_protocol::protocol::TurnAbortReason;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 #[cfg(test)]
@@ -30,7 +29,7 @@ impl CodexThread {
     pub async fn interrupt_if_no_pending_input(&self, turn_id: &str) -> CodexResult<bool> {
         let cancellation_token = {
             let active = self.session.active_turn.lock().await;
-            let Some(task) = active.as_ref().and_then(|turn| turn.task.as_ref()) else {
+            let Some(task) = active.as_ref().and_then(ActiveTurn::task) else {
                 return Ok(false);
             };
             if task.turn_context.sub_id != turn_id {
@@ -59,56 +58,36 @@ impl CodexThread {
 }
 
 impl Session {
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "the turn identity and pending input check must be atomic with taking the task"
-    )]
     pub(crate) async fn interrupt_turn_if_no_pending_input(
         self: &Arc<Self>,
         turn_id: &str,
         reply: oneshot::Sender<bool>,
     ) {
-        let active_turn = {
+        let closing = {
             let mut active = self.active_turn.lock().await;
-            let Some(turn) = active.as_mut().filter(|turn| {
-                turn.task
-                    .as_ref()
-                    .is_some_and(|task| task.turn_context.sub_id == turn_id)
-            }) else {
+            let Some(turn) = active.as_mut() else {
                 let _ = reply.send(false);
                 return;
             };
-            if !turn.turn_state.lock().await.pending_input.is_empty()
-                || self.input_queue.has_pending_mailbox_items().await
-                || reply.is_closed()
-            {
+            let eligible = turn.task().is_some_and(|task| {
+                task.turn_context.sub_id == turn_id && task.pending_input.is_empty()
+            });
+            if !eligible || self.input_queue.has_pending_mailbox_items() || reply.is_closed() {
                 let _ = reply.send(false);
                 return;
             }
             self.mark_interrupted();
             // Keep the slot occupied so injected mail can wake only after TurnAborted.
-            turn.finishing = Some(CancellationToken::new());
-            let finishing_turn = ActiveTurn {
-                injected_mail_ids: std::mem::take(&mut turn.injected_mail_ids),
-                prompts: turn.prompts.clone(),
-                turn_id: turn.turn_id.clone(),
-                admitted: turn.admitted,
-                from_recorded_mail: turn.from_recorded_mail,
-                task: None,
-                sampling_interrupt: None,
-                turn_state: Arc::clone(&turn.turn_state),
-                finishing: turn.finishing.clone(),
-            };
-            active.replace(finishing_turn)
+            turn.take_for_conditional_stop()
         };
         // The caller may be inside the task that cancellation must join.
-        let _ = reply.send(active_turn.is_some());
-        if let Some(active_turn) = active_turn {
-            self.finish_turn_abort(
-                active_turn,
+        let _ = reply.send(closing.is_some());
+        if let Some(closing) = closing {
+            self.finish_abort(
+                closing,
                 TurnAbortReason::Interrupted,
+                crate::tasks::AbortScope::IfNoPendingInput,
                 /*error*/ None,
-                /*record_interrupted_turn_marker*/ false,
                 std::future::ready(()),
             )
             .await;
@@ -117,22 +96,28 @@ impl Session {
 
     pub(crate) async fn interrupt_turn_with_warning(
         self: &Arc<Self>,
-        turn_id: &str,
+        turn: Arc<super::turn_context::TurnContext>,
         warning: EventMsg,
         error: Option<ErrorEvent>,
     ) {
-        let Some(turn) = self.turn_context_for_sub_id(turn_id).await else {
+        if self
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|active| active.task_for(&turn))
+            .is_none()
+        {
             return;
-        };
+        }
         self.send_event(turn.as_ref(), warning).await;
         let runtime = self.services.runtime_handle.clone();
         let session = Arc::clone(self);
-        let turn_id = turn_id.to_owned();
         drop(
             runtime.spawn(
                 async move {
                     if session
-                        .abort_turn_if_active(&turn_id, TurnAbortReason::Interrupted, error)
+                        .abort_turn_if_active(&turn, TurnAbortReason::Interrupted, error)
                         .await
                     {
                         // Extension aborts bypass normal task completion; user interrupts do not.

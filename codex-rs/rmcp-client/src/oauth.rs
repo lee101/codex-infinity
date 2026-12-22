@@ -150,6 +150,16 @@ pub struct StoredOAuthTokens {
 }
 
 impl StoredOAuthTokens {
+    fn granted_scopes(&self) -> Vec<String> {
+        self.token_response
+            .0
+            .scopes()
+            .into_iter()
+            .flatten()
+            .map(|scope| scope.to_string())
+            .collect()
+    }
+
     pub(crate) fn has_refresh_token(&self) -> bool {
         self.token_response
             .0
@@ -871,8 +881,10 @@ impl OAuthPersistor {
         }
 
         let credential_guard = self.acquire_persistence_guard().await?;
-        let manager = self.inner.authorization_manager.lock().await;
-        self.persist_with_manager(&manager, &credential_guard).await
+        let mut manager = self.inner.authorization_manager.lock().await;
+        // Cleanup can retry a failed write from another task.
+        self.persist_with_manager(&mut manager, &credential_guard, /*refresh_task*/ None)
+            .await
     }
 
     pub(super) async fn acquire_persistence_guard(
@@ -952,15 +964,16 @@ impl OAuthPersistor {
 
     pub(super) async fn persist_with_manager(
         &self,
-        manager: &AuthorizationManager,
+        manager: &mut AuthorizationManager,
         _credential_guard: &RefreshCredentialLock,
+        refresh_task: Option<tokio::task::Id>,
     ) -> Result<()> {
         let (client_id, maybe_credentials) = manager.get_credentials().await?;
 
-        match maybe_credentials {
+        let updated_grant = match maybe_credentials {
             Some(credentials) => {
                 let mut last_credentials = self.inner.last_credentials.lock().await;
-                let new_token_response = WrappedOAuthTokenResponse(credentials.clone());
+                let mut new_token_response = WrappedOAuthTokenResponse(credentials.clone());
                 let same_token = last_credentials
                     .as_ref()
                     .map(|previous| previous.token_response == new_token_response)
@@ -972,6 +985,15 @@ impl OAuthPersistor {
                 } else {
                     compute_expires_at_millis(&credentials)
                 };
+                // An omitted scope keeps the grant that authorized this refresh.
+                let previous_scopes = last_credentials
+                    .as_ref()
+                    .filter(|previous| previous.client_id == client_id)
+                    .and_then(|previous| previous.token_response.0.scopes());
+                let scopes_changed = credentials.scopes() != previous_scopes;
+                if credentials.scopes().is_none() {
+                    new_token_response.0.set_scopes(previous_scopes.cloned());
+                }
                 let stored = StoredOAuthTokens {
                     server_name: self.inner.refreshed_server_name(last_credentials.as_ref()),
                     url: self.inner.url.clone(),
@@ -982,15 +1004,18 @@ impl OAuthPersistor {
                     token_response: new_token_response,
                     expires_at,
                 };
+                let updated_grant = scopes_changed.then(|| stored.clone());
                 if last_credentials.as_ref() != Some(&stored) {
                     self.inner.credential_store.save_with_refresh_telemetry(
                         &DefaultKeyringStore,
                         &self.inner.server_name,
                         last_credentials.as_ref(),
                         &stored,
+                        refresh_task,
                     )?;
                     *last_credentials = Some(stored);
                 }
+                updated_grant
             }
             None => {
                 let mut last_credentials = self.inner.last_credentials.lock().await;
@@ -1007,7 +1032,12 @@ impl OAuthPersistor {
                         "failed to remove MCP OAuth credentials from the resolved store"
                     );
                 }
+                None
             }
+        };
+        if let Some(stored) = updated_grant {
+            // Keep rmcp's in-memory grant in sync for subsequent 401s.
+            refresh_transaction::stage_tokens_in_manager(manager, &stored).await?;
         }
 
         Ok(())

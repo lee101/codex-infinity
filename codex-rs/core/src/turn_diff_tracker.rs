@@ -9,7 +9,9 @@ use codex_app_server_protocol::ThreadTurnMetadataFileEdit;
 use codex_apply_patch::AppliedPatchChange;
 use codex_apply_patch::AppliedPatchDelta;
 use codex_apply_patch::AppliedPatchFileChange;
+use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::RegisteredPath;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 const DEV_NULL: &str = "/dev/null";
@@ -23,26 +25,11 @@ struct TrackedContent {
     revision: u64,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct TrackedPath {
-    environment_id: String,
-    path: PathUri,
-}
-
-impl TrackedPath {
-    fn new(environment_id: &str, path: &PathUri) -> Self {
-        Self {
-            environment_id: environment_id.to_string(),
-            path: path.clone(),
-        }
-    }
-}
-
 #[derive(Eq, Hash, PartialEq)]
 struct DiffCacheKey {
-    left_path: TrackedPath,
+    left_path: RegisteredPath,
     left_revision: Option<u64>,
-    right_path: TrackedPath,
+    right_path: RegisteredPath,
     right_revision: Option<u64>,
 }
 
@@ -55,14 +42,14 @@ struct RenderedDiff {
 /// mutations, without rereading the workspace filesystem.
 pub struct TurnDiffTracker {
     valid: bool,
+    prefix_environments: bool,
     display_roots_by_environment: HashMap<String, PathUri>,
-    baseline_by_path: HashMap<TrackedPath, TrackedContent>,
-    current_by_path: HashMap<TrackedPath, TrackedContent>,
-    origin_by_current_path: HashMap<TrackedPath, TrackedPath>,
+    baseline_by_path: HashMap<RegisteredPath, TrackedContent>,
+    current_by_path: HashMap<RegisteredPath, TrackedContent>,
+    origin_by_current_path: HashMap<RegisteredPath, RegisteredPath>,
     next_revision: u64,
     rendered_diffs: HashMap<DiffCacheKey, Option<RenderedDiff>>,
     count_edits: bool,
-    edit_environment: Option<String>,
     unified_diff: Option<String>,
     #[cfg(test)]
     rendered_diff_count: std::cell::Cell<usize>,
@@ -72,6 +59,7 @@ impl Default for TurnDiffTracker {
     fn default() -> Self {
         Self {
             valid: true,
+            prefix_environments: false,
             display_roots_by_environment: HashMap::new(),
             baseline_by_path: HashMap::new(),
             current_by_path: HashMap::new(),
@@ -79,7 +67,6 @@ impl Default for TurnDiffTracker {
             next_revision: 0,
             rendered_diffs: HashMap::new(),
             count_edits: false,
-            edit_environment: None,
             unified_diff: None,
             #[cfg(test)]
             rendered_diff_count: std::cell::Cell::new(0),
@@ -92,19 +79,28 @@ impl TurnDiffTracker {
         Self::default()
     }
 
+    pub(crate) fn needs_display_root(&self, environment_id: &str) -> bool {
+        self.valid
+            && !self
+                .display_roots_by_environment
+                .contains_key(environment_id)
+    }
+
     /// Use each environment's first display root for the whole turn so a steer cannot
     /// change what an already published relative path refers to.
     pub(crate) fn update_environment_display_roots(
         &mut self,
         display_roots: impl IntoIterator<Item = (String, PathUri)>,
     ) {
-        let previous_environment_count = self.display_roots_by_environment.len();
         for (id, root) in display_roots {
             self.display_roots_by_environment.entry(id).or_insert(root);
         }
-        if self.display_roots_by_environment.len() != previous_environment_count
-            && !self.rendered_diffs.is_empty()
-        {
+        self.update_environment_count(self.display_roots_by_environment.len());
+    }
+
+    pub(crate) fn update_environment_count(&mut self, count: usize) {
+        if self.valid && count > 1 && !self.prefix_environments {
+            self.prefix_environments = true;
             // Adding an environment can add an environment ID prefix to existing headers.
             self.rendered_diffs.clear();
             self.refresh_unified_diff();
@@ -121,14 +117,8 @@ impl TurnDiffTracker {
             return;
         }
 
-        // A canceled edit can disappear from the diff but still share a patch path.
-        if self.count_edits {
-            self.count_edits = self
-                .edit_environment
-                .get_or_insert_with(|| environment_id.to_owned())
-                .as_str()
-                == environment_id;
-        }
+        // Compact edit rows have no owner. Keep nonlocal files in the full patch.
+        self.count_edits &= environment_id == LOCAL_ENVIRONMENT_ID;
         for change in delta.changes() {
             self.apply_change(environment_id, change);
         }
@@ -238,7 +228,7 @@ impl TurnDiffTracker {
     }
 
     fn apply_change(&mut self, environment_id: &str, change: &AppliedPatchChange) {
-        let source_path = TrackedPath::new(environment_id, &change.path);
+        let source_path = RegisteredPath::new(environment_id.to_owned(), change.path.clone());
         match &change.change {
             AppliedPatchFileChange::Add {
                 content,
@@ -253,7 +243,7 @@ impl TurnDiffTracker {
             } => {
                 let move_path = move_path
                     .as_ref()
-                    .map(|path| TrackedPath::new(environment_id, path));
+                    .map(|path| RegisteredPath::new(environment_id.to_owned(), path.clone()));
                 self.apply_update(
                     source_path,
                     move_path,
@@ -265,7 +255,12 @@ impl TurnDiffTracker {
         }
     }
 
-    fn apply_add(&mut self, path: TrackedPath, content: &str, overwritten_content: Option<&str>) {
+    fn apply_add(
+        &mut self,
+        path: RegisteredPath,
+        content: &str,
+        overwritten_content: Option<&str>,
+    ) {
         self.origin_by_current_path.remove(&path);
         if !self.current_by_path.contains_key(&path)
             && !self.baseline_by_path.contains_key(&path)
@@ -279,7 +274,7 @@ impl TurnDiffTracker {
         self.current_by_path.insert(path, content);
     }
 
-    fn apply_delete(&mut self, path: TrackedPath, content: &str) {
+    fn apply_delete(&mut self, path: RegisteredPath, content: &str) {
         if self.current_by_path.remove(&path).is_none()
             && !self.baseline_by_path.contains_key(&path)
         {
@@ -291,8 +286,8 @@ impl TurnDiffTracker {
 
     fn apply_update(
         &mut self,
-        source_path: TrackedPath,
-        move_path: Option<TrackedPath>,
+        source_path: RegisteredPath,
+        move_path: Option<RegisteredPath>,
         old_content: &str,
         overwritten_move_content: Option<&str>,
         new_content: &str,
@@ -343,7 +338,7 @@ impl TurnDiffTracker {
         }
     }
 
-    fn rename_pairs(&self) -> HashMap<TrackedPath, TrackedPath> {
+    fn rename_pairs(&self) -> HashMap<RegisteredPath, RegisteredPath> {
         self.origin_by_current_path
             .iter()
             .filter_map(|(dest_path, origin_path)| {
@@ -363,9 +358,9 @@ impl TurnDiffTracker {
 
     fn render_diff(
         &self,
-        left_path: &TrackedPath,
+        left_path: &RegisteredPath,
         left_content: Option<&str>,
-        right_path: &TrackedPath,
+        right_path: &RegisteredPath,
         right_content: Option<&str>,
     ) -> Option<RenderedDiff> {
         if left_content == right_content {
@@ -439,13 +434,13 @@ impl TurnDiffTracker {
         self.rendered_diff_count.get()
     }
 
-    fn display_path(&self, path: &TrackedPath) -> String {
+    fn display_path(&self, path: &RegisteredPath) -> String {
         let display = self
             .display_roots_by_environment
-            .get(&path.environment_id)
+            .get(path.environment_id.as_str())
             .and_then(|root| path.path.relative_path_from(root))
             .unwrap_or_else(|| path.path.inferred_native_path_string());
-        if self.display_roots_by_environment.len() > 1 && !path.environment_id.is_empty() {
+        if self.prefix_environments && !path.environment_id.as_str().is_empty() {
             format!("{}/{display}", path.environment_id)
         } else {
             display

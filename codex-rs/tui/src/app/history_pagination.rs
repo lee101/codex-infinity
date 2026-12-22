@@ -1,12 +1,14 @@
 //! Load bounded history pages into the transcript before updating its owned or inline viewport.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use super::view_history::HistoryOutput;
 use super::view_history::HistoryPrint;
 use super::*;
 use crate::app_server_session::HISTORY_ITEM_PAGE_LIMIT;
 use crate::app_server_session::thread_items_page_params;
+use crate::motion::MotionMode;
 use crate::pager_overlay::TranscriptHistoryState;
 use crate::thread_transcript::RawReasoningVisibility;
 use crate::thread_transcript::TranscriptCells;
@@ -28,6 +30,7 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) -> bool {
+        app_server.stage_preloaded_items(thread_id);
         if self.resume_parked_history(app_server, thread_id) {
             return true;
         }
@@ -149,9 +152,23 @@ impl App {
                 store.turns.clone(),
             )
         };
+        use codex_app_server_protocol::TurnItemsView;
+        let rendered = turns
+            .iter()
+            .filter(|turn| turn.items.is_empty() && turn.items_view != TurnItemsView::NotLoaded)
+            .map(|turn| turn.id.clone())
+            .collect::<HashSet<_>>();
         let items = app_server
             .apply_older_history_page(thread_id, cursor, page, &mut turns)
             .await?;
+        // Only project newly loaded notices. The store retains its existing loaded markers.
+        for turn in &mut turns {
+            if rendered.contains(&turn.id) {
+                // Interleaved items can arrive after this notice was shown.
+                turn.error = None;
+                turn.items_view = TurnItemsView::NotLoaded;
+            }
+        }
         let hidden_item_ids = hidden_review_item_ids(&turns);
         let visibility = if self.config.show_raw_agent_reasoning {
             RawReasoningVisibility::Visible
@@ -181,6 +198,7 @@ impl App {
             &cwd,
             visibility,
             split_insertion.is_some(),
+            app_server.pages_on_demand(Some(thread_id)),
         );
         for cell in &mut cells {
             if let Some(cell) = Arc::get_mut(cell) {
@@ -188,26 +206,29 @@ impl App {
             }
         }
         let has_older = app_server.has_older_history(thread_id);
-        if let Some((target, overlay)) = self.history_page_target(thread_id)
-            && target.insert_older_page(
-                overlay,
-                cells,
-                split_images,
-                split_insertion,
-                &turns,
-                has_older,
-            )
-            && !parked
-        {
+        let (inserted, close_overlay) = self
+            .history_page_target(thread_id)
+            .map(|(target, overlay)| {
+                target.insert_older_page(
+                    overlay,
+                    cells,
+                    split_images,
+                    split_insertion,
+                    &turns,
+                    has_older,
+                )
+            })
+            .unwrap_or_default();
+        if close_overlay && !parked {
             self.close_transcript_overlay(tui);
         }
         merge_older_turns(&mut store.lock().await.turns, turns);
 
         if parked || tui.is_owned_screen() {
-            self.finish_owned_history_page(tui, app_server, thread_id);
+            self.finish_owned_history_page(tui, app_server, thread_id, inserted);
             return Ok(());
         }
-        self.finish_inline_history_page(tui, app_server, thread_id, width);
+        self.finish_inline_history_page(tui, app_server, thread_id, width, inserted);
         Ok(())
     }
 
@@ -215,6 +236,7 @@ impl App {
         let Some((target, overlay)) = self.history_page_target(thread_id) else {
             return;
         };
+        target.transcript_view.cancel_beginning();
         target.transcript_view.history = TranscriptHistoryState::Failed;
         if target.transcript_reflow.refill_deadline.is_some() {
             target.transcript_reflow.schedule_immediate();
@@ -239,6 +261,7 @@ impl App {
         cwd: &std::path::Path,
         visibility: RawReasoningVisibility,
         relocate_split_images: bool,
+        preloaded: bool,
     ) -> (TranscriptCells, TranscriptCells) {
         let mut unfinished = HashSet::new();
         if matches!(self.app_server_target, AppServerTarget::Cloud)
@@ -264,6 +287,9 @@ impl App {
                     unfinished.insert(key);
                 }
             }
+        }
+        if items.is_empty() && !preloaded {
+            return Default::default();
         }
         let mut cells = Vec::new();
         let mut split_images = Vec::new();
@@ -323,11 +349,20 @@ impl App {
                 cells[start..].sort_by_key(|cell| generated_image(cell.as_ref()).is_some());
             }
             if turn.status == TurnStatus::Interrupted
+                && (!preloaded
+                    || turn.items_view != codex_app_server_protocol::TurnItemsView::NotLoaded)
                 && !self.threads.side_threads.contains_key(&thread_id)
             {
                 cells.push(Arc::new(history_cell::InterruptionNotice(Some(
                     turn.id.clone(),
                 ))));
+            }
+            if preloaded && let Some(error) = &turn.error {
+                cells.push(if crate::chatwidget::is_bio_policy_error(&error.message) {
+                    Arc::new(history_cell::new_safety_access_block_event())
+                } else {
+                    Arc::new(history_cell::new_error_event(error.message.clone()))
+                });
             }
             if turn.status == TurnStatus::Completed
                 && let Some(completion) = self.view_for_thread_mut(thread_id).and_then(|target| {
@@ -426,25 +461,57 @@ impl App {
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
+        inserted: Range<usize>,
     ) {
         let focused = self.current_displayed_thread_id() == Some(thread_id);
         let browsing = focused && self.browsing_needs_history();
+        let active = focused && self.overlay.is_none();
         let has_older = app_server.has_older_history(thread_id);
+        let motion = MotionMode::from_animations_enabled(self.local_settings.tui.animations);
         let Some(target) = self.view_for_thread_mut(thread_id) else {
             return;
         };
         let view = &mut target.transcript_view;
+        // A page for a parked view must never overwrite the active user's clipboard.
+        if !active && view.is_yanking_history() {
+            view.cancel_beginning();
+        }
         let continue_to_start = view.history == TranscriptHistoryState::LoadingBeginning;
         view.history = if has_older {
             TranscriptHistoryState::Partial
         } else {
             TranscriptHistoryState::Complete
         };
+        view.reveal_older_page(
+            &target.transcript_cells,
+            inserted,
+            motion,
+            target.chat_widget.active_activity_cell(),
+        );
         if continue_to_start && !has_older {
-            view.finish_jump_to_beginning(&target.transcript_cells);
+            let action = view.finish_jump_to_beginning(&target.transcript_cells);
+            if let Some((characters, result)) = view.copy_action(
+                tui,
+                &target.transcript_cells,
+                &action,
+                crate::clipboard_copy::CopyFormat::Markdown,
+            ) {
+                view.show_copy_feedback(&result, characters);
+            }
         }
+        // A wheel can reach the top of the other pane. Keep its explicit request
+        // alive across empty pages without prefetching for background threads.
+        let passive_wait = view.waiting_for_older_page()
+            && self.overlay.is_none()
+            && self
+                .conversation_frame
+                .side_pane()
+                .is_some_and(|pane| pane.passive_thread == thread_id);
         if has_older
-            && (continue_to_start || browsing || (focused && self.transcript_needs_history()))
+            && (continue_to_start
+                || browsing
+                || passive_wait
+                || (focused && self.transcript_needs_history()))
             && self.request_older_history_page(app_server, thread_id)
             && let Some(target) = self.view_for_thread_mut(thread_id)
         {
@@ -464,18 +531,20 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
         width: u16,
+        inserted: Range<usize>,
     ) {
-        let mut continue_to_start = false;
+        let mut next_request = None;
         if let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut() {
-            let previous_state = overlay.set_history_state(
+            next_request = overlay.finish_history_page(
+                tui,
+                inserted,
+                MotionMode::from_animations_enabled(self.local_settings.tui.animations),
                 if self.thread_views.current().scrollback_has_older_history {
                     TranscriptHistoryState::Partial
                 } else {
                     TranscriptHistoryState::Complete
                 },
             );
-            continue_to_start = previous_state == TranscriptHistoryState::LoadingBeginning
-                && self.scrollback_has_older_history;
             // Finish a deferred refill if the overlay opened between pages.
             if self.transcript_reflow.refill_deadline.take().is_some() {
                 self.schedule_immediate_resize_reflow(tui);
@@ -486,7 +555,8 @@ impl App {
                 .render_transcript_lines_for_reflow(wrap_width)
                 .lines
                 .len();
-            if self.scrollback_history_needs_top_up(rendered_rows)
+            if !app_server.pages_on_demand(Some(thread_id))
+                && self.scrollback_history_needs_top_up(rendered_rows)
                 && self.request_older_history_page(app_server, thread_id)
             {
                 // Bound the wait from the first buffered page, even if later requests stall.
@@ -501,11 +571,11 @@ impl App {
             self.transcript_reflow.refill_deadline = None;
             self.schedule_immediate_resize_reflow(tui);
         }
-        if continue_to_start
+        if let Some(request) = next_request
             && self.request_older_history_page(app_server, thread_id)
             && let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut()
         {
-            overlay.set_history_state(TranscriptHistoryState::LoadingBeginning);
+            overlay.set_history_state(request);
         }
         tui.frame_requester().schedule_frame();
     }

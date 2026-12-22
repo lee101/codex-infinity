@@ -2,20 +2,43 @@
 
 use super::*;
 use crate::mention_codec::HistoryMentionMode;
+use crate::task_mentions::apply_task_references;
 use codex_app_server_protocol::ImageReference;
+use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
 use codex_utils_path_uri::LegacyAppPathString;
+use std::sync::Arc;
 
 impl ChatWidget {
-    pub(crate) fn set_task_mentions_enabled(&mut self, enabled: bool) {
-        self.bottom_pane.set_task_mentions_enabled(enabled);
+    pub(crate) fn set_task_mentions_enabled(&mut self, task_tools_available: bool) {
+        // Cloud supplies its own thread tools and never registers the TUI's local tools.
+        self.bottom_pane.set_task_mentions_enabled(
+            task_tools_available || self.thread_params_mode == crate::ThreadParamsMode::Cloud,
+        );
+    }
+
+    pub(crate) fn task_mentions_enabled(&self) -> bool {
+        self.bottom_pane.task_mentions_enabled()
+    }
+
+    pub(crate) fn can_mention_cloud_from_local(&self) -> bool {
+        self.thread_params_mode == crate::ThreadParamsMode::Embedded
+            && self.config.model_provider_id == codex_model_provider_info::OPENAI_PROVIDER_ID
+    }
+
+    pub(crate) fn on_cloud_tasks_available(&self) {
+        if self.task_mentions_enabled() && self.can_mention_cloud_from_local() {
+            self.bottom_pane.restart_open_search();
+        }
     }
 
     pub(crate) fn on_task_search_result(
         &mut self,
-        query: &str,
+        query: Option<&str>,
+        cloud: bool,
         matches: Vec<crate::task_mentions::TaskMention>,
     ) {
-        self.bottom_pane.on_task_search_result(query, matches);
+        self.bottom_pane
+            .on_task_search_result(query, cloud, matches);
     }
 
     pub(super) fn user_message_from_submission(
@@ -166,7 +189,7 @@ impl ChatWidget {
         if self.has_misalignment_policy_violation() {
             return (false, None);
         }
-        self.dismiss_empty_state();
+        self.dismiss_turn_welcome(/*replay_kind*/ None);
         if !self.app_event_tx.view_focused()
             || self.input_queue.rate_limit_recovery_pending
             || (self.daybreak_refresh_pending && !self.turn_lifecycle.agent_turn_running)
@@ -178,6 +201,7 @@ impl ChatWidget {
                 UserMessageSource::Prompt
                     | UserMessageSource::DirectEnter
                     | UserMessageSource::StartupPrompt
+                    | UserMessageSource::InlinePlan
             ) && (shell_escape_policy == ShellEscapePolicy::Disallow
                 || !user_message.text.starts_with('!'));
             // A prepared submission was accepted before any messages queued behind it.
@@ -215,6 +239,7 @@ impl ChatWidget {
                 UserMessageSource::Prompt
                     | UserMessageSource::DirectEnter
                     | UserMessageSource::StartupPrompt
+                    | UserMessageSource::InlinePlan
             ) && (shell_escape_policy == ShellEscapePolicy::Disallow
                 || !user_message.text.starts_with('!'));
             tracing::warn!("cannot submit user message before session is configured; queueing");
@@ -239,6 +264,18 @@ impl ChatWidget {
         {
             return (false, None);
         }
+        let restore_prompt = |message| {
+            let mut message = user_message_for_restore(message, &history_record);
+            if source == UserMessageSource::InlinePlan {
+                message.prepend_prefix("/plan ");
+            } else if crate::bottom_pane::prompt_args::parse_slash_name(&message.text)
+                .is_some_and(|(name, _, _)| !name.contains('/'))
+            {
+                // The composer trims an escaped slash before sending a literal prompt.
+                message.prepend_prefix(" ");
+            }
+            message
+        };
         if self.thread_params_mode != crate::ThreadParamsMode::Cloud
             && user_message
                 .mention_bindings
@@ -246,10 +283,7 @@ impl ChatWidget {
                 .any(|binding| codex_core_plugins::remote::is_cloud_skill_uri(&binding.path))
         {
             self.add_error_message("Remove the Cloud skill or send this prompt in Cloud.".into());
-            self.restore_user_message_to_composer(user_message_for_restore(
-                user_message,
-                &history_record,
-            ));
+            self.restore_user_message_to_composer(restore_prompt(user_message));
             return (false, None);
         }
         if (!user_message.local_images.is_empty() || !user_message.remote_image_urls.is_empty())
@@ -261,7 +295,7 @@ impl ChatWidget {
                 local_images,
                 mention_bindings,
                 remote_image_urls,
-            } = user_message_for_restore(user_message, &history_record);
+            } = restore_prompt(user_message);
             self.restore_blocked_image_submission(
                 text,
                 text_elements,
@@ -271,12 +305,25 @@ impl ChatWidget {
             );
             return (false, None);
         }
+        // A draft can move to a backend that cannot read one of its references.
+        let mut user_message = user_message;
+        user_message.retain_task_mentions(|path| {
+            let cloud = path.starts_with(crate::task_mentions::CLOUD_THREAD_PREFIX);
+            self.task_mentions_enabled()
+                && match self.thread_params_mode {
+                    crate::ThreadParamsMode::Cloud => cloud,
+                    crate::ThreadParamsMode::Remote => !cloud,
+                    crate::ThreadParamsMode::Embedded => {
+                        !cloud || self.can_mention_cloud_from_local()
+                    }
+                }
+        });
         let UserMessage {
             text,
             local_images,
             remote_image_urls,
             text_elements,
-            mut mention_bindings,
+            mention_bindings,
         } = user_message;
 
         let render_in_history = !self.turn_lifecycle.agent_turn_running;
@@ -332,9 +379,11 @@ impl ChatWidget {
                 CloudSubmissionIntent::StartOrSteer,
                 UserMessageSource::Prompt,
             ),
-            UserMessageSource::StartupPrompt | UserMessageSource::Prompt => {
-                (CloudSubmissionIntent::StartIfIdle, source)
-            }
+            UserMessageSource::StartupPrompt => (CloudSubmissionIntent::StartIfIdle, source),
+            UserMessageSource::Prompt | UserMessageSource::InlinePlan => (
+                CloudSubmissionIntent::StartIfIdle,
+                UserMessageSource::Prompt,
+            ),
             UserMessageSource::QuestionAnswer => (
                 CloudSubmissionIntent::QuestionAnswer {
                     during_turn: !render_in_history,
@@ -344,21 +393,28 @@ impl ChatWidget {
             UserMessageSource::SafetyRecourse => (CloudSubmissionIntent::UseKnownTurn, source),
         };
         let mut selected_app_ids = HashSet::new();
+        let mut local_plugins = std::collections::BTreeMap::new();
         if !text.is_empty() {
             let mut wire_elements = app_server_text_elements(&text_elements);
-            let use_link = |binding: &MentionBinding| {
-                self.thread_params_mode == crate::ThreadParamsMode::Cloud
-                    || (binding.path.contains('?')
-                        && crate::mention_codec::is_cloud_plugin_mention_path(&binding.path))
-            };
-            let wire_text = if mention_bindings.iter().any(use_link) {
+            let wire_text = if !mention_bindings.is_empty() {
+                let plugins = self.plugins_for_mentions().unwrap_or_default();
                 crate::mention_codec::rewrite_mention_elements(
                     &text,
                     &mut wire_elements,
                     &mention_bindings,
                     |binding, _| {
-                        if !use_link(binding) {
-                            return None;
+                        if self.thread_params_mode != crate::ThreadParamsMode::Cloud {
+                            let id = binding.path.strip_prefix("plugin://")?;
+                            let desktop_link = id.contains('?')
+                                && crate::mention_codec::is_cloud_plugin_mention_path(
+                                    &binding.path,
+                                );
+                            if !desktop_link {
+                                let plugin =
+                                    plugins.iter().find(|plugin| plugin.config_name == id)?;
+                                local_plugins
+                                    .insert(binding.path.clone(), plugin.display_name.clone());
+                            }
                         }
                         let link = crate::mention_codec::format_cloud_mention_link(binding)?;
                         if let Some(id) = binding.path.strip_prefix("app://") {
@@ -376,14 +432,7 @@ impl ChatWidget {
             });
         }
 
-        if !self.bottom_pane.task_mentions_enabled() {
-            mention_bindings
-                .retain(|binding| crate::task_mentions::valid_thread_path(&binding.path).is_none());
-        }
-
-        let reply_text = crate::async_question_reply::display_text(&text);
-        let mentions =
-            collect_tool_mentions(reply_text.as_deref().unwrap_or(&text), &HashMap::new());
+        let mentions = collect_tool_mentions(&text, &HashMap::new());
         let bound_names: HashSet<String> = mention_bindings
             .iter()
             .filter(|binding| binding.sigil == '$')
@@ -391,7 +440,6 @@ impl ChatWidget {
             .collect();
         let mut skill_names_lower: HashSet<String> = HashSet::new();
         let mut selected_skill_paths = HashSet::new();
-        let mut selected_plugin_ids: HashSet<String> = HashSet::new();
 
         if self.thread_params_mode != crate::ThreadParamsMode::Cloud
             && let Some(skills) = self.bottom_pane.skills()
@@ -439,32 +487,6 @@ impl ChatWidget {
             }
         }
 
-        if self.thread_params_mode != crate::ThreadParamsMode::Cloud
-            && let Some(plugins) = self.plugins_for_mentions()
-        {
-            for binding in &mention_bindings {
-                let Some(plugin_config_name) = binding
-                    .path
-                    .strip_prefix("plugin://")
-                    .filter(|id| !id.is_empty())
-                else {
-                    continue;
-                };
-                if !selected_plugin_ids.insert(plugin_config_name.to_string()) {
-                    continue;
-                }
-                if let Some(plugin) = plugins
-                    .iter()
-                    .find(|plugin| plugin.config_name == plugin_config_name)
-                {
-                    items.push(UserInput::Mention {
-                        name: plugin.display_name.clone(),
-                        path: binding.path.clone(),
-                    });
-                }
-            }
-        }
-
         if let Some(apps) = self.connectors_for_mentions() {
             for binding in &mention_bindings {
                 let Some(app_id) = binding
@@ -504,25 +526,50 @@ impl ChatWidget {
         }
 
         let effective_mode = self.effective_collaboration_mode();
-        if effective_mode.model().trim().is_empty() {
-            self.add_error_message(
-                "Thread model is unavailable. Wait for the thread to finish syncing or choose a model before sending input.".to_string(),
-            );
-            self.restore_user_message_to_composer(user_message_for_restore(
-                UserMessage {
+        let mut selected_cloud_threads = Vec::new();
+        let error = if effective_mode.model().trim().is_empty() {
+            Some("Thread model is unavailable. Wait for the thread to finish syncing or choose a model before sending input.".to_string())
+        } else {
+            let ide_heading = self.maybe_apply_ide_context(&mut items);
+            selected_cloud_threads =
+                apply_task_references(&mut items, &mention_bindings, self.thread_id, ide_heading);
+            // App-server counts the expanded text, including links and context.
+            (self.thread_params_mode != crate::ThreadParamsMode::Cloud
+                && items.iter().map(UserInput::text_char_count).sum::<usize>() > MAX_USER_INPUT_TEXT_CHARS)
+                .then(|| format!("Input exceeds the maximum length of {MAX_USER_INPUT_TEXT_CHARS} characters."))
+        };
+        if let Some(error) = error {
+            self.add_error_message(error);
+            self.input_queue.recovered_queue |= self.input_queue.has_queued_follow_up_messages();
+            self.restore_user_message_with_shell_policy(
+                restore_prompt(UserMessage {
                     text,
                     local_images,
                     remote_image_urls,
                     text_elements,
                     mention_bindings,
-                },
-                &history_record,
-            ));
+                }),
+                shell_escape_policy,
+            );
             return (false, None);
         }
 
-        self.maybe_apply_ide_context(&mut items);
-        crate::task_mentions::apply_task_references(&mut items, &mention_bindings, self.thread_id);
+        // Core may skip a link after unfinished Markdown or reject its label.
+        // Check the final prompt, including IDE context and task references.
+        if !local_plugins.is_empty() {
+            for item in &items {
+                if let UserInput::Text { text, .. } = item {
+                    for path in codex_skills::extract_tool_mentions_with_sigil(text, '@').paths() {
+                        local_plugins.remove(path);
+                    }
+                }
+            }
+            items.extend(
+                local_plugins
+                    .into_iter()
+                    .map(|(path, name)| UserInput::Mention { name, path }),
+            );
+        }
 
         let collaboration_mode = if self.collaboration_modes_enabled() {
             self.active_collaboration_mask
@@ -539,6 +586,7 @@ impl ChatWidget {
             client_id: client_user_message_id.clone(),
             admitted_turn_id: None,
             retry_on_interrupt: false,
+            needs_confirmation: false,
             optimistically_rendered: false,
             user_message: UserMessage {
                 text: text.clone(),
@@ -561,6 +609,7 @@ impl ChatWidget {
             },
             cloud_submission,
             client_user_message_id.clone(),
+            selected_cloud_threads,
             items,
             self.session_cwd().to_path_buf(),
             AskForApproval::from(self.config.permissions.approval_policy.value()),
@@ -642,7 +691,7 @@ impl ChatWidget {
             }
         };
         if let Some((text, elements)) = history {
-            let reply_text = crate::async_question_reply::display_text(text);
+            let reply_text = crate::async_question_reply::editable_text(text);
             let (text, elements) = match &reply_text {
                 Some(text) => (text.as_str(), &[][..]),
                 None => (text.as_str(), elements),
@@ -708,7 +757,7 @@ impl ChatWidget {
         text_elements: Vec<TextElement>,
         local_images: Vec<LocalImageAttachment>,
         mention_bindings: Vec<MentionBinding>,
-        remote_image_urls: Vec<String>,
+        remote_image_urls: Vec<Arc<str>>,
     ) {
         // Preserve the user's composed payload so they can retry after changing models.
         self.restore_user_message_to_composer(UserMessage {

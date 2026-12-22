@@ -158,6 +158,7 @@ async fn cloud_recovery_fills_an_earlier_gap_without_replacing_the_active_copy()
                 turn_id: "Current".into(),
                 item_id: "pending".into(),
                 delta: "Final".into(),
+                delta_encoded: None,
             },
         ),
         /*replay_kind*/ None,
@@ -254,6 +255,8 @@ async fn cloud_recovery_settles_an_admitted_turn_before_its_stream_start() {
         chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
         chat.thread_stream_disconnected = true;
         chat.turn_lifecycle.admitted_turn_id = Some("admitted".into());
+        let saved = chat.capture_thread_input_state().unwrap();
+        assert_eq!(saved.input_turn_id.as_deref(), Some("admitted"));
         chat.update_task_running_state();
         chat.queue_user_message("next prompt".to_owned().into());
         let mut turn = app_server_turn(
@@ -312,6 +315,37 @@ async fn cloud_recovery_settles_an_admitted_turn_before_its_stream_start() {
         assert!(chat.maybe_send_next_queued_input());
         assert!(chat.queued_user_message_texts().is_empty());
     }
+}
+
+#[tokio::test]
+async fn cloud_connection_keeps_the_editable_draft_until_its_session_arrives() {
+    let (mut chat, _events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let id = ThreadId::new();
+    chat.begin_cloud_connection(id, /*thread_name*/ None);
+    let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+    assert_matches!(chat.handle_key_event(alt_v), KeyEventAction::None);
+    chat.handle_paste("abc".into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    let hint = popup.lines().find(|line| line.contains("Cloud")).unwrap();
+    insta::assert_snapshot!(hint.trim(), @"Connecting to Cloud…");
+    chat.fail_cloud_connection();
+    chat.handle_key_event(KeyCode::Tab.into());
+    chat.handle_thread_session_quiet(super::app_server::configured_thread_session(ThreadId::new()));
+    chat.bottom_pane.question_editor();
+    chat.pause_unavailable_thread();
+    chat.handle_thread_session_quiet(super::app_server::configured_thread_session(id));
+    chat.handle_key_event(KeyCode::Enter.into());
+    chat.finish_cloud_connection(ThreadId::new());
+    assert!(chat.cloud_connection_pending());
+    assert!(!chat.bottom_pane.question_editor().delivery_enabled);
+    chat.finish_cloud_connection(id);
+    assert!(chat.bottom_pane.question_editor().delivery_enabled);
+    assert!(!chat.cloud_connection_pending());
+    assert_eq!(chat.composer_draft_snapshot().text, "abc");
+    assert_no_submit_op(&mut ops);
+    chat.handle_key_event(KeyCode::Enter.into());
+    next_submit_op(&mut ops);
 }
 
 #[tokio::test]
@@ -756,7 +790,7 @@ async fn hidden_shell_paste_restored_after_image_rejection_submits_literal_promp
         .input_modalities
         .retain(|modality| *modality != InputModality::Image);
     set_test_model_catalog(&mut chat, models);
-    chat.set_remote_image_urls(vec!["https://example.com/image.png".to_string()]);
+    chat.set_remote_image_urls(vec![Arc::from("https://example.com/image.png")]);
     let payload = paste_hidden_shell_payload(&mut chat);
 
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
@@ -974,6 +1008,8 @@ async fn parent_owned_thread_preserves_queued_input_before_draining() {
         prepared_images: None,
         action: QueuedInputAction::Plain,
         delivery: MessageDelivery::Unsent,
+        protect_draft_on_recall: false,
+        legacy_steer_turn: None,
         pending_pastes: vec![("[Image 1]".to_string(), "pasted contents".to_string())],
         source: UserMessageSource::Prompt,
     };
@@ -1423,8 +1459,8 @@ async fn submission_with_remote_and_local_images_keeps_local_placeholder_numberi
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
 
     let placeholder = "[Image #2]";
     let text = format!("{placeholder} submit mixed");
@@ -1448,7 +1484,7 @@ async fn submission_with_remote_and_local_images_keeps_local_placeholder_numberi
         items[0],
         UserInput::Image {
             image: ImageReference::Inline {
-                url: remote_url.clone(),
+                url: Arc::clone(&remote_url),
             },
             detail: None,
         }
@@ -1528,8 +1564,8 @@ async fn enter_with_only_remote_images_submits_user_turn() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     assert_eq!(chat.bottom_pane.composer_text(), "");
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1542,7 +1578,7 @@ async fn enter_with_only_remote_images_submits_user_turn() {
         items,
         vec![UserInput::Image {
             image: ImageReference::Inline {
-                url: remote_url.clone(),
+                url: Arc::clone(&remote_url),
             },
             detail: None,
         }]
@@ -1605,8 +1641,8 @@ async fn shift_enter_with_only_remote_images_does_not_submit_user_turn() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     assert_eq!(chat.bottom_pane.composer_text(), "");
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
@@ -1651,8 +1687,8 @@ async fn enter_with_only_remote_images_does_not_submit_when_modal_is_active() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
 
     chat.open_review_popup();
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1697,8 +1733,8 @@ async fn enter_with_only_remote_images_does_not_submit_when_input_disabled() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     chat.bottom_pane.set_composer_input_enabled(
         /*enabled*/ false,
         Some("Input disabled for test.".to_string()),
@@ -1832,7 +1868,7 @@ async fn plugin_mention_does_not_suppress_same_name_skill() {
         text: "@foo $foo".to_string(),
         local_images: Vec::new(),
         remote_image_urls: Vec::new(),
-        text_elements: Vec::new(),
+        text_elements: vec![TextElement::new((0..4).into(), Some("@foo".into()))],
         mention_bindings: vec![MentionBinding {
             sigil: '@',
             mention: "foo".to_string(),
@@ -1843,23 +1879,60 @@ async fn plugin_mention_does_not_suppress_same_name_skill() {
     let Op::UserTurn { items, .. } = next_submit_op(&mut op_rx) else {
         panic!("expected Op::UserTurn");
     };
+    let plugin = "plugin://app-0123456789abcdef0123456789abcdef@test";
+    let link = format!("[@foo]({plugin})");
     assert_eq!(
         items,
         vec![
             UserInput::Text {
-                text: "@foo $foo".to_string(),
-                text_elements: Vec::new(),
+                text: format!("{link} $foo"),
+                text_elements: vec![
+                    TextElement::new((0..link.len()).into(), Some("@foo".into())).into(),
+                ],
             },
             UserInput::Skill {
                 name: "foo".to_string(),
                 path: skill_path.to_path_buf(),
             },
-            UserInput::Mention {
-                name: "foo".to_string(),
-                path: "plugin://app-0123456789abcdef0123456789abcdef@test".to_string(),
-            },
         ]
     );
+
+    // Surplus spans are ambiguous only when multiple native targets share the label.
+    let skill = skill_path.to_string_lossy();
+    for connector in [false, true] {
+        let mut repeated = items.clone();
+        repeated[0] = UserInput::Text {
+            text: format!("$foo $foo $foo $foo {link}"),
+            text_elements: [5..9, 10..14, 15..19, 20..20 + link.len()]
+                .map(|range| TextElement::new(range.into(), Some("$foo".into())).into())
+                .into(),
+        };
+        let mut expected = vec![(5, skill.as_ref())];
+        if connector {
+            repeated.push(UserInput::Mention {
+                name: "foo".into(),
+                path: "app://foo".into(),
+            });
+            expected.push((10, "app://foo"));
+        } else {
+            expected.extend([(10, skill.as_ref()), (15, skill.as_ref())]);
+        }
+        expected.push((20, plugin));
+        let (mut chat, _events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        let replay = ReplayKind::ResumeInitialMessages;
+        replay_user_message_inputs(&mut chat, "user-2", repeated, replay);
+        chat.handle_key_event(KeyCode::Up.into());
+        let draft = chat.bottom_pane.composer_draft_snapshot();
+        assert_eq!(draft.text_elements.len(), draft.mention_bindings.len());
+        let selected = draft
+            .text_elements
+            .iter()
+            .zip(&draft.mention_bindings)
+            .map(|(e, b)| (e.byte_range.start, b.path.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, expected);
+    }
 }
 
 #[tokio::test]
@@ -1945,7 +2018,7 @@ async fn blocked_image_restore_with_remote_images_keeps_local_placeholder_mappin
             path: PathBuf::from("/tmp/blocked-second.png"),
         },
     ];
-    let remote_image_urls = vec!["https://example.com/blocked-remote.png".to_string()];
+    let remote_image_urls = vec![Arc::from("https://example.com/blocked-remote.png")];
 
     chat.restore_blocked_image_submission(
         text.clone(),
@@ -2331,7 +2404,7 @@ async fn queued_restore_with_remote_images_keeps_local_placeholder_mapping() {
             path: PathBuf::from("/tmp/queued-second.png"),
         },
     ];
-    let remote_image_urls = vec!["https://example.com/queued-remote.png".to_string()];
+    let remote_image_urls = vec![Arc::from("https://example.com/queued-remote.png")];
 
     chat.restore_user_message_to_composer(UserMessage {
         text: text.clone(),
@@ -2470,7 +2543,7 @@ async fn remap_placeholders_uses_attachment_labels() {
         text,
         text_elements: elements,
         local_images: attachments,
-        remote_image_urls: vec!["https://example.com/a.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/a.png")],
         mention_bindings: Vec::new(),
     };
     let mut next_label = 3usize;
@@ -2505,7 +2578,7 @@ async fn remap_placeholders_uses_attachment_labels() {
     );
     assert_eq!(
         remapped.remote_image_urls,
-        vec!["https://example.com/a.png".to_string()]
+        vec![Arc::<str>::from("https://example.com/a.png")]
     );
 }
 
@@ -2726,6 +2799,55 @@ async fn pending_steer_interrupt_uses_remapped_binding() {
 }
 
 #[tokio::test]
+async fn interrupted_reopened_steer_keeps_its_receipt_while_parked() {
+    for newer in [false, true] {
+        let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        let id = ThreadId::new();
+        chat.thread_id = Some(id);
+        chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+        handle_turn_started(&mut chat, "turn");
+        chat.input_queue.pending_steers.push_back(PendingSteer {
+            admitted_turn_id: Some("turn".into()),
+            needs_confirmation: true,
+            ..pending_steer("uncertain")
+        });
+        if newer {
+            chat.input_queue.pending_steers.push_back(PendingSteer {
+                client_id: "fresh".into(),
+                admitted_turn_id: Some("turn".into()),
+                ..pending_steer("new steer")
+            });
+        }
+        chat.apply_external_edit("draft".into());
+        chat.handle_key_event(KeyCode::Esc.into());
+        next_interrupt_op(&mut ops);
+        assert_eq!(
+            chat.input_queue.submit_pending_steers_after_interrupt,
+            newer
+        );
+        chat.record_cloud_interrupt("turn");
+        chat.park_view(crate::backend_id::BackendId::new().thread(id));
+        handle_turn_interrupted(&mut chat, "turn");
+        assert_no_submit_op(&mut ops);
+        chat.on_committed_user_message(
+            &[],
+            Some("test-submission"),
+            /*from_replay*/ false,
+            "turn",
+        );
+        chat.view_id().set_parked_key(/*key*/ None);
+        assert_eq!(chat.maybe_send_next_queued_input(), newer);
+        if newer {
+            assert_matches!(next_submit_op(&mut ops), Op::UserTurn { items, .. }
+                if matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "new steer"));
+        }
+        assert_no_submit_op(&mut ops);
+        assert_eq!(chat.composer_text_with_pending(), "draft");
+        assert!(chat.queued_user_message_texts().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn cloud_interrupt_retries_only_the_discarded_steer_after_handoff() {
     for receipt in [
         "absent",
@@ -2881,6 +3003,7 @@ async fn cloud_follow_up_returns_to_draft_when_either_interrupt_succeeds() {
             ));
         }
         chat.queue_user_message("after both interrupts".to_owned().into());
+        chat.input_queue.recovered_queue = true;
         chat.replay_cloud_recovery(
             turns,
             Some("second"),
@@ -2890,8 +3013,36 @@ async fn cloud_follow_up_returns_to_draft_when_either_interrupt_succeeds() {
         );
         assert_eq!(chat.composer_text_with_pending(), "before both interrupts");
         assert_eq!(chat.queued_user_message_texts(), ["after both interrupts"]);
+        assert!(chat.input_queue.recovered_queue);
         assert_no_submit_op(&mut ops);
     }
+}
+
+#[tokio::test]
+async fn rejected_cloud_follow_up_keeps_the_new_draft_separate() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+    chat.input_queue.pending_user_message_client_id = Some("A".into());
+    chat.safety_buffering_prompt = Some("!first".to_string().into());
+    chat.handle_paste("unfinished".into());
+    chat.handle_key_event(KeyCode::Left.into());
+    let before = chat.composer_draft_snapshot();
+
+    chat.restore_rejected_user_message("A", "Prompt not sent.".into());
+
+    assert_eq!(chat.composer_draft_snapshot(), before);
+    assert_eq!(chat.queued_user_message_texts(), ["!first"]);
+    let queued = &chat.input_queue.queued_user_messages[0];
+    assert_eq!(queued.delivery, MessageDelivery::Unsent);
+    assert!(queued.has_literal_prefix_on_recall());
+    assert!(chat.input_queue.recovered_queue);
+    assert!(!chat.maybe_send_next_queued_input());
+    assert_no_submit_op(&mut ops);
+
+    // A later stream loss must preserve the rejection's independent review requirement.
+    chat.hold_cloud_input();
+    chat.pause_unavailable_thread();
+    assert!(chat.capture_thread_input_state().unwrap().recovered_queue);
 }
 
 #[tokio::test]
@@ -2917,6 +3068,7 @@ async fn resumed_steers_reconcile_by_client_id_and_hold_unmatched_admissions() {
     chat.input_queue
         .queued_user_message_history_records
         .push_back(UserMessageHistoryRecord::UserMessageText);
+    let pending = chat.input_queue.pending_steers.clone();
     let mut input = chat
         .capture_thread_input_state()
         .expect("saved session input");
@@ -2937,6 +3089,54 @@ async fn resumed_steers_reconcile_by_client_id_and_hold_unmatched_admissions() {
     );
     assert!(!chat.maybe_send_next_queued_input());
     assert_no_submit_op(&mut op_rx);
+
+    let id = chat.thread_id.unwrap();
+    chat.begin_cloud_connection(id, /*thread_name*/ None);
+    chat.input_queue.pending_steers = pending;
+    chat.handle_paste("editing".into());
+    let draft = chat.composer_draft_snapshot();
+    let status = AppServerTurnStatus::Interrupted;
+    let earlier = app_server_turn(
+        "old", status, /*duration_ms*/ None, /*error*/ None,
+    );
+    chat.replay_thread_turns(vec![earlier], ReplayKind::ThreadSnapshot);
+    assert_eq!(chat.input_queue.pending_steers.len(), 2);
+    chat.thread_stream_disconnected = true;
+    // The user pressed Esc, but both steers can still commit.
+    chat.input_queue.submit_pending_steers_after_interrupt = true;
+    chat.record_cloud_interrupt("finished");
+    chat.reconcile_cloud_input(&["unmatched".into()]);
+    chat.restore_interrupted_cloud_queue(&[]);
+    chat.finish_cloud_connection(id);
+    let queued = chat.queued_user_message_texts();
+    assert_eq!(queued, ["same text", "next draft"]);
+    assert!(chat.input_queue.has_unconfirmed_messages());
+    chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+    let recall = KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT);
+    chat.input_queue.recovered_queue = false;
+    chat.thread_stream_disconnected = true;
+    chat.handle_key_event(recall);
+    assert_eq!(chat.composer_draft_snapshot(), draft);
+    assert_eq!(chat.queued_user_message_texts(), queued);
+    chat.thread_stream_disconnected = false;
+    chat.input_queue.recovered_queue = true;
+    chat.reconcile_recovered_messages(&["confirmed".into()]);
+    assert_eq!(chat.queued_user_message_texts(), ["next draft"]);
+    assert!(chat.input_queue.recovered_queue);
+    assert_eq!(chat.composer_draft_snapshot(), draft);
+    assert!(!chat.maybe_send_next_queued_input());
+
+    for recovered_answers in [false, true] {
+        chat.input_queue.recovered_queue = !recovered_answers;
+        chat.input_queue.recovered_answers = recovered_answers;
+        chat.handle_key_event(recall);
+        assert_eq!(chat.composer_draft_snapshot(), draft);
+        assert_eq!(chat.queued_user_message_texts(), ["next draft"]);
+    }
+    chat.bottom_pane
+        .set_composer_text(String::new(), Vec::new(), Vec::new());
+    chat.handle_key_event(recall);
+    assert_eq!(chat.composer_text_with_pending(), "next draft");
 }
 
 #[tokio::test]
@@ -2987,6 +3187,7 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         status_surface_overrides: StatusSurfaceOverrides::default(),
         task_running: true,
         agent_turn_running: true,
+        input_turn_id: None,
     };
     chat.restore_thread_input_state(
         Some(input_state.clone()),
@@ -3249,7 +3450,7 @@ fn user_message_display_from_inputs_matches_flattened_user_message_shape() {
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                url: "https://example.com/remote.png".to_string(),
+                url: Arc::from("https://example.com/remote.png"),
             },
             detail: None,
         },
@@ -3280,7 +3481,7 @@ fn user_message_display_from_inputs_matches_flattened_user_message_shape() {
                 TextElement::new((6..11).into(), Some("planet".to_string())),
             ],
             vec![local_image],
-            vec!["https://example.com/remote.png".to_string()],
+            vec![Arc::from("https://example.com/remote.png")],
         )
     );
 }
@@ -3355,6 +3556,56 @@ fn task_and_plugin_mentions_with_same_name_keep_prompt_order() {
         mention_bindings_from_user_inputs(&items)
     );
 
+    // A recalled Cloud link is plain text, even alongside an identical local label.
+    let cloud = "[@same](thread://cloud/task-456)";
+    let replay = [UserInput::Text {
+        text: format!("{cloud} {task}"),
+        text_elements: [
+            0..cloud.len(),
+            cloud.len() + 1..cloud.len() + 1 + task.len(),
+        ]
+        .map(|range| TextElement::new(range.into(), Some("@same".into())).into())
+        .into(),
+    }];
+    assert_eq!(
+        ChatWidget::user_message_display_from_inputs(&replay).message,
+        "@same @same"
+    );
+    assert_eq!(
+        recalled_mentions(&replay),
+        (
+            vec![MentionBinding {
+                sigil: '@',
+                mention: "same".into(),
+                path: "thread://task-123".into(),
+            }],
+            vec![TextElement::new((6..11).into(), Some("@same".into()))],
+        )
+    );
+
+    // Either old selection could have lost its ID. Only the explicit link is unambiguous.
+    let linked = "[@same](plugin://other@test)";
+    let ambiguous = [
+        UserInput::Text {
+            text: format!("@same @same {linked}"),
+            text_elements: [0..5, 6..11, 12..12 + linked.len()]
+                .map(|range| TextElement::new(range.into(), Some("@same".into())).into())
+                .into(),
+        },
+        items[1].clone(),
+    ];
+    assert_eq!(
+        recalled_mentions(&ambiguous),
+        (
+            vec![MentionBinding {
+                sigil: '@',
+                mention: "same".into(),
+                path: "plugin://other@test".into(),
+            }],
+            vec![TextElement::new((12..17).into(), Some("@same".into()))],
+        )
+    );
+
     let prefix = "Context mentions @second.\n## My request for Codex:\n";
     let task2 = "[@same](thread://task-456)";
     let plugin = "[@same](plugin://plugins~Plugin_same)";
@@ -3395,10 +3646,24 @@ fn task_and_plugin_mentions_with_same_name_keep_prompt_order() {
 
 #[tokio::test]
 async fn task_mention_submission_and_transcript_preserve_the_visible_title() {
-    for enabled in [false, true] {
+    use crate::ThreadParamsMode;
+    let mut local_transcript = None;
+    let local = "thread://task-123";
+    let cloud = "thread://cloud/task-123";
+    for (mode, local_tools, provider, path, supported) in [
+        (ThreadParamsMode::Embedded, false, "openai", local, false),
+        (ThreadParamsMode::Embedded, true, "ollama", local, true),
+        (ThreadParamsMode::Embedded, true, "openai", cloud, true),
+        (ThreadParamsMode::Embedded, true, "ollama", cloud, false),
+        (ThreadParamsMode::Cloud, false, "hosted", cloud, true),
+        (ThreadParamsMode::Cloud, false, "hosted", local, false),
+        (ThreadParamsMode::Remote, true, "openai", cloud, false),
+    ] {
         let (mut chat, mut events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
         chat.thread_id = Some(ThreadId::new());
-        chat.set_task_mentions_enabled(enabled);
+        chat.thread_params_mode = mode;
+        chat.config.model_provider_id = provider.into();
+        chat.set_task_mentions_enabled(local_tools);
         let title = "Review database migration";
         chat.submit_user_message(UserMessage {
             text: format!("Inspect @{title}"),
@@ -3411,14 +3676,14 @@ async fn task_mention_submission_and_transcript_preserve_the_visible_title() {
             mention_bindings: vec![MentionBinding {
                 sigil: '@',
                 mention: title.to_string(),
-                path: "thread://task-123".to_string(),
+                path: path.to_string(),
             }],
         });
 
         let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
             panic!("expected user turn");
         };
-        if !enabled {
+        if !supported {
             assert!(matches!(items.as_slice(), [UserInput::Text { text, .. }]
                 if text == "Inspect @Review database migration"));
             continue;
@@ -3426,14 +3691,18 @@ async fn task_mention_submission_and_transcript_preserve_the_visible_title() {
         assert!(matches!(items.as_slice(), [UserInput::Text { text, .. }]
             if text.contains("MUST call `read_thread`")
                 && text.contains("\"threadId\":\"task-123\"")
-                && text.ends_with("Inspect [@Review database migration](thread://task-123)")));
+                && text.ends_with(&format!("Inspect [@Review database migration]({path})"))));
         assert_eq!(
             mention_bindings_from_user_inputs(&items),
-            vec![MentionBinding {
-                sigil: '@',
-                mention: title.to_string(),
-                path: "thread://task-123".to_string(),
-            }]
+            if path == cloud {
+                Vec::new()
+            } else {
+                vec![MentionBinding {
+                    sigil: '@',
+                    mention: title.to_string(),
+                    path: path.to_string(),
+                }]
+            }
         );
         complete_user_message_for_inputs(&mut chat, "user-task-reference", items);
         let rendered = drain_insert_history(&mut events)
@@ -3442,7 +3711,127 @@ async fn task_mention_submission_and_transcript_preserve_the_visible_title() {
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert_chatwidget_snapshot!("task_mention_transcript", rendered);
+        if path == cloud {
+            assert_eq!(Some(rendered), local_transcript);
+        } else {
+            assert_chatwidget_snapshot!("task_mention_transcript", rendered);
+            local_transcript = Some(rendered);
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_task_hosts_keeps_only_the_supported_reference_at_its_original_position() {
+    use crate::ThreadParamsMode;
+    let cloud_id = ThreadId::new();
+    let cloud = format!("thread://cloud/{cloud_id}");
+    let local = "thread://selected";
+    let nested = "Review [@Match](plugin://match@local) and [@Plan](thread://plan)";
+    for (mode, title, first, second, expected) in [
+        (
+            ThreadParamsMode::Cloud,
+            "Match",
+            local,
+            cloud.as_str(),
+            format!("Ignore @Match and summarize [@Match]({cloud})"),
+        ),
+        (
+            ThreadParamsMode::Embedded,
+            "Match",
+            cloud.as_str(),
+            local,
+            format!("Ignore @Match and summarize [@Match]({local})"),
+        ),
+        (
+            ThreadParamsMode::Embedded,
+            nested,
+            cloud.as_str(),
+            local,
+            format!(
+                "Ignore @Review ［@Match]（plugin://match@local) and ［@Plan]（thread://plan) and summarize [@Match]({local})"
+            ),
+        ),
+    ] {
+        let (mut chat, mut events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.thread_params_mode = mode;
+        chat.config.model_provider_id = "ollama".into();
+        chat.set_task_mentions_enabled(/*task_tools_available*/ true);
+        let text = format!("Ignore @{title} and summarize @Match");
+        let last = text.len() - "@Match".len();
+        chat.submit_user_message(UserMessage {
+            text_elements: vec![
+                TextElement::new(
+                    ("Ignore ".len().."Ignore @".len() + title.len()).into(),
+                    Some(format!("@{title}")),
+                ),
+                TextElement::new((last..text.len()).into(), Some("@Match".into())),
+            ],
+            mention_bindings: [(title, first), ("Match", second)]
+                .into_iter()
+                .map(|(name, path)| MentionBinding {
+                    sigil: '@',
+                    mention: name.into(),
+                    path: path.into(),
+                })
+                .collect(),
+            ..UserMessage::from(text.clone())
+        });
+        let Op::UserTurn {
+            items,
+            selected_cloud_threads,
+            ..
+        } = next_submit_op(&mut ops)
+        else {
+            panic!("expected user turn");
+        };
+        let [
+            UserInput::Text {
+                text: wire,
+                text_elements,
+            },
+        ] = items.as_slice()
+        else {
+            panic!("expected only a text input");
+        };
+        assert!(wire.ends_with(&expected), "{wire}");
+        assert!(
+            codex_skills::extract_tool_mentions_with_sigil(wire, '@')
+                .paths()
+                .all(|path| !path.starts_with("plugin://"))
+        );
+        let [element] = text_elements.as_slice() else {
+            panic!("expected only the supported reference");
+        };
+        assert_eq!(
+            &wire[element.byte_range.start..element.byte_range.end],
+            format!("[@Match]({second})")
+        );
+        let saved = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                AppEvent::AppendMessageHistoryEntry { text, .. } => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        let history = crate::mention_codec::decode_history_mentions_with_at_mentions(
+            &saved, /*at_mentions_enabled*/ true,
+        );
+        if mode == ThreadParamsMode::Cloud {
+            assert_eq!(selected_cloud_threads, [cloud_id]);
+            assert_eq!(saved, text);
+            assert!(history.mentions.is_empty());
+        } else {
+            assert!(selected_cloud_threads.is_empty());
+            assert_eq!(saved, expected);
+            assert_eq!(
+                history.mentions,
+                [LinkedMention {
+                    sigil: '@',
+                    mention: "Match".into(),
+                    path: local.into()
+                }]
+            );
+        }
     }
 }
 

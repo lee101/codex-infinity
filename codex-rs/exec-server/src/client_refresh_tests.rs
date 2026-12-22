@@ -922,6 +922,75 @@ async fn retirement_cancels_startup_and_explicit_refresh() -> Result<()> {
 }
 
 #[tokio::test]
+async fn repeated_ready_preserves_policy_and_mcp_inputs_without_extending_policy_ttl() -> Result<()>
+{
+    let _clock = freeze_clock();
+    let executor = Executor::start(Validator::default()).await?;
+    let (_, registry) = executor.client()?;
+    let manager = crate::EnvironmentManager::default_for_tests();
+    let report_ready = || {
+        manager.report_environment_provisioning_status(
+            "environment".to_owned(),
+            Ok(crate::EnvironmentReadyInfo::default()),
+            registry.clone(),
+        )
+    };
+    let environment = report_ready()?.expect("provisioned environment");
+    let info = environment.info().await?;
+    let cwd = codex_utils_path_uri::PathUri::parse("file:///workspace")?;
+    let ttl = Duration::from_millis(/*millis*/ 10);
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Mutex::new(log.reopen()?))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let read = || {
+        environment.read_policy_inputs(&cwd, || ttl, /*max_age*/ None, async {
+            // Ready can arrive while the executor read is still in flight.
+            report_ready()?;
+            let config = serde_json::from_value(serde_json::json!({
+                "codexHomeDir": "file:///codex-home",
+                "config": {"cloudInsertionIndex": 0, "layers": []},
+                "requirements": {"cloudInsertionIndex": 0, "layers": []}
+            }))?;
+            Ok::<_, anyhow::Error>((config, info.clone()))
+        })
+    };
+    let initial = read().await?;
+    assert!(Arc::ptr_eq(&initial, &read().await?));
+
+    tokio::time::advance(ttl / 2).await;
+    report_ready()?;
+    let mcp = environment
+        .cached_mcp_inputs(&cwd)
+        .expect("cached MCP inputs");
+    assert!(Arc::ptr_eq(&initial, &mcp));
+    assert!(Arc::ptr_eq(&initial, &read().await?));
+
+    tokio::time::advance(ttl / 2).await;
+    let refreshed = read().await?;
+    assert!(!Arc::ptr_eq(&initial, &refreshed));
+
+    environment.invalidate_mcp_inputs(tokio::time::Instant::now());
+    assert_eq!(
+        environment.cached_mcp_inputs(&cwd).err(),
+        Some("mcp_config_reloaded")
+    );
+    assert!(Arc::ptr_eq(&refreshed, &read().await?));
+
+    let output = std::fs::read_to_string(log.path())?;
+    let misses = output
+        .lines()
+        .filter(|line| line.contains("codex.exec_server.config_cache_miss"))
+        .collect::<Vec<_>>();
+    assert_eq!(misses.len(), 2);
+    assert!(misses[0].contains(r#"cache="policy" reason="empty""#));
+    assert!(misses[1].contains(r#"cache="policy" reason="ttl_expired""#));
+    Ok(())
+}
+
+#[tokio::test]
 async fn environment_refresh_preserves_environment_and_filesystem_handles() -> Result<()> {
     let _clock = freeze_clock();
     let old = Executor::start(Validator::default()).await?;

@@ -4,6 +4,7 @@
 
 use crate::config::Config;
 use crate::config::ManagedFeatures;
+use crate::config::ProjectLayers;
 use crate::config::constrain_mcp_servers;
 use crate::config::resolve_tool_suggest_config_from_layer_stack;
 use codex_config::McpServerAuth;
@@ -46,11 +47,10 @@ impl Config {
             RuntimeConfigRefresh::User | RuntimeConfigRefresh::UserFiles => self
                 .config_layer_stack
                 .with_user_layer_from(&incoming.config_layer_stack),
-            RuntimeConfigRefresh::Mcp => Self::layer_stack_preserving_session(
-                &self.config_layer_stack,
-                &incoming.config_layer_stack,
-            )?
-            .with_user_layer_from(&self.config_layer_stack),
+            RuntimeConfigRefresh::Mcp => self
+                .config_layer_stack
+                .rebuild_preserving_session(&incoming.config_layer_stack, ProjectLayers::Refreshed)?
+                .with_user_layer_from(&self.config_layer_stack),
         };
         if matches!(scope, RuntimeConfigRefresh::Mcp) {
             layers.retain_guardian_threshold_inputs_from(&self.config_layer_stack);
@@ -113,9 +113,11 @@ impl Config {
                 configured_features.set_enabled(feature, incoming.features.enabled(feature));
             }
         }
-        let features = ManagedFeatures::from_configured(
+        let features = ManagedFeatures::from_configured_with_policy(
             configured_features,
             layers.requirements().feature_requirements.clone(),
+            &mut Vec::new(),
+            self.features.feature_policy(),
         )?;
         let is_enterprise = |server: &McpServerConfig| {
             matches!(server.auth, McpServerAuth::EmaAuth) || server.ema_registration().is_some()

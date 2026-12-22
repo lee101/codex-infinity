@@ -9,6 +9,7 @@ use chrono::TimeZone;
 use codex_protocol::SanitizedGitUrl;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::AskForApproval;
@@ -66,6 +67,7 @@ fn paginated_session_meta_item(thread_id: ThreadId, cwd: &Path) -> RolloutItem {
 
 fn agent_message_item(message: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+        file_environment: None,
         moderation: None,
         message: message.to_string(),
         phase: None,
@@ -731,6 +733,7 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
     recorder
         .record_canonical_items(&[RolloutItem::EventMsg(EventMsg::AgentMessage(
             AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "buffered-event".to_string(),
                 phase: None,
@@ -799,6 +802,169 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
     assert_eq!(text_after_second_persist, text);
 
     recorder.shutdown().await?;
+    Ok(())
+}
+
+async fn append_rollout_image(home: &Path, path: &Path) -> std::io::Result<()> {
+    let recorder = RolloutRecorder::new(
+        &test_config(home),
+        RolloutRecorderParams::resume(path.to_path_buf())
+            .with_image_mode(RolloutImageMode::BlobReferences),
+    )
+    .await?;
+    recorder
+        .record_canonical_items(&[RolloutItem::EventMsg(EventMsg::UserMessage(
+            UserMessageEvent {
+                images: Some(vec![Arc::from("data:image/png;base64,aW1hZ2U=")]),
+                ..Default::default()
+            },
+        ))])
+        .await?;
+    recorder.flush().await?;
+    recorder.shutdown().await
+}
+
+#[tokio::test]
+async fn only_the_local_writer_with_a_writable_database_externalizes_images() -> std::io::Result<()>
+{
+    let home = TempDir::new()?;
+    let other = TempDir::new()?;
+    let path = home
+        .path()
+        .join(SESSIONS_SUBDIR)
+        .join("2026/07/09/rollout.jsonl");
+    fs::create_dir_all(path.parent().expect("session directory"))?;
+    write_paginated_rollout(&path, ThreadId::new(), &[])?;
+
+    fs::write(home.path().join("rollout-images"), "not a directory")?;
+    append_rollout_image(home.path(), &path).await?;
+    fs::remove_file(home.path().join("rollout-images"))?;
+    append_rollout_image(home.path(), &path).await?;
+    append_rollout_image(other.path(), &path).await?;
+
+    let undated = home.path().join(SESSIONS_SUBDIR).join("rollout.jsonl");
+    write_paginated_rollout(&undated, ThreadId::new(), &[])?;
+    append_rollout_image(home.path(), &undated).await?;
+    assert!(fs::read_to_string(undated)?.contains("data:image/png;base64,aW1hZ2U="));
+
+    let persisted = fs::read_to_string(&path)?;
+    assert_eq!(persisted.matches(r#""pointer":"#).count(), 1);
+    assert_eq!(
+        persisted.matches("data:image/png;base64,aW1hZ2U=").count(),
+        2
+    );
+    assert!(!crate::image_db_path(other.path()).exists());
+    // Keep a reader open: Windows cannot rename the database while SQLite holds it.
+    // A non-file journal makes the store unavailable without moving the database.
+    let _reader = crate::RolloutImageDb::open_read_only(home.path()).await?;
+    let journal = crate::image_db_path(home.path())
+        .with_file_name(format!("{}-journal", crate::IMAGE_DB_FILENAME));
+    fs::create_dir(&journal)?;
+    let (items, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
+    assert!(!serde_json::to_string(&items)?.contains(crate::images::IMAGE_REFERENCE_PREFIX));
+    assert!(!serde_json::to_string(&items[2])?.contains("aW1hZ2U="));
+    assert_eq!(fs::read_to_string(&path)?, persisted);
+    fs::remove_dir(&journal)?;
+    let (items, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
+    assert!(serde_json::to_string(&items[2])?.contains("aW1hZ2U="));
+    assert_eq!(fs::read_to_string(&path)?, persisted);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_session_roots_keep_images_inline() -> std::io::Result<()> {
+    for (root, target, relative_path) in [
+        (SESSIONS_SUBDIR, SESSIONS_SUBDIR, "2026/07/09/rollout.jsonl"),
+        (
+            ARCHIVED_SESSIONS_SUBDIR,
+            ARCHIVED_SESSIONS_SUBDIR,
+            "rollout.jsonl",
+        ),
+        (
+            SESSIONS_SUBDIR,
+            "shared-rollouts",
+            "2026/07/09/rollout.jsonl",
+        ),
+    ] {
+        let home = TempDir::new()?;
+        let source = TempDir::new()?;
+        let source_root = source.path().join(target);
+        let source_path = source_root.join(relative_path);
+        fs::create_dir_all(source_path.parent().expect("session directory"))?;
+        write_paginated_rollout(&source_path, ThreadId::new(), &[])?;
+        let linked_root = home.path().join(root);
+        std::os::unix::fs::symlink(&source_root, &linked_root)?;
+        let linked_path = linked_root.join(relative_path);
+        if root == target {
+            assert_eq!(
+                rollout_image_home(home.path(), &linked_path).await?,
+                rollout_image_home(source.path(), &source_path).await?
+            );
+        }
+        append_rollout_image(home.path(), &linked_path).await?;
+        assert!(fs::read_to_string(source_path)?.contains("data:image/png;base64,aW1hZ2U="));
+        assert!(!crate::image_db_path(home.path()).exists());
+        assert!(!crate::image_db_path(source.path()).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollout_image_owner_uses_only_canonical_first_header() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let thread_id = ThreadId::new();
+    let path = home.path().join("rollout.jsonl");
+    write_paginated_rollout(&path, thread_id, &[])?;
+    let mut copied = read_rollout_lines(&path)?.remove(0);
+    copied.item = paginated_session_meta_item(ThreadId::new(), home.path());
+    let mut file = fs::OpenOptions::new().append(true).open(&path)?;
+    writeln!(file, "{}", serde_json::to_string(&copied)?)?;
+    let owner = crate::RolloutImageOwner::new(thread_id.into(), thread_id);
+    assert_eq!(rollout_image_owner(&path).await?, owner);
+
+    #[cfg(unix)]
+    for root in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
+        let target = TempDir::new()?;
+        let linked_root = home.path().join(root);
+        std::os::unix::fs::symlink(target.path(), &linked_root)?;
+        let linked_path = linked_root.join("rollout.jsonl");
+        fs::copy(&path, &linked_path)?;
+        let (_, owner_home) = rollout_image_home(home.path(), &linked_path).await?;
+        assert_eq!(owner_home, fs::canonicalize(home.path())?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollout_image_owner_ignores_untrusted_image_urls_before_header() -> std::io::Result<()> {
+    for image_url in [
+        "data:image/png;base64,aGVsbG8=",
+        "@codex-rollout-image:untrusted",
+    ] {
+        let home = TempDir::new().expect("temp dir");
+        let thread_id = ThreadId::new();
+        let path = home.path().join("rollout.jsonl");
+        write_paginated_rollout(&path, thread_id, &[])?;
+        let header = fs::read_to_string(&path)?;
+        let item = RolloutLine {
+            timestamp: "2026-08-12T00:00:00Z".to_string(),
+            ordinal: None,
+            item: RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+                message: "pre-header image".to_string(),
+                images: Some(vec![Arc::from(image_url)]),
+                ..Default::default()
+            })),
+        };
+        fs::write(
+            &path,
+            format!("{}\n{header}", serde_json::to_string(&item)?),
+        )?;
+
+        let result = rollout_image_owner(&path).await;
+        let owner = crate::RolloutImageOwner::new(thread_id.into(), thread_id);
+        assert_eq!(result?, owner);
+    }
     Ok(())
 }
 
@@ -933,22 +1099,33 @@ async fn recorder_omits_ordinals_from_legacy_rollouts() -> std::io::Result<()> {
             "test_originator".to_string(),
             BaseInstructions::default(),
             Vec::new(),
-        ),
+        )
+        .with_image_mode(RolloutImageMode::BlobReferences),
     )
     .await?;
     recorder
-        .record_canonical_items(&[agent_message_item("legacy")])
+        .record_canonical_items(&[
+            agent_message_item("legacy"),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+                images: Some(vec![Arc::from("data:image/png;base64,aW1hZ2U=")]),
+                ..Default::default()
+            })),
+        ])
         .await?;
     recorder.flush().await?;
 
-    let text = fs::read_to_string(recorder.rollout_path())?;
+    let path = recorder.rollout_path().to_path_buf();
+    recorder.shutdown().await?;
+    append_rollout_image(home.path(), &path).await?;
+    let text = fs::read_to_string(path)?;
+    assert_eq!(text.matches("data:image/png;base64,aW1hZ2U=").count(), 2);
+    assert!(!crate::image_db_path(home.path()).exists());
     let values = text
         .lines()
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<Result<Vec<_>, _>>()?;
     assert!(values.iter().all(|value| value.get("ordinal").is_none()));
-
-    recorder.shutdown().await
+    Ok(())
 }
 
 #[tokio::test]
@@ -999,6 +1176,7 @@ async fn persist_reports_filesystem_error_and_retries_buffered_items() -> std::i
     recorder
         .record_canonical_items(&[RolloutItem::EventMsg(EventMsg::AgentMessage(
             AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "buffered-before-persist".to_string(),
                 phase: None,
@@ -1095,7 +1273,10 @@ async fn creation_meta_is_ready_only_after_the_first_line_is_flushed() -> std::i
             cwd: home.path().to_path_buf(),
             ..Default::default()
         },
+        crate::RolloutGitInfo::CollectOnWrite,
         /*writer_lock*/ None,
+        &test_config(home.path()),
+        /*image_owner*/ None,
     );
     let task = Arc::clone(&state.writer_task);
     let flushed = task.creation_meta_flushed.as_ref().expect("new rollout");
@@ -1112,8 +1293,10 @@ async fn creation_meta_is_ready_only_after_the_first_line_is_flushed() -> std::i
 #[tokio::test]
 async fn writer_state_retries_write_error_before_reporting_flush_success() -> std::io::Result<()> {
     let home = TempDir::new().expect("temp dir");
-    let rollout_path = home.path().join("rollout.jsonl");
-    File::create(&rollout_path)?;
+    let thread_id = ThreadId::from_u128(/*value*/ 701);
+    let owner = crate::RolloutImageOwner::new(thread_id.into(), thread_id);
+    let uuid = Uuid::from_u128(/*v*/ 701);
+    let rollout_path = write_session_file(home.path(), "2025-01-03T12-00-00", uuid)?;
     let read_only_file = std::fs::OpenOptions::new().read(true).open(&rollout_path)?;
     let mut state = RolloutWriterState {
         writer_task: Arc::default(),
@@ -1124,21 +1307,24 @@ async fn writer_state_retries_write_error_before_reporting_flush_success() -> st
         realtime_sync_pending: false,
         #[cfg(unix)]
         directories_to_sync: Vec::new(),
-        pending_items: Vec::new(),
+        pending_items: VecDeque::new(),
         meta: None,
-        cwd: home.path().to_path_buf(),
+        codex_home: home.path().to_path_buf(),
         rollout_path: rollout_path.clone(),
         ordinal_state: RolloutOrdinalState::Legacy,
+        image_owner: Some(owner),
+        sqlite: test_config(home.path()).sqlite,
+        image_db: tokio::sync::OnceCell::new(),
         last_logged_error: None,
     };
-    state.add_items(vec![RolloutItem::EventMsg(EventMsg::AgentMessage(
-        AgentMessageEvent {
-            moderation: None,
+    state.add_items(vec![RolloutItem::EventMsg(EventMsg::UserMessage(
+        UserMessageEvent {
             message: "queued-after-writer-error".to_string(),
-            phase: None,
-            memory_citation: None,
-            delivery: None,
-            questions: None,
+            images: Some(vec![Arc::from(format!(
+                "data:image/png;base64,{}",
+                "aW1h".repeat(/*n*/ 16_385)
+            ))]),
+            ..Default::default()
         },
     ))]);
 
@@ -1148,6 +1334,13 @@ async fn writer_state_retries_write_error_before_reporting_flush_success() -> st
         text_after_retry.contains("queued-after-writer-error"),
         "flush should retry after reopening and write buffered items"
     );
+    assert!(text_after_retry.contains(r#""pointer":"#));
+    let history = RolloutRecorder::load_rollout_items(&rollout_path).await?.0;
+    assert!(history.iter().any(|item| matches!(item,
+        RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. }
+            if event.message == "queued-after-writer-error"
+            && event.images.as_ref().is_some_and(|images| images[0].starts_with("data:image/"))
+    )));
     Ok(())
 }
 
@@ -2142,4 +2335,73 @@ async fn resume_candidate_matches_cwd_reads_latest_turn_context() -> std::io::Re
         .await
     );
     Ok(())
+}
+
+#[test]
+fn compacted_images_round_trip_with_one_blocking_thread() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(/*val*/ 1)
+        .build()?
+        .block_on(async {
+    let home = TempDir::new()?;
+    let config = test_config(home.path());
+    let thread = ThreadId::new();
+    let dir = home.path().join("sessions/2026/07/09");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("rollout-2026-07-09T00-00-00-{thread}.jsonl"));
+    write_paginated_rollout(&path, thread, &[])?;
+    let data = "QUFB".repeat(32_768);
+    let url = format!("data:image/jpeg;name=original;base64,{data}");
+    let item: RolloutItem = serde_json::from_value(serde_json::json!({
+        "type": "compacted", "payload": {
+            "message": "summary",
+            "replacement_history": [
+                {"type":"message", "role":"user", "content":[
+                    {"type":"input_image","image_url":url, "detail":"high"},
+                    {"type":"input_text","text":url}
+                ]},
+                {"type":"image_generation_call","result":data,"status":"completed"}
+            ],
+            "replacement_history_metadata": [
+                {"image_replay_sources": [{
+                    "prepared_url_digest": [1, 2, 3],
+                    "original_data_url": format!("data:application/octet-stream;base64,{data}")
+                }]}, {}
+            ]
+        }
+    }))?;
+    // A failed write must preserve the original record. The next write retries.
+    let db = home.path().join("rollout-images");
+    fs::write(&db, "unavailable")?;
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::resume(path.clone()).with_image_mode(RolloutImageMode::BlobReferences),
+    )
+    .await?;
+    recorder
+        .record_canonical_items(std::slice::from_ref(&item))
+        .await?;
+    recorder.flush().await?;
+    fs::remove_file(&db)?;
+    recorder
+        .record_canonical_items(std::slice::from_ref(&item))
+        .await?;
+    recorder.shutdown().await?;
+
+    let records = fs::read_to_string(&path)?;
+    let lines: Vec<_> = records.lines().collect();
+    assert_eq!(lines[1].matches(&data).count(), 4);
+    assert_eq!(lines[2].matches(&data).count(), 1); // Only the text remains.
+    let (items, _, errors) = RolloutRecorder::load_rollout_items(&path).await?;
+    assert_eq!(errors, 0);
+    assert_eq!(
+        serde_json::to_value(&items[1])?,
+        serde_json::to_value(&items[2])?
+    );
+
+    assert!(!lines[2].contains("@codex-rollout-image:"));
+    assert_eq!(lines[2].matches(r#""pointer":"#).count(), 3);
+    Ok(())
+    })
 }

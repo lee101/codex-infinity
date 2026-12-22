@@ -12,11 +12,15 @@ use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::LocalStdioServerLauncher;
 use codex_rmcp_client::McpProtocolMode;
 use codex_rmcp_client::RmcpClient;
+use codex_rmcp_client::mcp_error;
+use codex_rmcp_client::request_error_code;
 use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use rmcp::model::ClientCapabilities;
+use rmcp::model::ErrorCode;
 use rmcp::model::Implementation;
 use rmcp::model::InitializeRequestParams;
+use rmcp::model::ListToolsResult;
 use rmcp::model::ProtocolVersion;
 use rmcp::model::ServerCapabilities;
 use rmcp::model::ServerPeerInfo;
@@ -190,6 +194,93 @@ async fn read_only_tool_requests_preserve_host_policy_and_caller_metadata() -> a
             client.shutdown().await;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_unadvertised_first_page_listings_can_return_empty_on_method_not_found()
+-> anyhow::Result<()> {
+    let next = rmcp::model::PaginatedRequestParams::default().with_cursor(Some("next".into()));
+    for (capabilities, page, code, empty_tools) in [
+        (
+            json!({"resources": {}}),
+            None,
+            ErrorCode::METHOD_NOT_FOUND,
+            true,
+        ),
+        (
+            json!({"resources": {}, "tools": {}}),
+            None,
+            ErrorCode::METHOD_NOT_FOUND,
+            false,
+        ),
+        (json!({}), Some(next), ErrorCode::METHOD_NOT_FOUND, false),
+        (json!({}), None, ErrorCode::INVALID_PARAMS, false),
+    ] {
+        let server = MockServer::start().await;
+        let error = rmcp::ErrorData::new(code, "listing failed", None);
+        let response_error = error.clone();
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(move |request: &Request| {
+                let body: Value = request.body_json().expect("JSON-RPC request");
+                if body["method"] == "server/discover" {
+                    let mut response = modern_discover_result(&body);
+                    response["result"]["capabilities"] = capabilities.clone();
+                    return ResponseTemplate::new(200).set_body_json(response);
+                }
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": body["id"], "error": response_error,
+                }))
+            })
+            .expect(4)
+            .mount(&server)
+            .await;
+        let client = create_client(&server, McpProtocolMode::V20260728).await?;
+        initialize_client(&client).await?;
+        let tools = client.list_tools(page.clone(), /*timeout*/ None).await;
+        if empty_tools {
+            assert_eq!(tools?, ListToolsResult::default());
+        } else {
+            assert_eq!(mcp_error(&tools.unwrap_err()), Some(&error));
+        }
+        let resources = client.list_resources(page.clone(), /*timeout*/ None).await;
+        client.enable_request_cancellation();
+        let templates = client.list_resource_templates(page, /*timeout*/ None).await;
+        assert_eq!(mcp_error(&resources.unwrap_err()), Some(&error));
+        assert_eq!(mcp_error(&templates.unwrap_err()), Some(&error));
+        client.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_resource_list_keeps_server_values_out_of_errors() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(|request: &Request| {
+            let body: Value = request.body_json().expect("JSON-RPC request");
+            match body["method"].as_str() {
+                Some("initialize") => legacy_initialize_response(&body),
+                Some("notifications/initialized") => ResponseTemplate::new(202),
+                Some("resources/list") => ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": body["id"], "result": {"resources": "private-marker"},
+                })),
+                other => panic!("unexpected request: {other:?}"),
+            }
+        })
+        .mount(&server)
+        .await;
+    let client = create_client(&server, McpProtocolMode::Legacy).await?;
+    initialize_client(&client).await?;
+    let error = client
+        .list_resources(/*params*/ None, Some(Duration::from_secs(5)))
+        .await
+        .expect_err("malformed resource list must fail");
+    assert!(!format!("{error:#}").contains("private-marker"));
+    assert_eq!(request_error_code(&error), Some("unexpected_response"));
+    client.shutdown().await;
     Ok(())
 }
 
@@ -549,6 +640,7 @@ async fn modern_discovery_retries_transient_http_failures() -> anyhow::Result<()
             .await
             .expect("recorded requests")
             .iter()
+            .filter(|request| request.method == "POST")
             .map(|request| {
                 request.body_json::<Value>().expect("JSON-RPC request")["method"].clone()
             })
@@ -810,6 +902,7 @@ async fn modern_mode_leaves_correlated_discovery_errors_to_sdk_fallback() -> any
             .await
             .expect("recorded requests")
             .iter()
+            .filter(|request| request.method == "POST")
             .map(|request| {
                 request.body_json::<Value>().expect("JSON-RPC request")["method"].clone()
             })
@@ -1509,6 +1602,7 @@ async fn rejection_after_modern_version_offer_stops_discovery() -> anyhow::Resul
             .await
             .unwrap()
             .iter()
+            .filter(|request| request.method == "POST")
             .map(|r| r.body_json::<Value>().unwrap()["method"].clone())
             .collect();
         assert_eq!(methods, vec!["server/discover"; 2]);

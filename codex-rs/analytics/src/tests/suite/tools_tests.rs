@@ -55,6 +55,7 @@ use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_absolute_path::test_support::test_path_buf;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::sync::Arc;
 
 fn sample_command_execution_item_with_actions(
     status: CommandExecutionStatus,
@@ -71,6 +72,7 @@ fn sample_command_execution_item_with_actions(
         plugin_id: item_plugin_id,
         script_path: item_script_path,
         sandbox_type: item_sandbox_type,
+        executor_environment_id,
         ..
     } = &mut item
     else {
@@ -80,6 +82,7 @@ fn sample_command_execution_item_with_actions(
     *item_plugin_id = plugin_id.map(str::to_string);
     *item_script_path = script_path.map(str::to_string);
     *item_sandbox_type = sandbox_type;
+    *executor_environment_id = Some("launch-environment".to_string());
     item
 }
 
@@ -102,6 +105,7 @@ fn command_execution_event_serializes_expected_shape() {
         event_type: "codex_command_execution_event",
         event_params: CodexCommandExecutionEventParams {
             sandbox_backend: None,
+            executor_environment_id: None,
             model_slug: None,
             reasoning_effort: None,
             base: CodexToolItemEventBase {
@@ -410,6 +414,10 @@ async fn item_lifecycle_notifications_publish_command_execution_event() {
     assert_eq!(payload.as_array().expect("events array").len(), 1);
     assert_eq!(payload[0]["event_params"]["model_slug"], "invoking-model");
     assert_eq!(payload[0]["event_params"]["sandbox_backend"], "windows_mxc");
+    assert_eq!(
+        payload[0]["event_params"]["executor_environment_id"],
+        "launch-environment"
+    );
     assert_eq!(payload[0]["event_params"]["reasoning_effort"], "max");
     assert_eq!(payload[0]["event_type"], "codex_command_execution_event");
     assert_eq!(payload[0]["event_params"]["thread_id"], "thread-1");
@@ -985,11 +993,13 @@ async fn image_generation_events_preserve_transparent_background_metadata() {
         .await;
 
         let item = ThreadItemPayload::ImageGeneration(ImageGenerationItem {
+            saved_path_display: None,
+            saved_path_uri: None,
             id: "image-1".to_string(),
             status: status.to_string(),
             revised_prompt: None,
             image: GeneratedImageRef::Inline {
-                result: "ok".to_string(),
+                result: Arc::from("ok"),
             },
             transparent_background,
             failure: None,

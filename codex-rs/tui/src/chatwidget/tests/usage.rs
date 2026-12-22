@@ -17,9 +17,38 @@ const TEST_OVERLAY_VIEW_ID: &str = "usage-test-overlay";
 async fn usage_menu_opens_analytics() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     set_chatgpt_auth(&mut chat);
+    chat.remote_connection = crate::status::remote_connection::remote_connection_status_value(
+        &crate::AppServerTarget::Cloud,
+        /*server_version*/ None,
+    );
     chat.dispatch_command(SlashCommand::Usage);
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_matches!(rx.try_recv(), Ok(AppEvent::OpenAnalytics { view: None }));
+    chat.has_local_app_server = false;
+    let menu = chat.usage_menu_params(chrono::Local::now().date_naive());
+    assert!(menu.items[0].is_disabled);
+    insta::assert_snapshot!(menu.items[0].description.as_deref().unwrap(), @"Requires a local app server");
+}
+
+#[tokio::test]
+async fn hidden_member_usage_keeps_resets_and_quota_available() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    set_chatgpt_auth(&mut chat);
+
+    crate::test_support::HIDE_MEMBER_USAGE.sync_scope((), || {
+        chat.dispatch_command(SlashCommand::Usage);
+        let menu = render_bottom_popup(&chat, /*width*/ 80);
+        insta::assert_snapshot!(menu.split_whitespace().collect::<Vec<_>>().join(" "), @"Usage › 1. Redeem reset Check availability enter open · esc back");
+        chat.handle_key_event(KeyCode::Enter.into());
+        assert_matches!(rx.try_recv(), Ok(AppEvent::OpenRateLimitResetCredits));
+
+        chat.thread_id = Some(ThreadId::new());
+        chat.plan_type = Some(PlanType::Business);
+        chat.dispatch_command(SlashCommand::Status);
+        assert_eq!(chat.active_status.upgrade().unwrap().usage_url(), None);
+        assert_matches!(rx.try_recv(), Ok(AppEvent::RefreshRateLimits { .. }));
+        assert!(rx.try_recv().is_err());
+    });
 }
 
 fn reset_credits(available_count: i64) -> RateLimitResetCreditsSummary {

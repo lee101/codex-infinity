@@ -133,6 +133,8 @@ async fn ripgrep_rollout_paths(
     }
 
     let mut command = Command::from(codex_utils_process::background_command(rg_command));
+    // User ripgrep settings can filter out rollouts or add color codes to paths.
+    command.arg("--no-config");
     // A NUL-only file listing does not flush through ripgrep's line buffer. A one-match
     // count adds a newline after each NUL-delimited path and still stops at the first hit.
     command.args(["--count", "--max-count", "1", "--null"]);
@@ -345,10 +347,25 @@ fn conversation_text_from_item(item: &RolloutItem) -> Option<String> {
                 Some(agent.message.trim().to_string())
             }
         }
+        RolloutItem::EventMsg {
+            event: EventMsg::ItemCompleted(completed),
+            ..
+        } => {
+            let codex_protocol::items::TurnItem::AgentMessage(message) = &completed.item else {
+                return None;
+            };
+            // Search the saved Markdown, including URLs. Never fall back to raw source.
+            message.rendering.as_ref()?.markdown.clone()
+        }
         RolloutItem::ResponseItem(ResponseItemEnvelope {
             item: ResponseItem::Message { role, content, .. },
+            metadata,
             ..
         }) => {
+            // The model history copy contains source, which must stay out of snippets.
+            if metadata.as_ref().and_then(|m| m.content_format).is_some() {
+                return None;
+            }
             let text = content
                 .iter()
                 .filter_map(content_item_text)

@@ -12,6 +12,7 @@ use crate::protocol::RateLimitReachedType;
 use crate::protocol::RateLimitSnapshot;
 use crate::protocol::TokenUsage;
 use crate::protocol::TruncationPolicy;
+use crate::turn_input::CyberAccessProgram;
 use chrono::DateTime;
 use chrono::Datelike;
 use chrono::Local;
@@ -69,10 +70,6 @@ pub enum SandboxErr {
     /// Command was killed by a signal
     #[error("command was killed by a signal")]
     Signal(i32),
-
-    /// Error from linux landlock
-    #[error("Landlock was not able to fully enforce all sandbox rules")]
-    LandlockRestrict,
 }
 
 /// Which audio input, if any, the provider's validation error identifies.
@@ -130,6 +127,30 @@ pub struct ResponseIncompleteError {
     pub partial_output: Vec<serde_json::Value>,
     pub reason: String,
     pub response_id: Option<String>,
+    pub token_usage: Option<TokenUsage>,
+}
+
+/// The serving policy may invite evaluation. Access still requires a fresh
+/// catalog, live host checks, and authorization of the actual target request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CyberFallbackPolicy {
+    DaybreakBlueV1,
+}
+
+impl CyberFallbackPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DaybreakBlueV1 => "daybreak_blue_v1",
+        }
+    }
+}
+
+/// Provider evidence on a cyber failure. Never derive eligibility from its message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CyberPolicyContext {
+    pub fallback: Option<CyberFallbackPolicy>,
+    pub response_id: Option<String>,
+    pub resolved_program: Option<CyberAccessProgram>,
     pub token_usage: Option<TokenUsage>,
 }
 
@@ -196,6 +217,9 @@ pub enum CodexErrorDetails {
     /// The provider denied the access program required for this request.
     #[error("{0}")]
     AccessProgramNotEnabled(ProviderRejection),
+    /// The current sign-in cannot authorize the requested access program.
+    #[error("{0}")]
+    StrongSessionRequired(ProviderRejection),
     /// Unexpected HTTP status code.
     #[error("{0}")]
     UnexpectedStatus(UnexpectedResponseError),
@@ -239,7 +263,10 @@ pub enum CodexErrorDetails {
     #[error("Flex capacity unavailable.")]
     FlexUnavailable,
     #[error("{message}")]
-    CyberPolicy { message: String },
+    CyberPolicy {
+        message: String,
+        context: Box<CyberPolicyContext>,
+    },
     #[error("{message}")]
     BioPolicy { message: String },
     #[error("{message}")]
@@ -303,12 +330,6 @@ pub enum CodexErrorDetails {
     Io(#[from] io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[cfg(target_os = "linux")]
-    #[error(transparent)]
-    LandlockRuleset(#[from] landlock::RulesetError),
-    #[cfg(target_os = "linux")]
-    #[error(transparent)]
-    LandlockPathFd(#[from] landlock::PathFdError),
     #[error(transparent)]
     TokioJoin(#[from] JoinError),
     #[error("{0}")]
@@ -387,20 +408,6 @@ impl From<JoinError> for CodexErr {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl From<landlock::RulesetError> for CodexErr {
-    fn from(error: landlock::RulesetError) -> Self {
-        CodexErrorDetails::from(error).into()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<landlock::PathFdError> for CodexErr {
-    fn from(error: landlock::PathFdError) -> Self {
-        CodexErrorDetails::from(error).into()
-    }
-}
-
 impl From<CancelErr> for CodexErrorDetails {
     fn from(_: CancelErr) -> Self {
         CodexErrorDetails::TurnAborted
@@ -473,10 +480,6 @@ impl CodexErr {
         UsageAccountingFailed(message: String),
         Io(error: io::Error),
         Json(error: serde_json::Error),
-        #[cfg(target_os = "linux")]
-        LandlockRuleset(error: landlock::RulesetError),
-        #[cfg(target_os = "linux")]
-        LandlockPathFd(error: landlock::PathFdError),
         TokioJoin(error: JoinError),
         EnvVar(error: EnvVarError),
     );
@@ -574,6 +577,7 @@ impl CodexErr {
             | CodexErrorDetails::BioPolicy { .. }
             | CodexErrorDetails::WorkspaceAccessDenied(_)
             | CodexErrorDetails::AccessProgramNotEnabled(_)
+            | CodexErrorDetails::StrongSessionRequired(_)
             | CodexErrorDetails::MisalignmentPolicyViolation { .. } => RetryPolicy::Never,
             // Capacity pressure is retryable on its own, so without server advice callers
             // still get a local backoff instead of treating the turn as terminal.
@@ -595,10 +599,6 @@ impl CodexErr {
             | CodexErrorDetails::Io(_)
             | CodexErrorDetails::Json(_)
             | CodexErrorDetails::TokioJoin(_) => RetryPolicy::Backoff,
-            #[cfg(target_os = "linux")]
-            CodexErrorDetails::LandlockRuleset(_) | CodexErrorDetails::LandlockPathFd(_) => {
-                RetryPolicy::Never
-            }
         }
     }
 
@@ -667,6 +667,7 @@ impl CodexErr {
             CodexErrorDetails::ConnectionFailed(_)
             | CodexErrorDetails::WorkspaceAccessDenied(_)
             | CodexErrorDetails::AccessProgramNotEnabled(_)
+            | CodexErrorDetails::StrongSessionRequired(ProviderRejection::Http(_))
             | CodexErrorDetails::UnexpectedStatus(_) => CodexErrorInfo::HttpConnectionFailed {
                 http_status_code: self.http_status_code_value(),
             },
@@ -714,6 +715,7 @@ impl CodexErr {
             CodexErrorDetails::RetryLimit(err) => Some(err.status),
             CodexErrorDetails::WorkspaceAccessDenied(err)
             | CodexErrorDetails::AccessProgramNotEnabled(ProviderRejection::Http(err))
+            | CodexErrorDetails::StrongSessionRequired(ProviderRejection::Http(err))
             | CodexErrorDetails::UnexpectedStatus(err) => Some(err.status),
             CodexErrorDetails::ConnectionFailed(err) => err.source.status(),
             CodexErrorDetails::ResponseStreamFailed(err) => err.source.status(),

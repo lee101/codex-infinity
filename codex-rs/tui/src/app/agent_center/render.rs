@@ -203,7 +203,7 @@ impl Renderable for AgentsOverviewView {
             None => (grouping, String::new()),
         };
         if header_active
-            && !state.task_actions_blocked()
+            && !state.task_actions_blocked(/*needs_foreground*/ true)
             && hint.is_some_and(|hint| self.editing_allows_hint(&state, hint))
             && title.width() + group_label.width() + key.width() <= width
         {
@@ -289,14 +289,8 @@ impl Renderable for AgentsOverviewView {
                     .then(|| "Creating worktree…".to_owned())
             })
             .or_else(|| {
-                state.removal.map(|action| match action {
-                    AgentsOverviewAction::Archive => {
-                        "Archiving task…  You can still browse.".to_owned()
-                    }
-                    AgentsOverviewAction::Delete => {
-                        "Deleting task…  You can still browse.".to_owned()
-                    }
-                })
+                (state.removal == Some(AgentsOverviewAction::Delete))
+                    .then(|| "Deleting task…  You can still browse.".to_owned())
             })
             .or_else(|| {
                 let failed = state.refresh_failed || history.is_some_and(|s| s.failed);

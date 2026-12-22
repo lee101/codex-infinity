@@ -45,13 +45,15 @@ pub(super) fn needs_remote_provider_config(mode: crate::ThreadParamsMode, provid
 #[derive(Clone, Copy)]
 pub(super) enum ResumeSource<'a> {
     Active,
+    /// A direct switch may proceed only if it does not take over the terminal.
+    DuringTurn,
     Backend(&'a BackendSettings),
 }
 
 impl ResumeSource<'_> {
     pub(super) fn runtime_overrides(self, app: &App) -> RuntimeOverrides {
         match self {
-            Self::Active => app.runtime_overrides(),
+            Self::Active | Self::DuringTurn => app.runtime_overrides(),
             Self::Backend(settings) => settings.runtime.clone(),
         }
     }
@@ -111,6 +113,8 @@ const REOPEN_CLOUD_THREAD: &str = "Cloud stream ended. Reopen the conversation t
 
 #[derive(Debug, thiserror::Error)]
 enum CloudHistoryCheck {
+    #[error("Cloud history is still catching up to a live reply.")]
+    PendingReply,
     #[error("Cloud could not restore the reply stream in time. Your draft is still here.")]
     LockTimedOut,
     #[error(
@@ -180,14 +184,14 @@ struct VisibleReply<'a> {
     neighbors: Option<&'a HashMap<String, usize>>,
 }
 
-/// Place the still-visible fragment at its original position before live replay resumes.
+/// Refresh a provisional reply from Cloud, or retain its position while it may still be streaming.
 fn restore_visible_reply(
     turns: &mut [Turn],
     reply: VisibleReply<'_>,
     exhausted: bool,
     allow_local: bool,
     order: &HashMap<String, (usize, String, bool, bool)>,
-    local_fragments: &mut HashMap<String, Option<ThreadItem>>,
+    corrected: &mut crate::chatwidget::CloudReplayCorrections,
 ) -> bool {
     let VisibleReply {
         turn_id,
@@ -206,9 +210,7 @@ fn restore_visible_reply(
     };
     let running = turn.status == TurnStatus::InProgress;
     let interrupted = turn.status == TurnStatus::Interrupted;
-    if !streaming && !interrupted {
-        return neighbors.is_none() || turn.items.iter().any(|row| row.id() == id);
-    }
+    let local_fragments = &mut corrected.local_fragments;
     let existing = turn.items.iter().position(|row| row.id() == id);
     let index = if let Some(index) = existing {
         let row = &turn.items[index];
@@ -225,13 +227,9 @@ fn restore_visible_reply(
         }
         index
     } else {
-        if interrupted && allow_local {
-            local_fragments.insert(id.to_owned(), None);
-        } else if !running {
-            return false;
-        }
         let mut row = started.cloned().unwrap_or_else(|| {
             ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 id: id.to_owned(),
                 text: String::new(),
                 moderation: None,
@@ -239,12 +237,12 @@ fn restore_visible_reply(
                 delivery: None,
                 memory_citation: None,
                 questions: None,
+                intelligent_ui: None,
             })
         });
         if !running && let ThreadItemPayload::AgentMessage { questions, .. } = &mut row.payload {
             *questions = None;
         }
-        // A missing row must fit between known neighbors. A later read may resolve its order.
         let rank = |other: &str| match neighbors {
             Some(ranks) => ranks.get(other).copied(),
             None => order.get(other).map(|row| row.0),
@@ -257,6 +255,61 @@ fn restore_visible_reply(
             let (a, b) = (other.started_at_ms?, row.started_at_ms?);
             (a != b).then_some(a < b)
         };
+        // A later saved steer or final can supersede the fragment. Only a complete
+        // read of this turn can disprove an unfinished reply, never a completed one.
+        let prompt =
+            |row: &ThreadItem| matches!(row.payload, ThreadItemPayload::UserMessage { .. });
+        let steered = turn
+            .items
+            .iter()
+            .any(|row| prompt(row) && earlier(row) == Some(false));
+        let superseded = if turn.status == TurnStatus::Completed {
+            let answer =
+                crate::chatwidget::final_agent_message(turn, /*realtime_delegated*/ true)
+                    .map(|(item, _)| item.id());
+            let mut replies = turn.items.iter().rev().take_while(|row| !prompt(row));
+            replies.any(|item| {
+                Some(item.id()) == answer
+                    && earlier(item) != Some(true)
+                    && match (row.started_at_ms, item.completed_at_ms) {
+                        (Some(start), Some(end)) => start <= end,
+                        (None, Some(_)) => steered || earlier(item) == Some(false),
+                        // Legacy finals have neither timestamp.
+                        (_, None) => steered && item.started_at_ms.is_none(),
+                    }
+            })
+        } else {
+            running && steered
+        };
+        if superseded {
+            if !allow_local || order.get(id).is_none_or(|row| row.1 != turn_id) {
+                return false;
+            }
+            // A reply can arrive live even when the steer receipts are missing.
+            let next = turn
+                .items
+                .iter()
+                .filter(|row| earlier(row) == Some(false))
+                .find_map(|row| match &row.payload {
+                    ThreadItemPayload::UserMessage { id, client_id, .. } => {
+                        Some(client_id.as_ref().unwrap_or(id).clone())
+                    }
+                    ThreadItemPayload::AgentMessage { id, .. } => Some(id.clone()),
+                    _ => None,
+                });
+            corrected
+                .discarded_fragments
+                .insert(id.to_owned(), (turn_id.to_owned(), next));
+            return true;
+        }
+        if interrupted && allow_local {
+            local_fragments.insert(id.to_owned(), None);
+        } else if !streaming && !interrupted {
+            return neighbors.is_none();
+        } else if !running {
+            return false;
+        }
+        // Only a retained fragment needs an exact position between known neighbors.
         let items = &turn.items;
         let last = items.iter().rposition(|i| earlier(i) == Some(true));
         let next = items.iter().position(|i| earlier(i) == Some(false));
@@ -344,6 +397,7 @@ impl App {
         let scan_for_receipt = self.chat_widget.needs_cloud_receipt_scan();
         let admitted = self.chat_widget.admitted_turn_id().map(str::to_owned);
         let confirmed = channel.confirmed_cloud_turn.clone();
+        let prior_gap = channel.history_may_be_incomplete;
         let streaming = self.chat_widget.streamed_answers();
         let local_order = self.chat_widget.interrupted_cloud_order().clone();
         let flushed: HashMap<_, _> = self
@@ -489,6 +543,16 @@ impl App {
                         buffered,
                     )
                 };
+                let live_replies = evidence
+                    .values()
+                    .flatten()
+                    .filter_map(|reply| {
+                        let (rank, owner, retained, _) = order.get(reply.id())?;
+                        (!retained && active.as_ref() == Some(owner)).then_some((reply, *rank))
+                    })
+                    .collect::<Vec<_>>();
+                let can_retry =
+                    !scan_for_receipt && active != confirmed && !live_replies.is_empty();
                 let (response, release) = handle
                     .resume_disconnected_thread(
                         thread_id.to_string(),
@@ -506,6 +570,7 @@ impl App {
                 let superseded = ended.iter().find(|id| !buffered.contains_key(*id));
                 let streamed_turns = streaming
                     .values()
+                    .chain(flushed.values())
                     .map(|(turn, _)| turn.as_str())
                     .chain(active.as_deref().or(admitted.as_deref()))
                     .chain(confirmed.as_deref())
@@ -515,10 +580,13 @@ impl App {
                     .as_ref()
                     .map(|_| order.keys().map(String::as_str).collect());
                 const LAST_SAMPLE_MS: u64 = 1000;
-                // Terminal scrollback can only install complete history.
-                let require_complete = !local_settings.transcript_mode.is_owned();
+                // Only eager terminal scrollback requires complete history.
+                let require_complete = !local_settings.transcript_mode.is_owned()
+                    && !view.pages_on_demand(Some(thread_id));
                 let mut scan_beyond_viewport = scan_for_receipt;
-                for delay_ms in [0, 500, LAST_SAMPLE_MS] {
+                let mut samples = [0, 500, LAST_SAMPLE_MS].iter();
+                let mut settling = Some([500, LAST_SAMPLE_MS].iter());
+                while let Some(&delay_ms) = samples.next() {
                     if delay_ms != 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
@@ -546,11 +614,26 @@ impl App {
                         },
                     )
                     .await?;
+                    // A final answer sent between attachments can trail its completed header.
+                    if delay_ms == LAST_SAMPLE_MS
+                        && thread.turns.iter().any(|t| {
+                            active.as_ref() == Some(&t.id) && t.status == TurnStatus::Completed
+                        })
+                        && let Some(tail) = settling.take()
+                    {
+                        samples = tail;
+                        if prior_gap && can_retry {
+                            continue;
+                        }
+                    }
                     // An exhausted page can still predate the interrupted steer receipt.
                     if scan_for_receipt && delay_ms != LAST_SAMPLE_MS {
                         continue;
                     }
                     let exhausted = view.recovery_history_complete(thread_id);
+                    let mismatch = |reason: &'static str| {
+                        tracing::debug!(%thread_id, delay_ms, exhausted, reason, "Cloud history mismatch");
+                    };
                     // A full viewport can hide a fragment boundary or a steer receipt.
                     // Spend the final sample's scan budget looking beyond that viewport.
                     if !exhausted && delay_ms != LAST_SAMPLE_MS {
@@ -569,6 +652,7 @@ impl App {
                         }
                     }
                     if !exhausted && (require_complete || !view.has_older_history(thread_id)) {
+                        mismatch("incomplete history");
                         // A remaining item cursor means we spent the scan budget.
                         // Starting again at the newest item would repeat the same work.
                         if view.has_older_history(thread_id) {
@@ -585,6 +669,7 @@ impl App {
                         .iter()
                         .any(|t| t.status == TurnStatus::InProgress && ended.contains(&t.id))
                     {
+                        mismatch("finished turn still running");
                         continue;
                     }
                     if required.any(|id| {
@@ -595,33 +680,70 @@ impl App {
                                     || t.status != TurnStatus::InProgress)
                         })
                     }) {
+                        mismatch("required turn missing or stale");
                         continue;
                     }
                     let mut corrected = crate::chatwidget::CloudReplayCorrections::default();
                     let mut complete_turns = std::collections::HashSet::new();
                     for turn in turns.iter().filter(|turn| {
-                        turn.status == TurnStatus::Interrupted
-                            && delay_ms == LAST_SAMPLE_MS
+                        let interrupted = turn.status == TurnStatus::Interrupted;
+                        let check_steer = interrupted
                             && (exhausted
                                 || steer_turns.contains(&turn.id)
-                                || (scan_for_receipt && active.as_ref() == Some(&turn.id))
+                                || (scan_for_receipt && active.as_ref() == Some(&turn.id)));
+                        // Leave one sample to recheck a running turn that advanced between reads.
+                        (delay_ms == LAST_SAMPLE_MS
+                            || (delay_ms > 0 && turn.status == TurnStatus::InProgress))
+                            && (interrupted
+                                || (turn.status != TurnStatus::Failed && !turn.items.is_empty()))
+                            && (check_steer
                                 || streaming.iter().chain(&flushed).any(|(id, (owner, _))| {
                                     *owner == turn.id
                                         && !turn.items.iter().any(|row| row.id() == id)
                                 }))
                     }) {
+                        let mut ignored = Default::default();
                         if view
                             .check_cloud_interrupted_turn(
                                 thread_id,
                                 turn,
                                 exhausted,
-                                &mut corrected.steer_receipts,
+                                // Only interrupted turns can confirm whether to retry a steer.
+                                match turn.status {
+                                    TurnStatus::Interrupted => &mut corrected.steer_receipts,
+                                    _ => &mut ignored,
+                                },
                             )
                             .await?
                             && (exhausted || !turn.items.is_empty())
                         {
                             complete_turns.insert(turn.id.clone());
                         }
+                    }
+                    // A missing completion can also make a later delta impossible to place.
+                    if delay_ms == LAST_SAMPLE_MS
+                        && can_retry
+                        && let Some(turn) = turns.last()
+                        && turn.status == TurnStatus::InProgress
+                        && active.as_ref() == Some(&turn.id)
+                        && live_replies.iter().any(|&(reply, rank)| {
+                            let Some(item) = turn.items.iter().find(|row| row.id() == reply.id())
+                            else {
+                                // Older turns can interleave. Require overlap within this turn.
+                                return exhausted
+                                    || complete_turns.contains(&turn.id)
+                                    || turn.items.iter().any(|row| {
+                                        order.get(row.id()).is_some_and(|r| r.0 < rank)
+                                    });
+                            };
+                            (item.started_at_ms.is_none() || item.completed_at_ms.is_some())
+                                && matches!((&reply.payload, &item.payload),
+                                    (ThreadItemPayload::AgentMessage { text: prior, .. },
+                                     ThreadItemPayload::AgentMessage { text, .. })
+                                    if prior != text && prior.starts_with(text.as_str()))
+                        })
+                    {
+                        return Err(CloudHistoryCheck::PendingReply.into());
                     }
                     if streaming.iter().chain(&flushed).any(|(id, (turn, text))| {
                         let reply = VisibleReply {
@@ -640,9 +762,10 @@ impl App {
                             exhausted,
                             allow_local,
                             &order,
-                            &mut corrected.local_fragments,
+                            &mut corrected,
                         )
                     }) {
+                        mismatch("cannot place visible reply");
                         continue;
                     }
                     // A positively unfinished row cannot supersede a completion already shown.
@@ -673,6 +796,7 @@ impl App {
                             })
                         })
                     {
+                        mismatch("terminal turn not ready");
                         continue;
                     }
                     let loaded: HashMap<_, _> = turns
@@ -699,13 +823,16 @@ impl App {
                         };
                         exhausted
                             || !retained
+                            || complete_turns.contains(turn_id)
                             || covered.contains(turn_id.as_str())
                             || first.is_some_and(|first| *rank >= first)
                     };
                     if anchor.as_ref().is_some_and(|id| {
-                        !loaded.contains_key(id.as_str()) && (first.is_none() || inside(id))
+                        !corrected.discarded_fragments.contains_key(id)
+                            && !loaded.contains_key(id.as_str()) && (first.is_none() || inside(id))
                     }) || evidence.iter().any(|(id, known)| match (known, loaded.get(id.as_str())) {
                             (None, Some(_)) => false,
+                            (None, None) if corrected.discarded_fragments.contains_key(id) => false,
                             (Some(known), Some(ThreadItemPayload::AgentMessage { text, .. })) => {
                                 matches!(&known.payload, ThreadItemPayload::AgentMessage {text: prior,..}
                                     if prior != text && prior.starts_with(text.as_str()))
@@ -713,6 +840,7 @@ impl App {
                             _ => inside(id),
                         })
                     {
+                        mismatch("missing or shortened item");
                         continue;
                     }
                     // Attach cannot replay a competing answer committed before subscription.
@@ -826,11 +954,14 @@ impl App {
             }),
         };
         let channel = self.ensure_thread_channel(thread_id);
-        channel.history_may_be_incomplete = true;
+        channel.mark_history_gap();
         if let Err(error) = result {
             if matches!(
                 error.kind(),
                 io::ErrorKind::ConnectionAborted | io::ErrorKind::TimedOut
+            ) || matches!(
+                error.get_ref().and_then(|reason| reason.downcast_ref()),
+                Some(CloudHistoryCheck::PendingReply)
             ) || (attempt.phase == ResumePhase::InstallInterruptedByNavigation
                 && error.kind() == io::ErrorKind::BrokenPipe)
             {
@@ -839,6 +970,8 @@ impl App {
             } else {
                 channel.mark_replay_only();
                 self.chat_widget.pause_unavailable_thread();
+                self.chat_widget.pending_cloud_status =
+                    Some(crate::chatwidget::PendingCloudStatus::RecoveryFailed);
                 self.chat_widget.add_error_message(error.to_string());
             }
             return Ok(AppRunControl::Continue);
@@ -894,7 +1027,11 @@ impl App {
                 let mut store = channel.store.lock().await;
                 let latest = store.latest_turn_id.clone();
                 let active = store.active_turn_id.clone();
-                for turn in &store.turns {
+                let discarded = &corrected.discarded_fragments;
+                for turn in &mut store.turns {
+                    if !discarded.is_empty() {
+                        turn.items.retain(|row| !discarded.contains_key(row.id()));
+                    }
                     if turn.status == TurnStatus::InProgress {
                         corrected.previously_running = Some(turn.id.clone());
                         // A page can finish loading while the replacement is prepared.
@@ -915,6 +1052,11 @@ impl App {
                 );
                 confirmed.append(&mut corrected.steer_receipts.confirmed);
                 store.set_turns(thread.turns);
+                store.discarded_fragments.extend(
+                    discarded
+                        .iter()
+                        .map(|(id, (turn, _))| (id.clone(), turn.clone())),
+                );
                 store.rebase_buffer_after_session_refresh();
                 let turns = store.snapshot().turns;
                 // Synthetic rows establish replay order in this view only.
@@ -940,7 +1082,6 @@ impl App {
                 self.chat_widget.set_parent_owned_thread();
             }
             self.chat_widget.reconcile_cloud_input(&confirmed);
-            self.chat_widget.prepare_automatic_question_recovery(&turns);
             (latest, active, turns, corrected)
         };
         self.chat_widget.replay_cloud_recovery(
@@ -974,14 +1115,18 @@ impl App {
         thread: &codex_app_server_protocol::Thread,
     ) -> Option<AppServerStartedThread> {
         // Admission can precede the first turn notification and history page.
-        // A parked turn needs a live resume even if readback still looks blank.
-        if !matches!(thread.status, codex_app_server_protocol::ThreadStatus::Idle) {
+        // A parked turn or an in-flight unsubscribe needs a live resume. A queued
+        // release still has its subscription and may have no rollout to resume.
+        let key = app_server.backend_id().thread(thread_id);
+        if !matches!(thread.status, codex_app_server_protocol::ThreadStatus::Idle)
+            || matches!(
+                self.threads.overview.pending_blank_releases.get(&key),
+                Some(agents_overview::BlankRelease::Unsubscribing(_))
+            )
+        {
             return None;
         }
-        if let Some(parked) = self
-            .threads
-            .parked_stores
-            .get(&app_server.backend_id().thread(thread_id))
+        if let Some(parked) = self.threads.parked_stores.get(&key)
             && parked.store.lock().await.has_parked_turn()
         {
             return None;
@@ -1035,6 +1180,7 @@ impl App {
         }
         // An untouched task may have no rollout to resume yet.
         blank.session.thread_name.clone_from(&thread.name);
+        self.revalidate_cloud_account_skills(app_server).await;
         Some(blank)
     }
 
@@ -1045,7 +1191,6 @@ impl App {
         (config, local_settings): (&Config, &crate::local_settings::LocalSettings),
         thread_id: ThreadId,
         model: crate::app_server_session::ResumeModelSettings,
-        permissions: crate::resume_permissions::ResumePermissions,
     ) -> Result<(AppServerStartedThread, ThreadOpenState)> {
         let key = app_server.backend_id().thread(thread_id);
         let parked_pagination = self
@@ -1058,7 +1203,8 @@ impl App {
             config.clone(),
             thread_id,
             model,
-            permissions,
+            crate::app_server_session::HistoryHydrationScope::PreparedCloud,
+            /*fork_parent*/ None,
         ));
         let prepared = self.wait_for_opening_task(tui, resume).await;
         let resumed = match prepared {
@@ -1072,8 +1218,10 @@ impl App {
                 self.wait_for_opening_task(tui, app_server.commit_cloud_navigation(*candidate))
                     .await
             }
+            Err(error) if error.is::<super::cloud_open::Canceled>() => return Err(error),
             Err(error) => Err(error),
         };
+        self.revalidate_cloud_account_skills(app_server).await;
         let resumed = match resumed {
             Ok(resumed) => resumed,
             Err(error) => {
@@ -1116,12 +1264,7 @@ impl App {
         target_session: &SessionTarget,
         source: ResumeSource<'_>,
     ) -> std::result::Result<PreparedResume, AppRunControl> {
-        if self
-            .threads
-            .overview
-            .pending_archives
-            .contains_key(&target_session.thread_id)
-        {
+        if self.threads.overview.blocks_open(&target_session.thread_id) {
             self.add_session_picker_error("This task is still being archived.".into());
             return Err(AppRunControl::Continue);
         }
@@ -1133,29 +1276,12 @@ impl App {
         let (mut resume_config, local_settings) = self
             .resume_config_for_target(tui, app_server, target_session, source)
             .await?;
-        let runtime = source.runtime_overrides(self);
-        let reviewer = match source {
-            ResumeSource::Active => self.config.approvals_reviewer,
-            ResumeSource::Backend(settings) => settings.config.approvals_reviewer,
-        };
-        if let Err(error) = self.apply_runtime_policy_overrides_from(
-            &mut resume_config,
-            RuntimePolicyOverrideScope::ExplicitOnly,
-            reviewer,
-            &runtime,
-        ) {
-            self.add_session_picker_error(format!("{error:#}"));
-            return Err(AppRunControl::Continue);
-        }
-        let permission_overrides =
-            runtime.resume_permissions(&resume_config, &self.harness_overrides);
-        let model_settings = self.resume_model_settings(&resume_config);
-
         if let Some(history_mode) = target_session.history_mode {
             app_server.remember_thread_history_mode(target_session.thread_id, history_mode);
         }
         let thread_id = target_session.thread_id;
         let live_blank = if matches!(source, ResumeSource::Backend(_))
+            && app_server.remote_cwd_override().is_none()
             && self.backend_registry.owner(thread_id) == Some(app_server.backend_id())
             && self
                 .threads
@@ -1183,8 +1309,7 @@ impl App {
                     app_server,
                     (&resume_config, &local_settings),
                     thread_id,
-                    model_settings,
-                    permission_overrides,
+                    crate::app_server_session::ResumeModelSettings::Navigate,
                 ))
                 .await
             }

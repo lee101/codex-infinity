@@ -1,7 +1,42 @@
+use super::RegularFileMode;
+use super::open_regular_file;
 use super::replace_path_and_deduplicate;
 use super::symlink_metadata_if_exists;
 use pretty_assertions::assert_eq;
 use std::path::Path;
+
+#[cfg(windows)]
+#[test]
+fn private_files_reject_directory_syntax_and_dangling_symlinks() -> std::io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    for name in ["missing/", "missing\\"] {
+        let path = directory.path().join(name);
+        for open in [
+            super::windows_private::create_private_file,
+            super::windows_private::open_private_file,
+        ] {
+            assert_eq!(
+                open(&path).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+    let target = directory.path().join("missing");
+    let link = directory.path().join("link");
+    if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
+        use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+        if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) {
+            eprintln!("Skipping test because Windows symlink privilege is unavailable");
+            return Ok(());
+        }
+        return Err(err);
+    }
+
+    assert!(super::windows_private::create_private_file(&link).is_err());
+    assert!(!target.try_exists()?);
+    Ok(())
+}
 
 #[test]
 fn symlink_metadata_if_exists_distinguishes_files_directories_and_missing_paths()
@@ -187,4 +222,25 @@ mod path_comparison {
         assert!(paths_match_after_normalization(verbatim_dir, dir.path()));
         Ok(())
     }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn only_no_follow_reads_reject_a_final_symlink() -> std::io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let target = directory.path().join("target");
+    let link = directory.path().join("link");
+    std::fs::write(&target, "contents")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link)?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, &link)?;
+
+    assert!(open_regular_file(&link, RegularFileMode::ReadNoFollow).is_err());
+    let file = open_regular_file(&link, RegularFileMode::Read)?;
+    assert_eq!(std::io::read_to_string(file)?, "contents");
+
+    drop(open_regular_file(&link, RegularFileMode::Replace)?);
+    assert_eq!(std::fs::read_to_string(target)?, "");
+    Ok(())
 }

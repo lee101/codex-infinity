@@ -9,6 +9,7 @@ use super::*;
 use crate::app_server_session::SideChatStorage;
 use crate::backend_id::BackendId;
 use crate::backend_id::ThreadKey;
+use crate::bottom_pane::TranscriptFocus;
 use crate::bottom_pane::TranscriptFooter;
 use crate::footer_hint::Hint;
 use crate::footer_hint::HintFocus;
@@ -33,15 +34,21 @@ pub(super) struct Openings {
     // Background completions survive app event channel rotation on reconnect.
     pub(super) tx: AppEventSender,
     completions: mpsc::UnboundedReceiver<AppEvent>,
+    // Resume may need to acknowledge a reset while normal completions are paused.
+    pub(super) voice_tx: AppEventSender,
+    pub(super) voice_rx: mpsc::UnboundedReceiver<AppEvent>,
 }
 
 impl Default for Openings {
     fn default() -> Self {
         let (tx, completions) = mpsc::unbounded_channel();
+        let (voice_tx, voice_rx) = mpsc::unbounded_channel();
         Self {
             active: HashMap::new(),
             tx: AppEventSender::new(tx),
             completions,
+            voice_tx: AppEventSender::new(voice_tx),
+            voice_rx,
         }
     }
 }
@@ -54,6 +61,7 @@ impl Openings {
         tokio::select! {
             event = events.recv() => event,
             event = self.completions.recv() => event,
+            event = self.voice_rx.recv() => event,
         }
     }
 
@@ -65,6 +73,15 @@ impl Openings {
                 .and_then(|flight| flight.incoming.as_ref())
                 .is_some_and(|incoming| incoming.uses_channel(channel))
         })
+    }
+
+    /// A new buffer defaults to Live before its resume completes. An existing
+    /// live channel still owns its subscription while we fill a history gap.
+    pub(super) fn created_channel(&self, key: ThreadKey, channel: &ThreadEventChannel) -> bool {
+        self.active
+            .get(&key)
+            .and_then(|flight| flight.incoming.as_ref())
+            .is_some_and(|incoming| incoming.created_channel && incoming.uses_channel(channel))
     }
 
     pub(super) fn abandon(&mut self) {
@@ -146,7 +163,7 @@ impl App {
                 text: HintFocus::Active
                     .render_lines(hints, width, /*max_rows*/ 2)
                     .into(),
-                is_interactive: true,
+                focus: TranscriptFocus::Keyboard,
                 cursor_column: None,
             }
         })
@@ -199,6 +216,7 @@ impl App {
         }
         let pane = self.sidebar_mut();
         pane.agents.pending_link = None;
+        pane.desktop_click = None;
         pane.focus_document_request = None;
         let child = target.child;
         if self

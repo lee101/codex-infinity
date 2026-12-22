@@ -98,6 +98,16 @@ fn executor_capability_discovery_is_an_opt_in_map_feature() {
 }
 
 #[test]
+fn executor_plugin_reconciliation_is_an_independent_opt_in() {
+    let mut features = Features::with_defaults();
+    assert!(!features.enabled(Feature::ExecutorPluginReconciliation));
+    let config = toml::from_str("executor_plugin_reconciliation = true").unwrap();
+    features.apply_toml(&config);
+    assert!(features.enabled(Feature::ExecutorPluginReconciliation));
+    assert!(!features.enabled(Feature::ExecutorCapabilityDiscoveryV2));
+}
+
+#[test]
 fn cwd_relative_turn_diffs_is_an_opt_in_map_feature() {
     let mut features = Features::with_defaults();
     assert!(!features.enabled(Feature::CwdRelativeTurnDiffs));
@@ -219,6 +229,7 @@ fn guardian_v3_feature_config_resolves_base_and_profile_toggles() {
     for (base, profile, enabled) in [
         ("guardianv3 = true", "", true),
         ("guardianv3 = false", "", false),
+        ("guardianv3 = [512, true, true, false, {}, {}, 1]", "", true),
         ("[guardianv3]", "", false),
         ("[guardianv3]\nenabled = true", "", true),
         ("[guardianv3]\nenabled = false", "", false),
@@ -268,6 +279,7 @@ fn guardian_v3_prompt_settings_do_not_implicitly_enable_the_feature() {
 [guardianv3]
 message_board_in_memory = true
 shadow_board_limit_mib = 32
+shadow_variant_split = { dedicated_turn = 90, persistent = 10 }
 [guardianv3.housekeeper]
 routing_instructions = "Group related deployment evidence."
 batch_limit = { mode = "tokens", limit = 50000 }
@@ -283,6 +295,10 @@ retrieval_instructions = "Search before assessing deployments."
         features.guardianv3,
         Some(FeatureToml::Config(crate::GuardianV3ConfigToml {
             shadow_board_limit_mib: std::num::NonZeroU32::new(32),
+            shadow_variant_split: Some(crate::GuardianV3ShadowVariantSplit {
+                dedicated_turn: 90,
+                persistent: 10,
+            }),
             shadow_enabled: None,
             enabled: None,
             message_board_in_memory: Some(true),
@@ -299,6 +315,19 @@ retrieval_instructions = "Search before assessing deployments."
             max_instruction_tokens: None,
         }))
     );
+}
+
+#[test]
+fn guardian_v3_shadow_split_requires_two_percentages_totaling_100() {
+    for split in [
+        "persistent = 100",
+        "dedicated_turn = 90, persistent = 9",
+        "dedicated_turn = 1, persistent = 100",
+        "dedicated_turn = 255, persistent = 101",
+    ] {
+        let input = format!("[guardianv3]\nshadow_variant_split = {{ {split} }}");
+        assert!(toml::from_str::<FeaturesToml>(&input).is_err(), "{split}");
+    }
 }
 
 #[test]
@@ -816,7 +845,7 @@ fn from_sources_ignores_removed_apply_patch_freeform_feature_key() {
 fn from_sources_accepts_and_ignores_removed_boolean_feature_values() {
     for enabled in [false, true] {
         let features_toml: FeaturesToml = toml::from_str(&format!(
-            "personality = {enabled}\nskill_search = {enabled}"
+            "analytics_plan_history = {enabled}\npersonality = {enabled}\nskill_search = {enabled}"
         ))
         .expect("legacy feature values should deserialize");
         let source = FeatureConfigSource {

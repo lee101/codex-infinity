@@ -4,6 +4,7 @@ use super::*;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
+use codex_protocol::capabilities::EnvironmentCapabilityRoots;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::sandbox::SandboxType;
 use pretty_assertions::assert_eq;
@@ -11,6 +12,275 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::time::timeout;
+
+impl ThreadEnvironments {
+    pub(crate) fn for_test(
+        manager: &Arc<EnvironmentManager>,
+        selections: &[TurnEnvironmentSelection],
+        snapshot: TurnEnvironmentSnapshot,
+    ) -> Self {
+        Self::from_selections(
+            Arc::clone(manager),
+            crate::shell::default_user_shell(),
+            ThreadEnvironmentDefaults::new(tests::test_environment_config(), SandboxType::None),
+            ShellSnapshot::disabled(),
+            selections,
+            snapshot,
+            /*non_blocking_snapshots*/ false,
+            /*executor_discovery*/ None,
+        )
+    }
+}
+
+fn register_remote(manager: &EnvironmentManager, url: &str) -> Arc<Environment> {
+    manager
+        .upsert_environment("remote".into(), url.into(), /*connect_timeout*/ None)
+        .unwrap();
+    manager.get_environment("remote").unwrap()
+}
+
+fn fail_startup(
+    state: &Mutex<ThreadEnvironmentsState>,
+    error: ExecServerError,
+) -> TurnEnvironmentResolution {
+    let mut state = state.lock().unwrap();
+    let [env] = &mut state.environments[..] else {
+        panic!("expected one environment")
+    };
+    env.resolution = futures::future::ready(Err(Arc::new(error)))
+        .boxed()
+        .shared();
+    env.resolution.clone()
+}
+
+fn remote_parent(
+    manager: &Arc<EnvironmentManager>,
+    config: EnvironmentConfigState,
+) -> (ThreadEnvironments, [TurnEnvironmentSelection; 1]) {
+    register_remote(manager, "http://example.com");
+    let selected = [TurnEnvironmentSelection {
+        environment_id: "remote".into(),
+        config,
+        ..core_test_support::test_codex::local(AbsolutePathBuf::current_dir().unwrap())
+    }];
+    let parent =
+        ThreadEnvironments::for_test(manager, &selected, TurnEnvironmentSnapshot::default());
+    parent.activate_configured(async_channel::unbounded().0);
+    (parent, selected)
+}
+
+#[tokio::test]
+async fn child_inherits_each_environment_once_in_requested_order() {
+    let manager = Arc::new(EnvironmentManager::default_for_tests());
+    let [first, second] = ["first", "second"].map(|id| {
+        manager
+            .upsert_environment(
+                id.to_string(),
+                format!("http://{id}.example.com"),
+                /*connect_timeout*/ None,
+            )
+            .unwrap();
+        TurnEnvironmentSelection {
+            environment_id: id.to_string(),
+            config: EnvironmentConfigState::Pending,
+            ..core_test_support::test_codex::local(AbsolutePathBuf::current_dir().unwrap())
+        }
+    });
+    let parent = ThreadEnvironments::for_test(
+        &manager,
+        &[first.clone(), second.clone()],
+        TurnEnvironmentSnapshot::default(),
+    );
+
+    // Neither executor is registered in the child, so both must come from the snapshot.
+    let child = ThreadEnvironments::for_test(
+        &Arc::new(EnvironmentManager::default_for_tests()),
+        &[second.clone(), first.clone(), second.clone()],
+        parent.configured_snapshot_now(),
+    );
+    assert_eq!(
+        child.configured_snapshot_now().all_selections(),
+        vec![second, first]
+    );
+}
+
+#[tokio::test]
+async fn workspace_override_uses_the_captured_executor() {
+    let manager = Arc::new(EnvironmentManager::default_for_tests());
+    let (parent, mut selected) = remote_parent(&manager, EnvironmentConfigState::Pending);
+    let original = manager.get_environment("remote").unwrap();
+    let snapshot = parent.configured_snapshot_now();
+    register_remote(&manager, "http://example.org");
+    selected[0].cwd = selected[0].cwd.join("child").unwrap();
+    let child = ThreadEnvironments::for_test(&manager, &selected, snapshot);
+    let configured = child.configured_snapshot_now();
+    let binding = configured.starting().next().unwrap();
+    assert!(Arc::ptr_eq(&binding.attachment.environment, &original));
+    assert!(child.inherited_configurations().is_empty());
+}
+
+#[test_case::test_matrix(
+    [ExecServerError::Closed, ExecServerError::Protocol("invalid".into())],
+    [ExecServerError::Closed, ExecServerError::Protocol("invalid".into())],
+    [EnvironmentConfigState::Pending, EnvironmentConfigState::FromThread, EnvironmentConfigState::Ready(tests::test_environment_config())]
+)]
+#[tokio::test]
+async fn delegated_reselection_uses_the_new_binding_and_its_retry_policy(
+    original_error: ExecServerError,
+    replacement_error: ExecServerError,
+    config: EnvironmentConfigState,
+) {
+    let manager = Arc::new(EnvironmentManager::default_for_tests());
+    // Cover identical selections (including pending) and a change in configuration.
+    let original = match config {
+        EnvironmentConfigState::Pending => EnvironmentConfigState::Pending,
+        _ => EnvironmentConfigState::FromThread,
+    };
+    let (parent, mut selected) = remote_parent(&manager, original);
+    let child = ThreadEnvironments::for_test(&manager, &selected, parent.configured_snapshot_now());
+    child.activate_configured(async_channel::unbounded().0);
+    let original = manager.get_environment("remote").unwrap();
+
+    let replacement = register_remote(&manager, "http://example.org");
+    child.update_configured_selections(&[]);
+    let pending = matches!(config, EnvironmentConfigState::Pending);
+    selected[0].config = config;
+    if matches!(selected[0].config, EnvironmentConfigState::FromThread) {
+        // Reattaching a cleared workspace must also pick B without displacing A.
+        child.update_thread_selections(&selected, &selected);
+        assert!(Arc::ptr_eq(
+            &child.state.lock().unwrap().environments[0]
+                .attachment
+                .environment,
+            &original
+        ));
+    } else {
+        child.update_configured_selections(&selected);
+    }
+    drop(fail_startup(&child.state, original_error));
+    // A retry of B must survive both removal and replacement by C.
+    let should_retry = matches!(replacement_error, ExecServerError::Closed);
+    let failure = fail_startup(&child.configured, replacement_error);
+    manager.remove_environment("remote").unwrap();
+    if !pending {
+        register_remote(&manager, "http://example.net");
+    }
+    child.activate_selections(&selected);
+    for state in [&child.state, &child.configured] {
+        let state = state.lock().unwrap();
+        let env = &state.environments[0];
+        assert!(Arc::ptr_eq(&env.attachment.environment, &replacement));
+        assert_eq!(!failure.ptr_eq(&env.resolution), should_retry);
+    }
+}
+
+#[test_case::test_case(EnvironmentConfigState::Failed("offline".into()), EnvironmentConfigState::Ready(tests::test_environment_config()); "failed to ready")]
+#[test_case::test_case(EnvironmentConfigState::Ready(tests::test_environment_config()), EnvironmentConfigState::Pending; "ready to pending")]
+#[tokio::test]
+async fn reselect_unregistered_workspace(old: EnvironmentConfigState, new: EnvironmentConfigState) {
+    let manager = Arc::new(EnvironmentManager::default_for_tests());
+    let (parent, mut selected) = remote_parent(&manager, old);
+    let child = ThreadEnvironments::for_test(&manager, &selected, parent.configured_snapshot_now());
+    child.activate_configured(async_channel::unbounded().0);
+
+    child.update_configured_selections(&[]);
+    manager.remove_environment("remote").unwrap();
+    selected[0].config = new;
+    child.update_configured_selections(&selected);
+    let replacement = matches!(selected[0].config, EnvironmentConfigState::Pending)
+        .then(|| register_remote(&manager, "http://example.org"));
+    child.activate_selections(&selected);
+    let active = &child.state.lock().unwrap().environments;
+    match replacement {
+        Some(executor) => assert!(Arc::ptr_eq(&active[0].attachment.environment, &executor)),
+        None => assert!(active.is_empty()),
+    }
+}
+
+#[tokio::test]
+async fn active_update_retries_both_copies_of_the_same_binding() {
+    let manager = Arc::new(EnvironmentManager::default_for_tests());
+    let (parent, selected) = remote_parent(&manager, EnvironmentConfigState::FromThread);
+    let child = ThreadEnvironments::for_test(&manager, &selected, parent.configured_snapshot_now());
+    child.activate_configured(async_channel::unbounded().0);
+    let active = fail_startup(&child.state, ExecServerError::Closed);
+    let configured = fail_startup(&child.configured, ExecServerError::Closed);
+
+    child.update_selections(&selected);
+    assert!(!active.ptr_eq(&child.state.lock().unwrap().environments[0].resolution));
+    assert!(!configured.ptr_eq(&child.configured.lock().unwrap().environments[0].resolution));
+}
+
+#[test_case::test_case(false; "parent still registered")]
+#[test_case::test_case(true; "parent retry after removal")]
+#[tokio::test]
+async fn retry_preserves_pending_owner_after_child_eviction(remove_registration: bool) {
+    let manager = Arc::new(EnvironmentManager::default_for_tests());
+    let (parent, selected) = remote_parent(&manager, EnvironmentConfigState::Pending);
+    let child = ThreadEnvironments::for_test(
+        &manager,
+        &selected,
+        ThreadEnvironments::snapshot_state(&parent.state),
+    );
+    child.activate_configured(async_channel::unbounded().0);
+    drop(fail_startup(&child.configured, ExecServerError::Closed));
+    drop(fail_startup(&child.state, ExecServerError::Closed));
+    child.activate_selections(&selected);
+    let evicted = child.configured_snapshot_now();
+    drop(child);
+
+    if remove_registration {
+        drop(fail_startup(&parent.state, ExecServerError::Closed));
+        manager.remove_environment("remote").unwrap();
+    }
+    let config = tests::test_environment_config();
+    let [mut remote] = selected;
+    remote.config = EnvironmentConfigState::Ready(config.clone());
+    parent.update_selections(&[remote]);
+    let owner = evicted
+        .starting()
+        .next()
+        .unwrap()
+        .owner_configuration()
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), owner).await.unwrap(),
+        Ok(config)
+    );
+}
+
+#[test_case::test_case(EnvironmentConfigState::Pending; "configuration arrives after retry")]
+#[test_case::test_case(EnvironmentConfigState::Ready(tests::test_environment_config()); "configuration arrives with retry")]
+#[tokio::test]
+async fn parent_retry_on_replacement_cancels_the_original_configuration(
+    replacement_config: EnvironmentConfigState,
+) {
+    let manager = Arc::new(EnvironmentManager::default_for_tests());
+    let (parent, mut selected) = remote_parent(&manager, EnvironmentConfigState::Pending);
+    let child = ThreadEnvironments::for_test(&manager, &selected, parent.configured_snapshot_now());
+    child.activate_configured(async_channel::unbounded().0);
+    drop(fail_startup(&parent.configured, ExecServerError::Closed));
+    drop(fail_startup(&child.configured, ExecServerError::Closed));
+    drop(fail_startup(&child.state, ExecServerError::Closed));
+    register_remote(&manager, "http://example.org");
+    child.activate_selections(&selected);
+    let inherited = child.configured_snapshot_now();
+    let owner = inherited
+        .starting()
+        .next()
+        .unwrap()
+        .owner_configuration()
+        .unwrap();
+
+    selected[0].config = replacement_config;
+    parent.update_configured_selections(&selected);
+    selected[0].config = EnvironmentConfigState::Ready(tests::test_environment_config());
+    parent.update_configured_selections(&selected);
+    assert_eq!(
+        timeout(Duration::from_secs(5), owner).await.unwrap(),
+        Err("environment configuration was canceled".to_string())
+    );
+}
 
 /// Roots stay attached through config changes and retain API ordering across environment states.
 #[tokio::test]
@@ -62,14 +332,20 @@ async fn capability_roots_follow_attachments_through_configuration_changes() {
     parent.update_selections(&[local.clone(), other.clone()]);
     let snapshot = parent.snapshot().await;
     assert_eq!(snapshot.selected_capability_roots(), roots);
-    assert!(matches!(
-        &snapshot.environments[0],
-        TurnEnvironmentState::Starting(_)
-    ));
-    assert!(matches!(
-        &snapshot.environments[1],
-        TurnEnvironmentState::Failed { .. }
-    ));
+    let pending = snapshot.get(&local.environment_id).unwrap();
+    assert_eq!(pending.readiness(), Ok(EnvironmentStatus::Starting));
+    assert_eq!(
+        snapshot
+            .resolve_env(Some(&local.environment_id))
+            .unwrap_err(),
+        ResolveEnvError::Unavailable(local.environment_id.clone())
+    );
+    let failed = snapshot.get(&other.environment_id).unwrap();
+    assert_eq!(failed.readiness(), Err("offline"));
+    assert_eq!(
+        failed.for_execution().unwrap_err(),
+        ResolveEnvError::Unavailable(other.environment_id.clone())
+    );
     let starting = Arc::clone(&snapshot.starting().next().unwrap().attachment);
 
     let child = ThreadEnvironments::new(
@@ -90,10 +366,13 @@ async fn capability_roots_follow_attachments_through_configuration_changes() {
     local.config = EnvironmentConfigState::Ready(tests::test_environment_config());
     parent.update_selections(&[local.clone(), other.clone()]);
     let ready = parent.snapshot().await;
-    assert!(matches!(
-        &ready.environments[0],
-        TurnEnvironmentState::Ready(_)
-    ));
+    assert!(
+        ready
+            .get(&local.environment_id)
+            .unwrap()
+            .for_execution()
+            .is_ok()
+    );
     assert_eq!(ready.selected_capability_roots(), roots);
 
     local.cwd = cwd.join("changed-cwd").expect("changed cwd");
@@ -180,10 +459,13 @@ async fn unpolled_snapshot_does_not_delay_canceling_a_removed_environment(shared
             .to_string()
             .contains("environment configuration was canceled")
     );
-    assert!(matches!(
-        held_snapshot.await.environments.as_slice(),
-        [TurnEnvironmentState::Failed { .. }]
-    ));
+    assert_eq!(
+        held_snapshot
+            .await
+            .resolve_env(/*target*/ None)
+            .unwrap_err(),
+        ResolveEnvError::Unavailable(selection.environment_id.clone())
+    );
 
     environments.update_selections(&[selection]);
     let snapshot = environments.snapshot_now();

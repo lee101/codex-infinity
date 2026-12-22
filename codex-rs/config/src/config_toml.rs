@@ -742,6 +742,32 @@ pub struct ToolsToml {
     pub web_search: Option<WebSearchToolConfig>,
     pub experimental_request_user_input: Option<ExperimentalRequestUserInput>,
     pub update_plan: Option<UpdatePlanToolConfig>,
+    pub image_generation: Option<ImageGenerationToolConfig>,
+    /// Expose History tools and request history ingestion.
+    pub history: Option<bool>,
+    pub notes: Option<NotesToolConfig>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct NotesToolConfig {
+    /// Expose Notes tools for reading and writing notes on demand.
+    pub enabled: Option<bool>,
+    /// What to preload when opening a window, independent of tool access.
+    /// If omitted, preload only when Notes tools are enabled.
+    pub recent: Option<RecentNotes>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentNotes {
+    /// Skip the recent notes lookup.
+    #[default]
+    None,
+    /// List paths and metadata.
+    Names,
+    /// Include bounded note text where supported, otherwise list paths and metadata.
+    Content,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
@@ -781,6 +807,25 @@ pub struct ExperimentalRequestUserInput {
 pub struct UpdatePlanToolConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Storage settings for the native image generation tool.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ImageGenerationToolConfig {
+    #[serde(default)]
+    pub storage: ImageGenerationStorage,
+}
+
+/// Where the app server saves generated images when a write succeeds.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageGenerationStorage {
+    /// Save on the app server under CODEX_HOME.
+    #[default]
+    CodexHome,
+    /// Save in the default executor's working directory using its filesystem permissions.
+    Workspace,
 }
 
 #[derive(Deserialize)]

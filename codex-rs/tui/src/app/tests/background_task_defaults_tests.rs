@@ -726,9 +726,6 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:8765")?,
     };
-    let state_db =
-        crate::init_state_db_for_app_server_target(&server_config, &AppServerTarget::Embedded)
-            .await?;
     let client = crate::start_embedded_app_server(
         codex_arg0::Arg0DispatchPaths::default(),
         server_config,
@@ -737,10 +734,9 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         /*strict_config*/ false,
         CloudConfigBundleLoader::default(),
         codex_feedback::CodexFeedback::new(),
-        /*log_db*/ None,
-        state_db,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         Default::default(),
+        &mut codex_app_server_client::EmbeddedStorage::default(),
     )
     .await?;
     let mut server = AppServerSession::new(
@@ -760,7 +756,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
             &app.config,
             Some(&selection),
             &[],
-            /*persistent_available*/ false,
+            &Default::default(),
         )
         .await?;
     app.enqueue_primary_thread_session(started.session, started.turns)
@@ -777,7 +773,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
             .config_ref()
             .permissions
             .active_permission_profile(),
-        None
+        Some(ActivePermissionProfile::new(":workspace"))
     );
     let thread_id = app.chat_widget.thread_id().expect("new session");
     let other = server.start_thread(&app.config).await?.session.thread_id;
@@ -980,6 +976,8 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
         }))?]).await?;
         app.threads.overview.blank_sessions.remove(&id);
     }
+    app.cli_kv_overrides
+        .push(("approval_policy".into(), "never".into()));
     for profile_id in [":read-only", ":workspace"] {
         app.select_agents_overview_thread(&mut tui, &mut server, first)
             .await?;
@@ -1017,6 +1015,7 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
                 .await?;
             let starts = recorded_params(&requests, "thread/start");
             let params = starts.last().unwrap();
+            assert!(params["config"].get("approval_policy").is_none());
             assert_eq!(
                 (&params["permissions"], &params["approvalsReviewer"]),
                 (&serde_json::json!(profile_id), &serde_json::json!("user"))
@@ -1089,7 +1088,7 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
         ),
         (
             &serde_json::Value::Null,
-            &serde_json::json!("on-request"),
+            &serde_json::Value::Null,
             &serde_json::json!("gpt-5.5")
         )
     );

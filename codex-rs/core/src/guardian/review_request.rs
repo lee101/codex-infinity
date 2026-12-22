@@ -225,7 +225,7 @@ impl ReviewHost for ReviewRuntime {
         &self,
     ) -> Option<(String, Arc<codex_protocol::openai_models::ModelInfo>)> {
         let active = self.session.active_turn.lock().await;
-        let turn = &active.as_ref()?.task.as_ref()?.turn_context;
+        let turn = &active.as_ref()?.task()?.turn_context;
         Some((turn.sub_id.clone(), Arc::clone(&turn.model_info().model)))
     }
 
@@ -338,7 +338,14 @@ impl ReviewHost for ReviewRuntime {
             && (store.is_none() || extensions.get::<Arc<dyn AttachedReviewer>>().is_none())
         {
             let (outcome, analytics) = attached
-                .attempt(session, prepared, &self.reasons, deadline, cancellation)
+                .attempt(
+                    session,
+                    prepared,
+                    &self.reasons,
+                    self.captured_actor_history.clone(),
+                    deadline,
+                    cancellation,
+                )
                 .await;
             return (outcome, analytics, None);
         }
@@ -377,7 +384,14 @@ impl ReviewHost for ReviewRuntime {
         drop(history);
         let (outcome, analytics) = if let Some(attached) = &prepared.attached {
             attached
-                .attempt(session, prepared, &self.reasons, deadline, cancellation)
+                .attempt(
+                    session,
+                    prepared,
+                    &self.reasons,
+                    self.captured_actor_history.clone(),
+                    deadline,
+                    cancellation,
+                )
                 .await
         } else {
             let authorization = ReviewAuthorization {
@@ -466,7 +480,7 @@ impl ReviewHost for ReviewRuntime {
         let error = (turn.config.guardian_circuit_break_action == CircuitBreakAction::Strict)
             .then_some(error);
         self.session
-            .interrupt_turn_with_warning(turn_id, warning, error)
+            .interrupt_turn_with_warning(turn, warning, error)
             .await;
     }
 }

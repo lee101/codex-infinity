@@ -1,9 +1,10 @@
-//! The pending approval owns the proposal during review, then returns it to
-//! the invocation for launch. Dropping either owner finishes an abandoned item.
+//! One command item moves between the invocation and pending reviews. A denied
+//! attempt supplies its result until a launched process takes over completion.
 
 use super::Session;
 use super::TurnContext;
 use crate::state::PendingApproval;
+use crate::unified_exec::ProcessIdReservation;
 use codex_protocol::approvals::NetworkPolicyRuleAction;
 use codex_protocol::items::CommandExecutionItem;
 use codex_protocol::items::CommandExecutionStatus;
@@ -21,7 +22,9 @@ use tracing::Instrument;
 
 pub(super) struct ApprovalRequestFailed;
 
-struct ProposedCommand {
+struct PendingCommand {
+    // A cancelled retry can still publish the denied attempt after dispatch drops.
+    reservation: Option<Arc<ProcessIdReservation>>,
     publication: TaskTrackerToken,
     interrupted_status: CommandExecutionStatus,
     session: Arc<Session>,
@@ -30,9 +33,9 @@ struct ProposedCommand {
     started_at_ms: i64,
 }
 
-/// The proposal belongs to one invocation across approvals and sandbox retries.
+/// One invocation owns the command across approvals and sandbox retries.
 #[derive(Default)]
-pub(crate) struct CommandApproval(Option<Box<ProposedCommand>>);
+pub(crate) struct CommandApproval(Option<Box<PendingCommand>>);
 
 impl CommandApproval {
     pub(super) async fn start(
@@ -55,6 +58,7 @@ impl CommandApproval {
             id: request.call_id.clone(),
             model_context: request.model_context.clone(),
             sandbox_type: None,
+            executor_environment_id: None,
             plugin_id: request.plugin_id.clone(),
             script_path: request.script_path.clone(),
             command: request.command.clone(),
@@ -68,12 +72,81 @@ impl CommandApproval {
             exit_code: None,
             duration: None,
         };
+        *self = Self::publish_start(
+            Arc::clone(session),
+            Arc::clone(turn),
+            item,
+            request.started_at_ms,
+            publication,
+            /*reservation*/ None,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Reuse the start from a prompt, or open the item before a possible retry.
+    pub(crate) async fn record_denial(
+        &mut self,
+        session: &Arc<Session>,
+        turn: &Arc<TurnContext>,
+        mut item: CommandExecutionItem,
+        started_at_ms: i64,
+        reservation: Arc<ProcessIdReservation>,
+    ) {
+        if let Some(command) = &mut self.0 {
+            item.plugin_id = command.item.plugin_id.take();
+            item.script_path = command.item.script_path.take();
+            command.item = item;
+            command.reservation = Some(reservation);
+            return;
+        }
+
+        // A process already ran. If Stop drops the waiter, the task finishes
+        // publishing the start and drops the returned owner, in that order.
+        let writes = &session.services.unified_exec_manager.startup_publications;
+        let publication = writes.token();
+        if writes.is_closed() {
+            return;
+        }
+        let start = Self::publish_start(
+            Arc::clone(session),
+            Arc::clone(turn),
+            item,
+            started_at_ms,
+            publication,
+            Some(reservation),
+        );
+        match tokio::spawn(start.in_current_span()).await {
+            Ok(command) => *self = command,
+            Err(err) => tracing::warn!(%err, "failed to publish sandboxed command start"),
+        }
+    }
+
+    pub(crate) fn has_denial(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|command| command.item.exit_code.is_some())
+    }
+
+    async fn publish_start(
+        session: Arc<Session>,
+        turn: Arc<TurnContext>,
+        mut item: CommandExecutionItem,
+        started_at_ms: i64,
+        publication: TaskTrackerToken,
+        reservation: Option<Arc<ProcessIdReservation>>,
+    ) -> Self {
+        // Start events carry no result. Avoid cloning potentially large output.
+        let output = item.aggregated_output.take();
+        let start = CommandExecutionItem {
+            executor_environment_id: None,
+            exit_code: None,
+            duration: None,
+            ..item.clone()
+        };
+        item.aggregated_output = output;
         let event = session
-            .prepare_item_started(
-                turn,
-                TurnItem::CommandExecution(item.clone()),
-                request.started_at_ms,
-            )
+            .prepare_item_started(&turn, TurnItem::CommandExecution(start), started_at_ms)
             .await;
         let started_at_ms = event.started_at_ms;
         // Sending to the client queue is the last step of send_event_raw. Take
@@ -84,15 +157,15 @@ impl CommandApproval {
                 msg: EventMsg::ItemStarted(event),
             })
             .await;
-        self.0 = Some(Box::new(ProposedCommand {
+        Self(Some(Box::new(PendingCommand {
+            reservation,
             publication,
             interrupted_status: CommandExecutionStatus::Declined,
-            session: Arc::clone(session),
-            turn: Arc::clone(turn),
+            session,
+            turn,
             item,
             started_at_ms,
-        }));
-        Ok(())
+        })))
     }
 
     /// Transfer the legacy begin timestamp and shutdown token to execution.
@@ -121,12 +194,27 @@ impl CommandApproval {
     }
 }
 
-impl ProposedCommand {
+impl PendingCommand {
     fn publish_completion(self, status: CommandExecutionStatus) -> JoinHandle<()> {
         tokio::spawn(self.complete(status).in_current_span())
     }
 
     async fn complete(mut self, status: CommandExecutionStatus) {
+        if self.item.exit_code.is_some() {
+            // Declining a retry cannot undo the failed attempt that already ran.
+            self.item.status = CommandExecutionStatus::Failed;
+            self.session
+                .send_event(
+                    &self.turn,
+                    self.item
+                        .as_legacy_begin_event(self.turn.sub_id.clone(), self.started_at_ms),
+                )
+                .await;
+            self.session
+                .emit_turn_item_completed(&self.turn, TurnItem::CommandExecution(self.item))
+                .await;
+            return;
+        }
         self.item.status = status;
         let event = self
             .session

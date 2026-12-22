@@ -41,6 +41,29 @@ use crate::responses_metadata::subagent_metadata_kind;
 use crate::thread_manager;
 use crate::unified_exec;
 
+/// Supply the typed approval request for a mocked Guardian reviewer turn.
+pub fn set_pending_guardian_review(
+    thread: &crate::CodexThread,
+    context: codex_guardian_context::ComposedContext,
+    optional: crate::guardian_review::OptionalReviewInputs,
+) {
+    thread
+        .thread_extension_data()
+        .insert(crate::guardian::PendingReviewContext {
+            context,
+            optional,
+            elastic: None,
+        });
+}
+
+/// Read the admission result after a mocked Guardian turn.
+pub fn take_guardian_input_count(thread: &crate::CodexThread) -> Option<usize> {
+    thread
+        .thread_extension_data()
+        .remove::<crate::guardian::AdmittedReviewInputs>()
+        .map(|accepted| accepted.0)
+}
+
 /// Supply fixed model metadata to tests without implementing a provider.
 pub fn fixed_model_catalog(
     manager: SharedModelsManager,
@@ -119,14 +142,7 @@ pub async fn observe_turn_timing(
     impl Fn(std::time::Instant, std::time::Instant) -> Option<[std::time::Duration; 5]> + use<>,
 > {
     let active = thread.session.active_turn.lock().await;
-    let timing = Arc::clone(
-        &active
-            .as_ref()?
-            .task
-            .as_ref()?
-            .turn_context
-            .turn_timing_state,
-    );
+    let timing = Arc::clone(&active.as_ref()?.task()?.turn_context.turn_timing_state);
     Some(move |start, end| {
         timing.snapshot_path(end).map(|path| {
             let totals = path.durations(start, end);

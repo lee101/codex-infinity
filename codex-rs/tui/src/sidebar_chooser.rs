@@ -1,5 +1,6 @@
 //! The sidebar chooser belongs to its parent conversation and can remain open without taking input.
 
+pub(crate) use self::file_list::Directory;
 use crate::app_server_session::SideChat;
 use crate::footer_hint::Hint;
 use crate::footer_hint::HintFocus;
@@ -11,7 +12,6 @@ use crate::line_truncation::filename_label;
 use crate::line_truncation::middle_label;
 use crate::line_truncation::truncate_line_with_ellipsis_if_overflow;
 use crate::live_wrap::take_prefix_by_width;
-use crate::markdown_render::FileLink;
 use crate::sidebar_tab_strip::SidebarTab;
 use crate::sidebar_tab_strip::TabState;
 use crate::sidebar_tab_strip::TabStrip;
@@ -32,6 +32,8 @@ use ratatui::widgets::Clear;
 use ratatui::widgets::Widget;
 use std::collections::HashMap;
 use std::ops::Range;
+
+mod file_list;
 
 const WIDE_WIDTH: u16 = 58;
 const FIRST_CHOICE_ROW: usize = 4;
@@ -126,7 +128,7 @@ pub(crate) fn footer(
         && (new_chat == NewChatState::Available
             || selected_file.is_some()
             || tabs.agent(choice).is_some())
-        && (selected_file.is_none() || tabs.file_preview_unavailable.is_none());
+        && tabs.preview_unavailable(choice).is_none();
     let hints = [
         button(
             hint(ListAction::Accept),
@@ -209,6 +211,21 @@ pub(crate) struct AgentRow {
     pub(crate) selectable: bool,
 }
 
+/// Keep unowned edit names distinct from links, including during selection and deduplication.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum FileRow {
+    Link(String),
+    Unowned(String),
+}
+
+impl FileRow {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Link(path) | Self::Unowned(path) => path,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ChatTabs<'a> {
     pub(crate) label_style: ThreadLabelStyle,
@@ -221,7 +238,7 @@ pub(crate) struct ChatTabs<'a> {
     pub(crate) agent_title: Option<&'a str>,
     pub(crate) latest_prompts: &'a HashMap<ThreadId, String>,
     pub(crate) selected: Option<SidebarTab>,
-    pub(crate) files: &'a [FileLink],
+    pub(crate) files: &'a [FileRow],
     pub(crate) files_loading: bool,
     pub(crate) files_cwd: Option<&'a PathUri>,
     pub(crate) file_preview_unavailable: Option<&'static str>,
@@ -270,8 +287,15 @@ impl<'a> ChatTabs<'a> {
             .filter(|&i| i < self.files.len())
     }
 
-    pub(crate) fn file(self, index: usize) -> Option<&'a FileLink> {
+    pub(crate) fn file(self, index: usize) -> Option<&'a FileRow> {
         self.files.get(self.file_offset(index)?)
+    }
+
+    pub(crate) fn preview_unavailable(self, index: usize) -> Option<&'static str> {
+        match self.file(index)? {
+            FileRow::Link(_) => self.file_preview_unavailable,
+            FileRow::Unowned(_) => Some("Unknown computer"),
+        }
     }
 
     pub(crate) fn retry_row(self, index: usize) -> bool {
@@ -359,6 +383,7 @@ pub(crate) struct ChooserScroll {
     pub(crate) wheel_scrolled: bool,
 }
 
+#[derive(Default)]
 struct ChoiceRows {
     wide: bool,
     height: usize,
@@ -458,10 +483,13 @@ pub(crate) fn wheel_scroll(
     choice: usize,
     delta: isize,
 ) -> ChooserScroll {
-    let rows = ChoiceRows::new(area, tabs);
+    scroll_by(&ChoiceRows::new(area, tabs), tabs.scroll, choice, delta)
+}
+
+fn scroll_by(rows: &ChoiceRows, from: ChooserScroll, choice: usize, delta: isize) -> ChooserScroll {
     ChooserScroll {
         top: rows
-            .top(tabs.scroll, choice)
+            .top(from, choice)
             .saturating_add_signed(delta)
             .min(rows.max_top()),
         wheel_scrolled: true,
@@ -475,11 +503,22 @@ pub(crate) fn navigate(
     action: ListAction,
 ) -> (usize, ChooserScroll) {
     let rows = ChoiceRows::new(area, tabs);
-    let top = rows.top(tabs.scroll, choice);
+    let selectable = |index: &usize| !tabs.agent_is_disabled(*index);
+    navigate_rows(&rows, tabs.scroll, choice, action, selectable)
+}
+
+fn navigate_rows(
+    rows: &ChoiceRows,
+    scroll: ChooserScroll,
+    choice: usize,
+    action: ListAction,
+    selectable: impl Fn(&usize) -> bool + Copy,
+) -> (usize, ChooserScroll) {
+    let top = rows.top(scroll, choice);
     let last = rows.choices.len() - 1;
     let selected = &rows.choices[choice];
     let height = rows.height.max(1);
-    let visible = rows.visible_choices(tabs.scroll, choice);
+    let visible = rows.visible_choices(scroll, choice);
     let choice = match action {
         ListAction::JumpTop => return (0, ChooserScroll::default()),
         ListAction::JumpBottom => last,
@@ -505,9 +544,8 @@ pub(crate) fn navigate(
             .partition_point(|lines| lines.start <= selected.start + height)
             .saturating_sub(1)
             .max((choice + 1).min(last)),
-        _ => return (choice, tabs.scroll),
+        _ => return (choice, scroll),
     };
-    let selectable = |index: &usize| !tabs.agent_is_disabled(*index);
     let choice = match action {
         ListAction::MoveDown | ListAction::PageDown => (choice..=last)
             .find(selectable)
@@ -557,7 +595,7 @@ pub(crate) fn row_targets(
             (first < last
                 && !tabs.agent_is_disabled(index)
                 && match tabs.file(index) {
-                    Some(_) => tabs.file_preview_unavailable.is_none(),
+                    Some(_) => tabs.preview_unavailable(index).is_none(),
                     None => new_chat == NewChatState::Available || tabs.agent(index).is_some(),
                 })
             .then(|| Rect {
@@ -738,14 +776,10 @@ pub(crate) fn paint(
     }
     let secondary = crate::style::secondary_text_style();
     let row_style = |index| {
-        if index == choice {
-            ('›', style, style.not_bold())
-        } else if sidebar_style.hovered_choice == Some(index) {
-            let hover = crate::style::hover_style(crate::style::quiet_workspace_style());
-            (' ', hover, hover.not_bold())
-        } else {
-            (' ', Default::default(), secondary)
-        }
+        file_list::row_style(
+            (index == choice).then_some(style),
+            sidebar_style.hovered_choice == Some(index),
+        )
     };
     {
         let y = FIRST_CHOICE_ROW;
@@ -788,7 +822,7 @@ pub(crate) fn paint(
         let group = if tabs
             .files
             .iter()
-            .all(|entry| crate::markdown_render::is_markdown_file(&entry.path))
+            .all(|entry| crate::markdown_render::is_markdown_file(entry.as_str()))
         {
             "Markdown files"
         } else {
@@ -839,21 +873,26 @@ pub(crate) fn paint(
             );
             continue;
         }
-        if let Some(link) = tabs.file(index) {
+        if let Some(file) = tabs.file(index) {
             let y = lines.start;
             let relative = tabs.files_cwd.and_then(|cwd| {
-                LegacyAppPathString::from_string(&link.path)
+                let FileRow::Link(path) = file else {
+                    return None;
+                };
+                LegacyAppPathString::from_string(path)
                     .to_inferred_path_uri()?
                     .relative_path_from(cwd)
             });
-            let path = relative.as_deref().unwrap_or(&link.path);
+            let path = relative.as_deref().unwrap_or(file.as_str());
             let (directory, name) = path
                 .rsplit_once(['/', '\\'])
                 .unwrap_or(("Project root", path));
-            let directory = tabs.file_preview_unavailable.unwrap_or(directory);
+            let unavailable = tabs.preview_unavailable(index);
+            let directory = unavailable.unwrap_or(directory);
             let width = width.saturating_sub(4);
             if rows.wide {
-                let name = filename_label(name, width.saturating_sub(5));
+                let reserved = unavailable.map_or(3, crate::width::display_width);
+                let name = filename_label(name, width.saturating_sub(reserved + 2));
                 let directory_width = width.saturating_sub(crate::width::display_width(&name) + 2);
                 let directory = middle_label(directory, directory_width);
                 paint(
@@ -865,8 +904,7 @@ pub(crate) fn paint(
                     .style(fill),
                 );
             } else {
-                let name = filename_label(name, width);
-                paint(y, Line::from(format!("{marker} · {name}")).style(fill));
+                paint(y, file_list::row((marker, fill), "·", name, width));
                 if y + 1 < lines.end {
                     let directory = middle_label(directory, width);
                     paint(

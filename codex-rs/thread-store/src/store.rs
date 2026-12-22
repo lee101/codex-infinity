@@ -1,4 +1,5 @@
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::realtime::RealtimeItem;
@@ -158,6 +159,9 @@ pub enum PersistContext {
     /// Accepted user input is being recorded before an active turn's next sampling request.
     /// This does not apply to tool outputs, cancellation, or task cleanup.
     SteeredUserInput,
+    /// A private reviewer has appended its terminal event. An ordered writer may accept
+    /// the checkpoint before the action runs and finish it before its next flush or shutdown.
+    PrivateGuardianCompletion,
 }
 
 impl PersistContext {
@@ -166,7 +170,10 @@ impl PersistContext {
     pub fn allows_background_persistence(self) -> bool {
         match self {
             Self::ThreadPreparation | Self::Standard => false,
-            Self::SubagentSpawn | Self::TurnStart | Self::SteeredUserInput => true,
+            Self::SubagentSpawn
+            | Self::TurnStart
+            | Self::SteeredUserInput
+            | Self::PrivateGuardianCompletion => true,
         }
     }
 }
@@ -206,6 +213,15 @@ pub trait ThreadStore: Any + Send + Sync {
 
     /// Creates a new live thread.
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()>;
+
+    /// Stores that write an initial history header can reuse the live thread's Git snapshot.
+    fn create_thread_with_git_info(
+        &self,
+        params: CreateThreadParams,
+        _git_info: Option<GitInfo>,
+    ) -> ThreadStoreFuture<'_, ()> {
+        self.create_thread(params)
+    }
 
     /// Creates a thread using implementation-owned state prepared before Core startup.
     ///
@@ -452,6 +468,23 @@ pub trait ThreadStore: Any + Send + Sync {
             Err(ThreadStoreError::Unsupported {
                 operation: "load_latest_model_context",
             })
+        })
+    }
+
+    /// Loads records needed to recover the parent's latest settings and runtime version when
+    /// forking at an earlier turn. The result may omit model history and must not be replayed.
+    fn load_latest_fork_settings(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreFuture<'_, Vec<RolloutItem>> {
+        Box::pin(async move {
+            Ok(self
+                .load_latest_model_context(LoadThreadHistoryParams {
+                    thread_id,
+                    include_archived: true,
+                })
+                .await?
+                .items)
         })
     }
 

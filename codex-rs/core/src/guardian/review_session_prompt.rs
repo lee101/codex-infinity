@@ -12,16 +12,23 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelOrigin;
 use codex_tools::normalize_output_image_detail;
 use std::borrow::Cow;
+use std::sync::Arc;
 use tracing::warn;
 
+use super::super::ApprovalRequestReasons;
+use super::super::GuardianApprovalRequest;
+use super::super::GuardianReviewContext;
+use super::super::prompt::CollectedGuardianPrompt;
 use super::super::prompt::GuardianPromptMode;
 use super::super::prompt::GuardianTranscriptHistory;
 use super::super::prompt::collect_guardian_prompt_items_with_parent_turn;
 use super::GuardianReviewSession;
 use super::GuardianReviewSessionParams;
+use crate::config::Config;
 use crate::context_manager::ContextManager;
 use crate::image_preparation::ImagePreparationMode;
 use crate::image_preparation::resize_image;
+use crate::session::session::Session;
 
 pub(super) async fn build_guardian_prompt_items(
     params: &GuardianReviewSessionParams,
@@ -32,32 +39,70 @@ pub(super) async fn build_guardian_prompt_items(
     mode: GuardianPromptMode,
     reviewed_node_repl_evidence_sequence: u64,
 ) -> anyhow::Result<GuardianPromptItems> {
-    let selected_tool_names = params
-        .spawn_config
+    let collected = collect_prompt(
+        &params.parent_session,
+        &params.parent_context,
+        &params.reasons,
+        &params.request,
+        &params.spawn_config,
+        history,
+        reviewed_node_repl_evidence_sequence,
+    )
+    .await?;
+    compose_prompt(
+        &params.spawn_config,
+        &reviewer.session,
+        model_info,
+        reviewer_history,
+        Cow::Owned(collected),
+        mode,
+    )
+    .await
+}
+
+pub(in crate::guardian) async fn collect_prompt(
+    parent: &Session,
+    context: &GuardianReviewContext,
+    reasons: &ApprovalRequestReasons,
+    request: &GuardianApprovalRequest,
+    config: &Config,
+    history: GuardianTranscriptHistory<'_>,
+    reviewed_sequence: u64,
+) -> anyhow::Result<CollectedGuardianPrompt> {
+    let selected_tool_names = config
         .guardian_sync_elastic_budget
         .as_ref()
         .map_or(&[][..], ElasticBudgetConfig::selected_exec_tools);
     let select_exec_output = |output: &ResponseItem| {
-        params
-            .parent_session
+        parent
             .services
             .executed_tool_calls
             .exec_output_matches(output, selected_tool_names)
     };
     let mut collected = collect_guardian_prompt_items_with_parent_turn(
-        params.parent_session.as_ref(),
+        parent,
         history,
-        Some(&params.parent_context),
-        params.reasons.clone(),
-        params.request.clone(),
+        Some(context),
+        reasons.clone(),
+        request.clone(),
         (!selected_tool_names.is_empty()).then_some(&select_exec_output),
-        reviewed_node_repl_evidence_sequence,
+        reviewed_sequence,
     )
     .await?;
-    collected.profile.transcript_format = params.spawn_config.guardian_transcript_mode;
+    collected.profile.transcript_format = config.guardian_transcript_mode;
+    Ok(collected)
+}
+
+pub(in crate::guardian) async fn compose_prompt(
+    config: &Config,
+    reviewer: &Session,
+    model_info: &CatalogModel,
+    reviewer_history: &ContextManager,
+    collected: Cow<'_, CollectedGuardianPrompt>,
+    mode: GuardianPromptMode,
+) -> anyhow::Result<GuardianPromptItems> {
     let context_window = model_info.resolved_context_window().map(|supported| {
-        params
-            .spawn_config
+        config
             .model_context_window
             .unwrap_or(supported)
             .min(supported)
@@ -66,13 +111,13 @@ pub(super) async fn build_guardian_prompt_items(
     });
     let context_window =
         context_window.filter(|limit| *limit > 0 && model_info.origin != ModelOrigin::Synthetic);
-    let image_mode = ImagePreparationMode::for_model(&params.spawn_config.features, model_info);
+    let image_mode = ImagePreparationMode::for_model(&config.features, model_info);
     let history_tokens = if context_window.is_some() && collected.sections.has_images() {
-        let base_instructions = reviewer.session.get_base_instructions().await;
+        let base_instructions = reviewer.get_base_instructions().await;
         reviewer_history
             .estimate_token_count_with_base_instructions(&base_instructions)
             .unwrap_or(i64::MAX)
-            .max(reviewer.session.get_total_token_usage().await)
+            .max(reviewer.get_total_token_usage().await)
     } else {
         i64::MAX
     };
@@ -80,15 +125,30 @@ pub(super) async fn build_guardian_prompt_items(
         model_info,
         mode: image_mode,
     };
+    let history_version = collected.history_version;
+    let sequence = collected.node_repl_evidence_sequence;
+    let (sections, profile, session_id) = match collected {
+        Cow::Owned(CollectedGuardianPrompt {
+            sections,
+            ref profile,
+            ref session_id,
+            ..
+        }) => (Cow::Owned(sections), profile, session_id),
+        Cow::Borrowed(prompt) => (
+            Cow::Borrowed(&prompt.sections),
+            &prompt.profile,
+            &prompt.session_id,
+        ),
+    };
     codex_guardian_reviewer::compose_guardian_prompt_with_preparation(
-        collected.sections,
-        &collected.profile,
+        sections,
+        profile,
         mode,
-        collected.history_version,
-        &collected.session_id,
-        collected.node_repl_evidence_sequence,
+        history_version,
+        session_id,
+        sequence,
         codex_guardian_context::SyncPreparation {
-            elastic: params.spawn_config.guardian_sync_elastic_budget.as_ref(),
+            elastic: config.guardian_sync_elastic_budget.as_ref(),
             reviewer_history: reviewer_history.annotated_items(),
             context_window,
             history_tokens,
@@ -120,7 +180,7 @@ impl codex_guardian_context::SyncImagePreparer for ReviewImagePreparer<'_> {
             ImageReference::Inline { image_url } => {
                 match resize_image(image_url, detail, self.mode) {
                     Ok(Some(prepared)) => Some(Cow::Owned(ImageReference::Inline {
-                        image_url: prepared.into_data_url(),
+                        image_url: Arc::from(prepared.into_data_url()),
                     })),
                     Ok(None) => Some(Cow::Borrowed(image)),
                     Err(error) => {

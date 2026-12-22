@@ -2,6 +2,7 @@
 //! Connection-wide lifecycle and account events may only update the displayed conversation's UI.
 
 use super::App;
+use super::agents_overview_pins::OverviewPins;
 use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
 use crate::app_server_session::AppServerSession;
@@ -14,8 +15,23 @@ use codex_app_server_protocol::ThreadItemPayload;
 
 impl App {
     pub(super) fn disconnect_backend(&mut self, owner: BackendId) {
+        self.cloud_account_access_lost(owner);
         self.backend_registry.disconnect(owner);
+        self.pending_toggles
+            .retain(|(backend, _), _| *backend != owner);
+        self.agents_overview
+            .pending_pin_change
+            .take_if(|(_, id)| *id == owner);
         self.invalidate_side_subscriptions(owner);
+        for pane in self.threads.sidebars.values_mut() {
+            for doc in pane
+                .documents
+                .values_mut()
+                .filter(|doc| doc.backend == owner)
+            {
+                doc.path_actions.set_local_file(/*file*/ None);
+            }
+        }
         let selected = self.thread_views.current_key();
         for (key, view) in self.thread_views.iter_mut() {
             if key != selected && key.is_some_and(|key| key.backend_id == owner) {
@@ -28,7 +44,7 @@ impl App {
         // Owned side channels survive navigation, even if the editor was dropped.
         for (id, channel) in &mut self.threads.thread_event_channels {
             if channel.backend_id == Some(owner) && self.threads.side_threads.contains_key(id) {
-                channel.history_may_be_incomplete = true;
+                channel.mark_history_gap();
                 self.thread_views
                     .retire_passive_subscription(owner.thread(*id));
             }
@@ -110,14 +126,8 @@ impl App {
                 AppServerEvent::ServerNotification(notification) => Some(notification.as_ref()),
                 _ => None,
             };
-            if let Some(ServerNotification::ServerRequestResolved(resolved)) = notification
-                && let Some(task) = self
-                    .threads
-                    .dynamic_tool_tasks
-                    .remove(&(event.backend_id, resolved.request_id.clone()))
-                && let Some(job) = task.task
-            {
-                job.abort();
+            if let Some(notification) = notification {
+                self.cancel_stale_tools(event.backend_id, notification);
             }
             let lifecycle_changed = matches!(
                 notification,
@@ -143,7 +153,7 @@ impl App {
                 self.cancel_agents_overview_refresh(event.backend_id);
                 self.reset_agents_overview_discovery(event.backend_id);
             }
-            let mut startup_restored = false;
+            let mut refresh_overview = false;
             if let Some(notification) = notification
                 && let ServerNotificationThreadTarget::Thread(thread_id) =
                     server_notification_thread_target(notification)
@@ -196,6 +206,10 @@ impl App {
                     notification,
                 )
                 .await;
+                let establishes = super::agents_overview_threads::establishes_task(notification);
+                if establishes {
+                    self.backend_registry.observe(event.backend_id, thread_id);
+                }
                 if self.backend_registry.owner(thread_id) == Some(event.backend_id) {
                     if let ServerNotification::ItemCompleted(item) = notification
                         && let ThreadItemPayload::UserMessage {
@@ -207,14 +221,17 @@ impl App {
                         input.reconcile_confirmed_messages(std::slice::from_ref(client_id));
                     }
                     if lifecycle_changed
+                        || establishes
                         || self.threads.overview.is_unused_startup(thread_id)
                         || matches!(
                             notification,
                             ServerNotification::ThreadStatusChanged(_)
+                                | ServerNotification::ThreadSectionChanged(_)
+                                | ServerNotification::ThreadNameUpdated(_)
                                 | ServerNotification::ThreadReadStateChanged(_)
                         )
                     {
-                        startup_restored = self.track_agents_overview_notification(notification);
+                        refresh_overview = self.track_agents_overview_notification(notification);
                         self.repaint_agents_overview();
                     }
                     if let ServerNotification::ThreadStatusChanged(status) = notification {
@@ -227,11 +244,32 @@ impl App {
                     self.invalidate_search_starts(Some(event.backend_id));
                     self.update_retained_blank_settings(key, settings).await;
                 }
-                if self.voice_owner_thread_id() == Some(thread_id) {
+                if self
+                    .background_voice
+                    .as_ref()
+                    .and_then(|owner| owner.thread_id())
+                    == Some(thread_id)
+                    && self
+                        .backend_registry
+                        .owner(thread_id)
+                        .is_none_or(|owner| owner == event.backend_id)
+                {
                     self.deliver_background_voice_notification(thread_id, notification);
+                } else if matches!(
+                    notification,
+                    ServerNotification::ThreadRealtimeTranscriptDone(_)
+                ) && self.backend_registry.owner(thread_id) == Some(event.backend_id)
+                    && self
+                        .threads
+                        .pending_realtime_transcript_replay
+                        .contains_key(&thread_id)
+                {
+                    // A final caption queued before unsubscribe can outlive the call.
+                    self.threads
+                        .retain_inactive_realtime_transcript(thread_id, notification);
                 }
             }
-            if lifecycle_changed || startup_restored {
+            if lifecycle_changed || refresh_overview {
                 self.refresh_changed_agents_overview_threads(app_server);
             } else if inventory_invalidated
                 && self.overview_selected_index().is_some()
@@ -306,6 +344,10 @@ impl App {
             && !overview.refresh_recent_backends.contains(&owner)
             && overview.initialized.contains(&owner)
             && attached
+            && !overview
+                .pins_by_backend
+                .get(&owner)
+                .is_some_and(OverviewPins::pin_check_due)
         {
             return;
         }

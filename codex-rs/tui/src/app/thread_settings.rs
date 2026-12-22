@@ -261,8 +261,16 @@ impl App {
         {
             return false;
         }
+        let track = thread_id == self.active_thread_id()
+            && thread_id == self.chat_widget.thread_id()
+            && self.selected_backend_id() == app_server.backend_id()
+            && self.chat_widget.model_welcome.is_some();
+        let sent = track.then(|| Box::new(params.clone()));
         match app_server.thread_settings_update(params).await {
             Ok(settings_updated) => {
+                if settings_updated && let Some(sent) = sent {
+                    self.track_welcome_write(sent);
+                }
                 if settings_updated
                     && changes_permissions
                     && let Some(thread_id) = thread_id
@@ -317,6 +325,12 @@ pub(super) fn apply_thread_settings_to_session(
             crate::session_state::default_environment_cwd(environments);
     }
     session.set_cwd_retargeting_implicit_runtime_workspace_root(cwd.clone());
+    if let Some(envs) = settings.environments.as_deref()
+        && !matches!(envs, [env] if env.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID)
+        && let Some(confirmed) = &session.confirmed_permissions
+    {
+        session.runtime_workspace_roots.clone_from(&confirmed.roots);
+    }
     let mut collaboration_mode = settings.collaboration_mode.clone();
     collaboration_mode
         .settings

@@ -39,6 +39,12 @@ pub(crate) struct AsyncCompactionState {
     shutdown_cancellation: CancellationToken,
 }
 
+impl AsyncCompactionState {
+    pub(super) fn is_pending(&self) -> bool {
+        self.result.is_some()
+    }
+}
+
 pub(super) fn enabled(sess: &Session, turn_context: &TurnContext) -> bool {
     let features = &turn_context.config.features;
     features.enabled(Feature::AsyncCompaction)
@@ -96,7 +102,7 @@ pub(super) async fn maybe_start(
         };
         // Stop blocks new launches; already-running compaction remains session-owned.
         if turn_cancellation.is_cancelled()
-            || state.shutting_down
+            || sess.shutting_down.is_cancelled()
             || state.async_compaction.last_attempt.as_ref() == Some(&attempt)
             || state.history.annotated_items().is_empty()
             || sess.services.model_client.auth_owner() != auth_owner

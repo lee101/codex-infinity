@@ -73,9 +73,12 @@ pub(crate) fn start_voice_attempt_for_test(
 }
 
 pub(crate) fn activate_voice_for_thread(chat: &mut ChatWidget, thread_id: ThreadId) {
+    let active_since = chat.app_event_tx.system_sleep.begin_active_session();
     chat.thread_id = Some(thread_id);
     chat.realtime_conversation.phase = RealtimeConversationPhase::Active;
+    chat.realtime_conversation.is_cloud_call = chat.pending_cloud_turn_settings.is_some();
     chat.realtime_conversation.thread_id = Some(thread_id);
+    chat.realtime_conversation.active_since = Some(active_since);
     chat.realtime_conversation.backend_started = true;
     chat.realtime_conversation.latest_input_was_voice = true;
 }
@@ -93,6 +96,7 @@ fn user_item(text: &str) -> ThreadItemPayload {
 
 fn agent_item(item_id: &str, text: &str, phase: Option<MessagePhase>) -> ThreadItemPayload {
     ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: item_id.to_string(),
         text: text.to_string(),
@@ -100,6 +104,7 @@ fn agent_item(item_id: &str, text: &str, phase: Option<MessagePhase>) -> ThreadI
         questions: None,
         memory_citation: None,
         delivery: None,
+        intelligent_ui: None,
     }
 }
 

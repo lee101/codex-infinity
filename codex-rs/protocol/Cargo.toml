@@ -23,6 +23,7 @@ codex-network-policy-types = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-cached-str = { workspace = true }
 codex-utils-image = { workspace = true }
+codex-utils-json-equality = { workspace = true }
 codex-utils-model-facing-id = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 codex-utils-redacted-string = { workspace = true }
@@ -38,7 +39,7 @@ icu_provider = { workspace = true, features = ["sync"] }
 quick-xml = { workspace = true, features = ["serialize"] }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_with = { workspace = true, features = ["macros", "base64"] }
 strum = { workspace = true }
 strum_macros = { workspace = true }
@@ -55,7 +56,6 @@ uuid = { workspace = true, features = ["serde", "v7", "v4"] }
 wildmatch = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = { workspace = true }
 seccompiler = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

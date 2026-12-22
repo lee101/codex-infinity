@@ -165,6 +165,7 @@ fn joins_respect_actual_turns_and_intervening_items() {
         expected[0].transcript_lines(/*width*/ 80),
     );
     turns[0].items[1] = ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "message".to_string(),
         text: "Visible boundary".to_string(),
@@ -172,6 +173,7 @@ fn joins_respect_actual_turns_and_intervening_items() {
         memory_citation: None,
         delivery: None,
         questions: None,
+        intelligent_ui: None,
     });
     assert!(join_computer_groups(&older[0], &newer[0], &turns).is_none());
 }

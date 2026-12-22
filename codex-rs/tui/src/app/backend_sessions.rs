@@ -1,27 +1,75 @@
 //! Owns backend sessions independently of the displayed conversation's UI state.
 //! Polling is fair and cancellation-safe; closing one stream never closes another.
 
+use super::reconnect::Reconnected;
 use super::resume_preparation::BackendSettings;
 use crate::AppServerTarget;
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::AppServerSessionEvent;
 use crate::backend_id::BackendId;
 use crate::legacy_core::config::Config;
-use crate::local_settings::LocalSettings;
+use crate::reactive::Task;
+use codex_app_server_client::AppServerClient;
 use codex_app_server_client::AppServerEvent;
+use codex_app_server_client::AppServerRequestHandle;
+use codex_app_server_client::CloudRequestHandle;
 use codex_app_server_protocol::ServerNotification;
+use color_eyre::Result;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::task::Poll;
+use tokio_util::task::AbortOnDropHandle;
 
-type BackendSettingsById = HashMap<BackendId, BackendSettings>;
+/// A successful lookup carries the same configuration used to check Cloud policy.
+type DiscoveredCloud = Box<(AppServerClient, Config)>;
+type CloudDiscovery = futures::future::BoxFuture<'static, Option<DiscoveredCloud>>;
 
-/// The initial conventional session and any additional sessions registered at launch.
+/// Retain the candidate and its credential check across input events.
+pub(super) async fn next_discovered_cloud(
+    loading: &mut Option<Task<Option<DiscoveredCloud>>>,
+    candidate: &mut Option<DiscoveredCloud>,
+    login: &mut Option<Task<bool>>,
+    check: fn(CloudRequestHandle) -> Task<bool>,
+) -> Option<(DiscoveredCloud, bool)> {
+    if candidate.is_none() {
+        *candidate = Task::take(loading).await?;
+    }
+    let (client, _) = candidate.as_deref()?;
+    let valid = if let AppServerRequestHandle::Cloud(handle) = client.request_handle() {
+        confirm_cloud_login(login, || check(handle.clone())).await
+            && handle.model_catalog_is_current()
+    } else {
+        false
+    };
+    Some((candidate.take()?, valid))
+}
+
+/// Only trust a successful check delivered while this select arm is active.
+pub(super) async fn confirm_cloud_login(
+    pending: &mut Option<Task<bool>>,
+    start: impl FnOnce() -> Task<bool>,
+) -> bool {
+    use futures::FutureExt;
+    // Keep in-flight reads across keys, but discard a success buffered during a modal.
+    if let Some(Some(false)) = Task::take(pending).now_or_never() {
+        return false;
+    }
+    if pending.is_none() {
+        // Let queued input win before starting another credential read.
+        tokio::task::yield_now().await;
+        *pending = Some(start());
+    }
+    Task::take(pending).await == Some(true)
+}
+
+/// Initial sessions can be used immediately. Optional Cloud discovery is polled alongside input.
 pub(crate) struct InitialBackendSessions {
-    initial: AppServerSession,
-    others: Vec<AppServerSession>,
-    settings: BackendSettingsById,
+    pub(super) initial: AppServerSession,
+    pub(super) others: Vec<AppServerSession>,
+    // Daemon recovery revokes the old Cloud permit, so discovery must be repeatable.
+    pub(crate) discover_cloud: Option<Box<dyn FnMut() -> CloudDiscovery>>,
+    pub(super) check_cloud_login: fn(CloudRequestHandle) -> Task<bool>,
 }
 
 impl InitialBackendSessions {
@@ -29,33 +77,11 @@ impl InitialBackendSessions {
         Self {
             initial,
             others: Vec::new(),
-            settings: HashMap::new(),
-        }
-    }
-
-    pub(crate) fn register(
-        &mut self,
-        connection: AppServerSession,
-        target: AppServerTarget,
-        config: Config,
-        local_settings: LocalSettings,
-    ) {
-        self.settings.insert(
-            connection.backend_id(),
-            BackendSettings {
-                target,
-                config,
-                local_settings,
-                runtime: Default::default(),
+            discover_cloud: None,
+            check_cloud_login: |handle| {
+                Task::spawn(async move { handle.preview_login_is_current().await })
             },
-        );
-        self.others.push(connection);
-    }
-
-    pub(super) fn into_parts(
-        self,
-    ) -> (AppServerSession, Vec<AppServerSession>, BackendSettingsById) {
-        (self.initial, self.others, self.settings)
+        }
     }
 }
 
@@ -72,9 +98,16 @@ struct SessionEntry {
 #[derive(Clone, Copy)]
 pub(super) struct SessionSlot(usize);
 
+pub(super) enum BackendUpdate {
+    Event(BackendId, Option<AppServerSessionEvent>),
+    Reconnected(BackendId, Result<Box<Reconnected>>),
+}
+
 pub(super) struct BackendSessions {
     entries: Vec<SessionEntry>,
     pub(super) settings: HashMap<BackendId, BackendSettings>,
+    pub(super) background_reconnects: HashMap<BackendId, AbortOnDropHandle<Result<Reconnected>>>,
+    pub(super) rediscover_cloud: bool,
     next_source: usize,
 }
 
@@ -91,6 +124,8 @@ impl BackendSessions {
         let mut sessions = Self {
             entries: Vec::new(),
             settings: HashMap::new(),
+            background_reconnects: HashMap::new(),
+            rediscover_cloud: true,
             next_source: 0,
         };
         sessions.insert(session);
@@ -130,10 +165,10 @@ impl BackendSessions {
         slot
     }
 
-    pub(super) fn picker_views(&self, displayed_owner: BackendId) -> Vec<AppServerSession> {
+    pub(super) fn picker_views(&self) -> Vec<AppServerSession> {
         self.entries
             .iter()
-            .filter(|entry| entry.listening || entry.session.backend_id() == displayed_owner)
+            .filter(|entry| entry.listening)
             .map(|entry| entry.session.request_view())
             .collect()
     }
@@ -201,6 +236,13 @@ impl BackendSessions {
         &mut self.entries[slot.0].session
     }
 
+    pub(super) fn local_slot(&self) -> Option<SessionSlot> {
+        self.entries
+            .iter()
+            .position(|entry| entry.listening && !entry.session.uses_remote_workspace())
+            .map(SessionSlot)
+    }
+
     pub(super) fn listening_slot(&self, owner: BackendId) -> Option<SessionSlot> {
         self.slot(owner)
             .filter(|slot| self.entries[slot.0].listening)
@@ -208,6 +250,17 @@ impl BackendSessions {
 
     pub(super) fn is_listening(&self, owner: BackendId) -> bool {
         self.listening_slot(owner).is_some()
+    }
+
+    pub(super) fn accepts_requests(&self, slot: SessionSlot) -> bool {
+        let entry = &self.entries[slot.0];
+        // Selection can arrive before the event loop polls the disconnect.
+        entry.listening
+            && !matches!(entry.session.request_handle(), AppServerRequestHandle::Remote(handle) if handle.is_closed())
+    }
+
+    pub(super) fn stop_events(&mut self, slot: SessionSlot) {
+        self.entries[slot.0].listening = false;
     }
 
     pub(super) fn replay_ready_side_startup(&mut self, app: &super::App) {
@@ -233,6 +286,8 @@ impl BackendSessions {
             .iter_mut()
             .find(|entry| entry.session.backend_id() == owner)
         {
+            // Both foreground and background daemon recovery revoke the old Cloud permit.
+            self.rediscover_cloud |= entry.session.network_policy.is_some();
             entry.listening = true;
             entry.pending_events.clear();
             entry.side_startup.clear();
@@ -293,6 +348,27 @@ impl BackendSessions {
                 return Poll::Ready((owner, event));
             }
             Poll::Pending
+        })
+        .await
+    }
+
+    pub(super) async fn next_update(
+        &mut self,
+        request_owner: BackendId,
+        paused_backend: Option<BackendId>,
+    ) -> BackendUpdate {
+        // Attempts live in the backend collection, so losing a select race only drops this poll.
+        std::future::poll_fn(|cx| {
+            for (&owner, future) in &mut self.background_reconnects {
+                if let Poll::Ready(result) = std::pin::Pin::new(future).poll(cx) {
+                    let result = result.unwrap_or_else(|error| Err(error.into()));
+                    self.background_reconnects.remove(&owner);
+                    return Poll::Ready(BackendUpdate::Reconnected(owner, result.map(Box::new)));
+                }
+            }
+            std::pin::pin!(self.next_event(request_owner, paused_backend))
+                .poll(cx)
+                .map(|(owner, event)| BackendUpdate::Event(owner, event))
         })
         .await
     }

@@ -2,9 +2,12 @@
 
 use super::sidebar::PaneFocus;
 use super::sidebar::SidebarContent;
-use super::sidebar_close::Action::CloseTab;
+use super::sidebar_document::FileAction;
 use super::*;
+use crate::activation_key_guard::ActivationKeyGuard;
 use crate::activation_key_guard::ActivationKeySuppression;
+use crate::keymap::KeymapContext;
+use crate::keymap::ListAction;
 use crate::sidebar_chooser::Discovery;
 use crate::sidebar_tab_strip::SidebarTab;
 use crate::transcript_view::TranscriptView;
@@ -155,6 +158,7 @@ impl App {
             self.zoomed_thread = None;
             self.sidebar_mut()
                 .show(SidebarContent::Document(id), PaneFocus::Sidebar);
+            self.refresh_visible_folder(server);
             tui.frame_requester().schedule_frame();
             return Ok(());
         }
@@ -180,7 +184,7 @@ impl App {
         tab: SidebarTab,
     ) -> Result<()> {
         match tab {
-            SidebarTab::Chat(id) => sidebar_close::request(self, tui, server, id, CloseTab).await,
+            SidebarTab::Chat(id) => sidebar_close::request(self, tui, server, id).await,
             SidebarTab::Document(_) | SidebarTab::Subagents => {
                 let closing_focus = self.focused_pane();
                 if tab == SidebarTab::Subagents
@@ -289,9 +293,26 @@ impl App {
             None
         };
         let doc = document.and_then(|id| self.sidebar()?.documents.get(&id));
-        let document_shortcut = doc.is_some_and(|doc| doc.allows_tab_shortcut(key, &self.keymap));
+        let folder = doc.and_then(sidebar_document::Document::directory);
+        let action = folder.and_then(|_| self.keymap.list.action_for(key));
+        let document_shortcut =
+            folder.is_none() && doc.is_some_and(|doc| doc.allows_tab_shortcut(key, &self.keymap));
+        let navigation = if let Some(dir) = folder
+            && action == Some(ListAction::Accept)
+            && dir.visible_entry(dir.choice).is_some()
+        {
+            Some(FileAction::OpenEntry(dir.choice))
+        } else if crate::key_hint::plain(KeyCode::Backspace).is_press(key)
+            && doc.is_some_and(|doc| doc.back_key_available(&self.keymap))
+        {
+            Some(FileAction::Back)
+        } else {
+            None
+        }
+        .filter(|_| self.sidebar_chooser_available());
         let close = if let Some(id) = document {
             (bindings.close_sidebar_tab.is_pressed(key)
+                || action == Some(ListAction::Cancel)
                 || (document_shortcut
                     && (crate::key_hint::plain(KeyCode::Esc).is_press(key)
                         || (doc.is_some_and(sidebar_document::Document::is_diff)
@@ -313,10 +334,12 @@ impl App {
         };
         let left = bindings.focus_pane_left.is_pressed(key);
         let tab_step = if bindings.sidebar_up.is_pressed(key)
+            || action == Some(ListAction::MoveLeft)
             || (document_shortcut && crate::key_hint::plain(KeyCode::Left).is_press(key))
         {
             Some(-1)
         } else if bindings.sidebar_down.is_pressed(key)
+            || action == Some(ListAction::MoveRight)
             || (document_shortcut && crate::key_hint::plain(KeyCode::Right).is_press(key))
         {
             Some(1)
@@ -327,6 +350,8 @@ impl App {
         let right = bindings.focus_pane_right.is_pressed(key);
         let main =
             bindings.focus_main_composer.is_pressed(key) && self.main_composer_shortcut_available();
+        let conversation_only = bindings.hide_all_sidebars.is_pressed(key);
+        let hide_all = conversation_only && self.can_hide_all_sidebars();
         let sidebar = bindings.focus_sidebar_content.is_pressed(key);
         let tabs = bindings.focus_sidebar_tabs.is_pressed(key) && self.sidebar_chooser_available();
         let hide = bindings.hide_pane.is_pressed(key)
@@ -359,6 +384,7 @@ impl App {
         let resize = bindings.resize_panes.is_pressed(key) && can_resize;
         let resizing = resize || width_change != 0 || focused_percent.is_some();
         if !(close.is_some()
+            || navigation.is_some()
             || tab_step.is_some()
             || tabs
             || left
@@ -366,6 +392,7 @@ impl App {
             || main
             || sidebar
             || hide
+            || conversation_only
             || zoom_target.is_some()
             || resizing)
             || !self.conversation_focus_available(tui)
@@ -389,13 +416,22 @@ impl App {
             .take()
             .unwrap_or_else(|| KeyBinding::from_event(key));
         let previous_thread = self.current_displayed_thread_id();
+        let center_was_focused = self.workspace_center_owns_input();
         let on_child = child.is_some_and(|id| previous_thread == Some(id));
-        let leaves_transcript = main
+        let leaves_transcript = (main || hide_all)
             && !on_child
             && (self.transcript_view.has_active_interaction()
                 || self.backtrack.overlay_preview_active);
-        let result = if let Some(tab) = close {
+        let result = if hide_all {
+            self.hide_sidebar(tui, app_server).await
+        } else if conversation_only {
+            // Guard repeats of a completed chord even when no panes need hiding.
+            Ok(())
+        } else if let Some(tab) = close {
             self.close_sidebar_tab(tui, app_server, tab).await
+        } else if let Some(action) = navigation {
+            self.handle_file_action(tui, app_server, action);
+            Ok(())
         } else if let Some(step) = tab_step {
             self.step_sidebar_tab(tui, app_server, step).await
         } else if tabs {
@@ -470,14 +506,40 @@ impl App {
             // A direction with no reachable neighbor leaves the current interaction intact.
             Ok(())
         };
+        let navigated = navigation.is_some() && result.is_ok();
         if let Err(err) = result {
             self.chat_widget.add_error_message(err.to_string());
+        } else if hide_all && !self.sidebar_has_focus() {
+            // A blocked parent switch can leave a side chat or agent focused.
+            self.transcript_view.end_dot_navigation();
+            if self.agents_overview.workspace.is_open() {
+                self.close_command_center(tui, app_server).await;
+            } else if leaves_transcript {
+                self.focus_current_parent_view(tui);
+            }
         }
+        // Hiding a passive pane or refusing a thread switch leaves the editor in place.
         let view_changed = leaves_transcript
             || matches!(close, Some(SidebarTab::Document(_)))
             || self.current_displayed_thread_id() != previous_thread
-            || ((main || hide) && panel_focus == Some(PaneFocus::Sidebar));
-        let suppression = if view_changed && !direct_tab_switch {
+            || (center_was_focused && !self.workspace_center_owns_input())
+            || ((main || hide || hide_all) && panel_focus == Some(PaneFocus::Sidebar));
+        if conversation_only
+            && (view_changed || !self.chord_completion_inserts_text(tui, activation))
+        {
+            self.chat_widget
+                .set_view_transition_key_guard(ActivationKeyGuard::for_task_action(
+                    activation,
+                    Instant::now(),
+                ));
+            return true;
+        }
+        // A held key must not walk through multiple folders.
+        let doc = self.focused_document();
+        let returned = close.is_some() && doc.is_some_and(|doc| doc.directory().is_some());
+        let suppression = if navigated || returned {
+            ActivationKeySuppression::PressOnlyFallback
+        } else if view_changed && !direct_tab_switch {
             ActivationKeySuppression::ViewTransition
         } else {
             // A direct tab shortcut can be pressed repeatedly to cycle through several tabs.
@@ -489,6 +551,51 @@ impl App {
             suppression,
         );
         true
+    }
+
+    // In the same editor, a fresh press can insert text immediately. A held key must
+    // not replace a selection, finish a Vim command, or trigger another shortcut.
+    fn chord_completion_inserts_text(&self, tui: &tui::Tui, activation: KeyBinding) -> bool {
+        let (code, modifiers) = activation.parts();
+        let key = KeyEvent::new(code, modifiers);
+        let contexts = self.key_chord_contexts(tui);
+        if !crate::key_hint::is_plain_text_key_event(key)
+            || !contexts.contains(KeymapContext::Editor)
+        {
+            return false;
+        }
+
+        let (prompt, draft) = self.chat_widget.side_draft();
+        let target = draft.edit_target();
+        if target.replaces_text() || draft.is_vim_normal_mode() || draft.is_vim_replace_mode() {
+            return false;
+        }
+
+        // The shortcut guide only opens on an empty prompt. Editor bindings still apply.
+        let contexts = if self.keymap.composer.toggle_shortcuts.is_pressed(key)
+            && !self.chat_widget.composer_is_empty()
+        {
+            crate::keymap::KeymapContextSet::new(KeymapContext::Editor)
+        } else {
+            contexts
+        };
+        if self.keymap.has_single_binding(key, contexts) {
+            return false;
+        }
+        let start = target.start();
+        prompt == "!"
+            || match code {
+                KeyCode::Char('!' | '/') => start != 0,
+                KeyCode::Char('@' | '$') => {
+                    start != 0
+                        && !draft.text()[..start].ends_with(char::is_whitespace)
+                        && !draft.text_element_ranges().any(|range| range.end == start)
+                }
+                KeyCode::Char('+') => {
+                    !self.chat_widget.composer_is_empty() || self.latest_reaction_target().is_none()
+                }
+                _ => true,
+            }
     }
 
     pub(super) async fn focus_main_composer(

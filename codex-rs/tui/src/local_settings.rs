@@ -24,6 +24,7 @@ pub(crate) struct LocalSettings {
     pub(crate) tui: Tui,
     pub(crate) transcript_mode: TranscriptMode,
     pub(crate) history: History,
+    pub(crate) log_dir: Option<AbsolutePathBuf>,
     pub(crate) notices: Notice,
     pub(crate) custom_notification_filters: bool,
     pub(crate) codex_home: AbsolutePathBuf,
@@ -37,6 +38,13 @@ impl LocalSettings {
             .map_or(available_width, |max_width| available_width.min(max_width))
     }
 
+    pub(crate) fn log_root(&self) -> std::path::PathBuf {
+        self.log_dir.as_ref().map_or_else(
+            || self.codex_home.join("log").to_path_buf(),
+            AbsolutePathBuf::to_path_buf,
+        )
+    }
+
     pub(crate) fn workspace_enabled(&self, config: &Config) -> bool {
         self.transcript_mode.is_owned()
             && config
@@ -48,6 +56,7 @@ impl LocalSettings {
     pub(crate) fn from_bootstrap(
         bootstrap: &ConfigTomlLoadResult,
         codex_home: AbsolutePathBuf,
+        system_motion: crate::motion::MotionMode,
     ) -> Result<Self, toml::de::Error> {
         let config = &bootstrap.config_toml;
         let mut tui = match &config.tui {
@@ -69,6 +78,13 @@ impl LocalSettings {
             ),
             tui,
             history: config.history.clone().unwrap_or_default(),
+            log_dir: bootstrap
+                .config_layer_stack
+                .requirements()
+                .log_dir
+                .as_ref()
+                .map(|required| required.value.clone())
+                .or_else(|| config.log_dir.clone()),
             notices: config.notice.clone().unwrap_or_default(),
             custom_notification_filters: custom_notification_filters(&bootstrap.config_layer_stack),
             user_config_path: bootstrap
@@ -80,7 +96,7 @@ impl LocalSettings {
         };
         settings.apply_host_preferences(
             &bootstrap.config_layer_stack,
-            crate::system_motion::mode(),
+            system_motion,
             crate::screen_reader::animation_default(),
         );
         Ok(settings)
@@ -98,7 +114,8 @@ impl LocalSettings {
             )?,
             config_layer_stack: layers.clone(),
         };
-        Self::from_bootstrap(&bootstrap, codex_home.clone()).map_err(std::io::Error::other)
+        Self::from_bootstrap(&bootstrap, codex_home.clone(), crate::system_motion::mode())
+            .map_err(std::io::Error::other)
     }
 
     fn apply_host_preferences(
@@ -171,7 +188,10 @@ impl LocalSettings {
 
     /// Refresh editable preferences without changing this launch's terminal ownership.
     pub(crate) fn reloaded(&self, layers: &ConfigLayerStack) -> std::io::Result<Self> {
-        let mut settings = Self::from_layers(&self.codex_home, layers)?;
+        Ok(self.preserve_live_settings(Self::from_layers(&self.codex_home, layers)?))
+    }
+
+    pub(crate) fn preserve_live_settings(&self, mut settings: Self) -> Self {
         settings.transcript_mode = self.transcript_mode;
         settings.tui.alternate_screen = self.tui.alternate_screen;
         // Generic reloads do not update these values in the live UI. The config panel updates
@@ -181,7 +201,7 @@ impl LocalSettings {
         settings.tui.effects.starfield = self.tui.effects.starfield;
         settings.tui.disable_paste_burst = self.tui.disable_paste_burst;
         settings.tui.show_tooltips = self.tui.show_tooltips;
-        Ok(settings)
+        settings
     }
 
     /// Copy on release unless the default copy shortcut reaches the application.

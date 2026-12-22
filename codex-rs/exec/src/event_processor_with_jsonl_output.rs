@@ -72,6 +72,7 @@ pub struct EventProcessorWithJsonOutput {
     raw_to_exec_item_id: HashMap<String, String>,
     // Keep concurrent calls in invocation order if the turn ends before their results arrive.
     pending_tool_calls: Vec<PendingToolCall>,
+    running_mcp_calls: HashMap<String, McpToolCallItem>,
     spawned_thread_ids: HashSet<String>,
     running_todo_list: Option<RunningTodoList>,
     last_total: Usage,
@@ -118,6 +119,7 @@ impl EventProcessorWithJsonOutput {
             next_item_id: AtomicU64::new(0),
             raw_to_exec_item_id: HashMap::new(),
             pending_tool_calls: Vec::new(),
+            running_mcp_calls: HashMap::new(),
             spawned_thread_ids: HashSet::new(),
             running_todo_list: None,
             last_total: Usage::default(),
@@ -207,13 +209,20 @@ impl EventProcessorWithJsonOutput {
                 details: ThreadItemDetails::FileChange(FileChangeItem {
                     changes: changes
                         .into_iter()
-                        .map(|change| FileUpdateChange {
-                            path: change.path,
-                            kind: match change.kind {
-                                PatchChangeKind::Add => ExecPatchChangeKind::Add,
-                                PatchChangeKind::Delete => ExecPatchChangeKind::Delete,
-                                PatchChangeKind::Update { .. } => ExecPatchChangeKind::Update,
-                            },
+                        .map(|change| {
+                            let (kind, move_path_uri) = match change.kind {
+                                PatchChangeKind::Add => (ExecPatchChangeKind::Add, None),
+                                PatchChangeKind::Delete => (ExecPatchChangeKind::Delete, None),
+                                PatchChangeKind::Update { move_path_uri, .. } => {
+                                    (ExecPatchChangeKind::Update, move_path_uri)
+                                }
+                            };
+                            FileUpdateChange {
+                                path: change.path,
+                                path_uri: change.path_uri,
+                                move_path_uri,
+                                kind,
+                            }
                         })
                         .collect(),
                     status: match status {
@@ -244,11 +253,12 @@ impl EventProcessorWithJsonOutput {
                         McpToolCallStatus::Failed => ExecMcpToolCallStatus::Failed,
                     },
                     arguments,
-                    result: result.map(|result| McpToolCallItemResult {
+                    progress: None,
+                    result: result.map(|result| Box::new(McpToolCallItemResult {
                         content: result.content,
                         meta: result.meta,
                         structured_content: result.structured_content,
-                    }),
+                    })),
                     error: error.map(|error| McpToolCallItemError {
                         message: error.message,
                     }),
@@ -493,6 +503,7 @@ impl EventProcessorWithJsonOutput {
     }
 
     fn completed_item_id(&mut self, raw_id: &str) -> String {
+        self.running_mcp_calls.remove(raw_id);
         self.raw_to_exec_item_id
             .remove(raw_id)
             .unwrap_or_else(|| self.new_typed_item_id(raw_id))
@@ -504,7 +515,11 @@ impl EventProcessorWithJsonOutput {
             ThreadItemPayload::AgentMessage { .. } | ThreadItemPayload::Reasoning { .. } => None,
             other => {
                 let raw_id = other.id().to_string();
-                Self::map_item_with_id(other, || self.started_item_id(&raw_id))
+                let item = Self::map_item_with_id(other, || self.started_item_id(&raw_id))?;
+                if let ThreadItemDetails::McpToolCall(call) = &item.details {
+                    self.running_mcp_calls.insert(raw_id, call.clone());
+                }
+                Some(item)
             }
         }
     }
@@ -671,6 +686,22 @@ impl EventProcessorWithJsonOutput {
                 }
                 CodexStatus::Running
             }
+            ServerNotification::McpToolCallProgress(progress) => {
+                if let Some(call) = self.running_mcp_calls.get_mut(&progress.item_id)
+                    && let Some(id) = self.raw_to_exec_item_id.get(&progress.item_id)
+                    && !progress.message.trim().is_empty()
+                    && call.progress.as_ref() != Some(&progress.message)
+                {
+                    call.progress = Some(progress.message);
+                    events.push(ThreadEvent::ItemUpdated(ItemUpdatedEvent {
+                        item: ExecThreadItem {
+                            id: id.clone(),
+                            details: ThreadItemDetails::McpToolCall(call.clone()),
+                        },
+                    }));
+                }
+                CodexStatus::Running
+            }
             ServerNotification::ItemCompleted(notification) => {
                 self.collect_spawn(&notification.thread_id, &notification.item, &mut events);
                 if let Some(item) = self.map_completed_item_mut(notification.item.payload) {
@@ -727,6 +758,7 @@ impl EventProcessorWithJsonOutput {
                         }));
                     }
                 }
+                self.running_mcp_calls.clear();
                 if let Some(running) = self.running_todo_list.take() {
                     events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
                         item: ExecThreadItem {
@@ -817,6 +849,7 @@ impl EventProcessorWithJsonOutput {
             ServerNotification::TurnStarted(_) => {
                 self.final_message = None;
                 self.last_agent_message_id = None;
+                self.running_mcp_calls.clear();
                 self.spawned_thread_ids.clear();
                 events.push(ThreadEvent::TurnStarted(TurnStartedEvent {}));
                 CodexStatus::Running

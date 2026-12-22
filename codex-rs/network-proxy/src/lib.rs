@@ -32,9 +32,10 @@ mod secret_substitution;
 mod socket_path;
 mod socks5;
 mod state;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod system_dns;
 mod tcp_upstream;
+mod transaction;
 mod upstream;
 #[cfg(target_os = "windows")]
 mod windows_proxy_ingress;
@@ -68,7 +69,9 @@ pub use credential_broker::CredentialBrokerEnvironment;
 pub use credential_broker::CredentialFileExtraction;
 pub use credential_broker::CredentialMaskingFailureMode;
 pub use credential_broker::CredentialProviderConfig;
+pub use credential_broker::ProcessOutputChunk;
 pub use credential_broker::ShellStartupCredentials;
+pub use credential_broker::UnmatchedCredential;
 pub use credential_broker::brokered_credential_binding_env_keys;
 pub use credential_broker::brokered_credential_dummy_env_keys;
 pub use credential_broker::brokered_credential_env_keys;
@@ -132,6 +135,7 @@ pub use remote_config::RemoteCredentialBrokerCache;
 pub use remote_config::RemoteCredentialMasking;
 pub use remote_config::RemoteNetworkProxyConfig;
 pub use remote_config::RemoteNetworkProxyLaunchConfig;
+pub use remote_config::RemoteOutputPolicy;
 pub use request_cancellation::NetworkRequestCancellation;
 pub use request_cancellation::NetworkRequestCancellationReason;
 pub use request_disconnect::NetworkRequestDisconnect;
@@ -152,3 +156,4 @@ pub use state::NetworkProxyConstraints;
 pub use state::PartialNetworkProxyConfig;
 pub use state::validate_policy_against_constraints;
 pub use tcp_upstream::TcpUpstreamProxy;
+pub use transaction::HttpTransaction;

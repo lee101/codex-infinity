@@ -53,7 +53,7 @@ web_search = true
         Some(ToolsToml {
             web_search: None,
             experimental_request_user_input: None,
-            update_plan: None,
+            ..ToolsToml::default()
         })
     );
 }
@@ -73,7 +73,7 @@ web_search = false
         Some(ToolsToml {
             web_search: None,
             experimental_request_user_input: None,
-            update_plan: None,
+            ..ToolsToml::default()
         })
     );
 }
@@ -92,7 +92,7 @@ fn tools_experimental_request_user_input_defaults_to_enabled() {
         Some(ToolsToml {
             web_search: None,
             experimental_request_user_input: Some(ExperimentalRequestUserInput { enabled: true }),
-            update_plan: None,
+            ..ToolsToml::default()
         })
     );
 }
@@ -112,7 +112,7 @@ enabled = false
         Some(ToolsToml {
             web_search: None,
             experimental_request_user_input: Some(ExperimentalRequestUserInput { enabled: false }),
-            update_plan: None,
+            ..ToolsToml::default()
         })
     );
 }

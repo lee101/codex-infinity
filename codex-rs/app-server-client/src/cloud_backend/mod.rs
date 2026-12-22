@@ -12,6 +12,9 @@ mod model_defaults;
 mod parked;
 mod preview;
 pub(crate) use preview::read_preview;
+pub(crate) use preview::read_reference_turns;
+mod realtime;
+mod realtime_closes;
 mod requests;
 pub(crate) use requests::list_turns;
 pub(crate) use requests::selected_builtin_skills;
@@ -42,6 +45,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::time::timeout_at;
 
 pub(crate) use auth::CloudPluginCatalog;
 pub use auth::connect_cli;
@@ -108,6 +112,7 @@ enum RestoredTurn {
 
 #[derive(Default)]
 struct Replies {
+    stopping: tokio::sync::watch::Sender<bool>,
     plugin_catalog: Option<Arc<CloudPluginCatalog>>,
     visible: tokio::sync::watch::Sender<std::collections::HashSet<String>>,
     settings_read_at: Option<tokio::time::Instant>,
@@ -129,6 +134,8 @@ struct Replies {
     attached: Arc<AtomicBool>,
     generation: u64,
     stream_losses: CloudStreamLosses,
+    voice: Option<mpsc::UnboundedSender<realtime::Command>>,
+    voice_closes: Arc<realtime_closes::Closes>,
     // Keep the last observed status through EOF until this conversation is unloaded.
     latest_status: Option<(String, cloud::ThreadStatus)>,
 }
@@ -342,6 +349,7 @@ impl Replies {
             ended => {
                 let id = active.thread_id.clone();
                 let error = ended.and_then(Result::err);
+                self.unload_voice(&id);
                 if let Some(recovery) = &mut self.idle {
                     recovery
                         .state
@@ -383,6 +391,7 @@ impl Replies {
         if let Some(recovery) = &mut self.idle {
             recovery.reset();
         }
+        self.unload_voice(&active.thread_id);
         self.report_loss_for_turn(&active.thread_id, turn_id, /*reason*/ None, output);
         self.set_active(/*active*/ None);
     }
@@ -484,10 +493,11 @@ impl Replies {
         }
         self.stream_losses.supersede(id);
         self.park_outgoing(checking);
-        if let Some(idle) = self.active.take()
-            && idle.thread_id != id
-        {
-            self.notify_released(idle.thread_id, output);
+        if let Some(idle) = self.active.take() {
+            self.unload_voice(&idle.thread_id);
+            if idle.thread_id != id {
+                self.notify_released(idle.thread_id, output);
+            }
         }
         self.latest_status = None;
     }
@@ -511,6 +521,15 @@ impl Replies {
             thread_id: id.to_owned(),
             stream,
         }));
+        // Attach is live-only. Close the previous native stream before forwarding
+        // events from the replacement stream.
+        self.voice_closes.native(
+            output,
+            id.into(),
+            cloud::VoiceEvent::Closed {
+                reason: Some("transport_closed".into()),
+            },
+        );
         self.restored_turn = restored_turn_id.map(RestoredTurn::Running);
         if let Some(event) = first_event {
             self.forward_active(event, output);
@@ -524,7 +543,14 @@ impl Replies {
             .map(|(_, status)| status)
     }
 
+    fn unload_voice(&self, id: &str) {
+        if let Some(voice) = &self.voice {
+            let _ = voice.send(realtime::Command::Unload(id.to_owned()));
+        }
+    }
+
     fn detach(&mut self, id: &str) {
+        self.unload_voice(id);
         if let Some(idle) = &mut self.idle
             && (idle.held.as_ref().is_some_and(|(root, _, _)| root == id)
                 || idle
@@ -587,9 +613,15 @@ fn start_worker(
     user_config_files: Vec<std::path::PathBuf>,
 ) -> AppServerClient {
     let login = Arc::clone(&plugins.login);
+    let viewer = account
+        .user_id
+        .as_ref()
+        .filter(|user| !user.trim().is_empty())
+        .map(|user| (user.clone(), login.account.clone()));
     let (app_client, commands, output) = CloudClient::channel_with_native(
         /*capacity*/ 32,
         Some(client.clone()),
+        viewer,
         title_client,
         Some(plugins),
     );
@@ -608,6 +640,7 @@ fn start_worker(
         visible: handle.visible.unwrap_or_default(),
         idle: Some(idle::Recovery::new(handle.reconnect, client, login)),
         stream_losses: app_client.stream_losses.clone(),
+        stopping: app_client.stopping.clone(),
         ..Default::default()
     };
     tokio::spawn(async move {
@@ -625,6 +658,32 @@ async fn run_worker(
     run_worker_with_prepared(commands, requests, replies, output, /*prepared*/ None).await;
 }
 
+// Only work scoped to another task can pass an archive. Never let a later request
+// for a queued task jump ahead of its own earlier command.
+fn command_thread(operation: &CloudOperation) -> Option<String> {
+    use protocol::ClientRequest as Request;
+    match operation {
+        CloudOperation::Request(request) => match request.as_ref() {
+            Request::ThreadTurnsList { params, .. } => Some(params.thread_id.clone()),
+            Request::ThreadItemsList { params, .. } => Some(params.thread_id.clone()),
+            _ => match request.serialization_scope()? {
+                protocol::ClientRequestSerializationScope::Thread { thread_id } => Some(thread_id),
+                _ => None,
+            },
+        },
+        CloudOperation::PrepareVisibleThread { params, .. }
+        | CloudOperation::PrepareThreadResume { params, .. } => Some(params.thread_id.clone()),
+        CloudOperation::SelectLoadedThread(id)
+        | CloudOperation::ForkThread { thread_id: id, .. }
+        | CloudOperation::ProbeRestoredTurn { thread_id: id, .. }
+        | CloudOperation::ResumeDisconnectedThread { thread_id: id, .. }
+        | CloudOperation::UnsubscribeIfIdle { thread_id: id, .. } => Some(id.clone()),
+        CloudOperation::SubmitUserMessage(params) => Some(params.thread_id.clone()),
+        CloudOperation::ThreadNameSaved(params) => Some(params.thread_id.clone()),
+        _ => None,
+    }
+}
+
 async fn run_worker_with_prepared(
     mut commands: mpsc::Receiver<crate::CloudCommand>,
     requests: &mut requests::Requests,
@@ -632,11 +691,28 @@ async fn run_worker_with_prepared(
     output: &mpsc::UnboundedSender<AppServerEvent>,
     mut prepared: Option<PreparedResume>,
 ) {
+    let (voice, voice_commands) = mpsc::unbounded_channel();
+    let (stop_voice, stopping_voice) = oneshot::channel();
+    replies.voice = Some(voice);
+    let mut voice_worker = tokio::spawn(realtime::run(
+        Arc::clone(&requests.client),
+        replies.plugin_catalog.clone(),
+        voice_commands,
+        stopping_voice,
+        output.clone(),
+        Arc::clone(&replies.voice_closes),
+    ));
+    let mut shutdown = None;
+    let mut stopping = replies.stopping.subscribe();
+    let mut draining = false;
     let mut visibility = replies.visible.subscribe();
     let mut previous = std::collections::HashSet::new();
     visibility.mark_changed();
     let mut preloads = visible::Preloads::default();
-    loop {
+    let catalog = replies.plugin_catalog.clone();
+    let mut interrupted = None;
+    let mut waiting = std::collections::VecDeque::<crate::CloudCommand>::new();
+    'worker: loop {
         let mut command = tokio::select! {
             _ = visibility.changed() => {
                 let visible = visibility.borrow_and_update();
@@ -652,21 +728,26 @@ async fn run_worker_with_prepared(
                 previous.clone_from(&visible);
                 continue;
             }
-            result = preloads.next() => {
+            result = preloads.next(), if interrupted.is_none() => {
                 if let Some(commit) = result {
                     commit.install(requests, replies, output).await;
                 }
                 continue;
             }
-            _ = output.closed() => return,
+            _ = output.closed() => break,
             () = replies.next_event(output) => continue,
-            command = commands.recv() => match command { Some(command) => command, None => return },
+            command = async {
+                match waiting.pop_front() {
+                    Some(command) => Some(command),
+                    None => commands.recv().await,
+                }
+            } => match command { Some(command) => command, None => break },
             command = async {
                 match &mut prepared {
                     Some(candidate) => candidate.history.recv().await,
                     None => std::future::pending().await,
                 }
-            } => {
+            }, if interrupted.is_none() => {
                 let Some(candidate) = prepared.take() else {
                     continue;
                 };
@@ -674,6 +755,69 @@ async fn run_worker_with_prepared(
                 continue;
             }
         };
+        if let CloudOperation::Request(request) = &command.operation
+            && let protocol::ClientRequest::ThreadArchive { params, .. } = request.as_ref()
+            && let Some(catalog) = &catalog
+        {
+            let verify = |by| Box::pin(timeout_at(by, catalog.bound_login_is_current()));
+            let mut stale = interrupted.is_some();
+            let (by, mut check) = interrupted.take().unwrap_or_else(|| {
+                preloads.cancel(&params.thread_id);
+                let by =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(/*secs*/ 8);
+                (by, verify(by))
+            });
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = output.closed() => break 'worker,
+                    // Wake even at capacity. The queued Shutdown still orders earlier writes.
+                    _ = stopping.wait_for(|stop| *stop) => {
+                        draining = true;
+                        prepared = None;
+                        preloads = Default::default();
+                        continue 'worker;
+                    }
+                    current = &mut check => {
+                        if !matches!(current, Ok(true)) || tokio::time::Instant::now() >= by {
+                            let _ = command.response.send(Err(io::Error::other(CloudRecoverySignInChanged)));
+                            continue 'worker;
+                        }
+                        if !stale { break; }
+                        // An intervening command can outlive the read. Finish that read
+                        // before starting another, keeping the original dispatch deadline.
+                        stale = false;
+                        check = verify(by);
+                    }
+                    next = commands.recv(), if waiting.len() < commands.max_capacity() => {
+                        let Some(next) = next else { break 'worker };
+                        // Keep attachment, turn admission and lifecycle changes in FIFO order.
+                        use protocol::ClientRequest as Request;
+                        let allowed = matches!(&next.operation, CloudOperation::Request(r)
+                            if matches!(r.as_ref(),
+                                Request::TurnInterrupt { .. }
+                                | Request::ThreadRealtimeStop { .. }
+                                | Request::ThreadRead { .. }
+                                | Request::ThreadItemsList { .. }
+                                | Request::ThreadTurnsList { .. }
+                            ));
+                        let independent = allowed && command_thread(&next.operation).is_some_and(|id| {
+                            id != params.thread_id && !waiting.iter().any(|prior| {
+                                command_thread(&prior.operation).is_some_and(|other| other == id)
+                            })
+                        });
+                        if independent {
+                            interrupted = Some((by, check));
+                            waiting.push_front(command);
+                            command = next;
+                            break;
+                        }
+                        waiting.push_back(next);
+                    }
+                    () = replies.next_event(output) => {}
+                }
+            }
+        }
         let (is_thread_start, selects_attachment) = match &command.operation {
             CloudOperation::Request(request) => match request.as_ref() {
                 protocol::ClientRequest::ThreadStart { .. } => (true, true),
@@ -681,6 +825,12 @@ async fn run_worker_with_prepared(
                 _ => (false, false),
             },
             CloudOperation::StartThreadWithEnvironment { .. } => (true, true),
+            CloudOperation::PrepareVisibleThread { .. }
+            | CloudOperation::PrepareThreadResume { .. }
+                if draining =>
+            {
+                continue;
+            }
             CloudOperation::PrepareThreadResume { .. } if command.response.is_closed() => continue,
             CloudOperation::PrepareThreadResume { .. } => (false, true),
             _ => (false, false),
@@ -691,7 +841,10 @@ async fn run_worker_with_prepared(
         }
         // A picker miss can fall through to a fresh resume on the same pinned client.
         if (selects_attachment && !is_thread_start)
-            || matches!(command.operation, CloudOperation::SelectLoadedThread(_))
+            || matches!(
+                command.operation,
+                CloudOperation::SelectLoadedThread(_) | CloudOperation::ForkThread { .. }
+            )
         {
             let Some(allowed) = replies.authorize(requests, command.response, output).await else {
                 continue;
@@ -714,8 +867,21 @@ async fn run_worker_with_prepared(
         };
         let request = match command.operation {
             CloudOperation::Shutdown => {
-                let _ = command.response.send(Ok(Ok(Value::Null)));
-                return;
+                shutdown = Some(command.response);
+                break;
+            }
+            CloudOperation::Request(request) if realtime::handles(&request) => {
+                let admission = match &*request {
+                    protocol::ClientRequest::ThreadRealtimeStart { params, .. } => {
+                        replies.admit_turn(&params.thread_id, output)
+                    }
+                    _ => Ok(()),
+                };
+                if let Some(voice) = &replies.voice {
+                    let command = realtime::Command::Request(request, admission, command.response);
+                    let _ = voice.send(command);
+                }
+                continue;
             }
             CloudOperation::PrepareVisibleThread { .. } => {
                 preloads.start(requests, replies, prepared.as_ref(), command, output);
@@ -727,6 +893,25 @@ async fn run_worker_with_prepared(
                 } else {
                     replies.select_loaded_thread(&id, requests, output, command.response);
                 }
+                continue;
+            }
+            CloudOperation::ForkThread {
+                thread_id,
+                last_turn_id,
+            } => {
+                let client = Arc::clone(&requests.client);
+                let output = output.clone();
+                let mut response = command.response;
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = response.closed() => return,
+                        _ = output.closed() => return,
+                        result = client.fork_thread(&thread_id, last_turn_id) => result,
+                    };
+                    let result = result.map(Value::String).map_err(Into::into);
+                    let _ = response.send(Ok(request_result(result)));
+                });
                 continue;
             }
             CloudOperation::ThreadNameSaved(params) => {
@@ -761,7 +946,10 @@ async fn run_worker_with_prepared(
                 use protocol::ClientRequest as Request;
                 match request.as_ref() {
                     Request::ThreadSetName { params, .. } => preloads.cancel(&params.thread_id),
-                    Request::ThreadArchive { params, .. } => preloads.cancel(&params.thread_id),
+                    Request::ThreadSectionMove { params, .. } => preloads.cancel(&params.thread_id),
+                    Request::ThreadArchive { params, .. } if catalog.is_none() => {
+                        preloads.cancel(&params.thread_id)
+                    }
                     Request::ThreadUnsubscribe { params, .. } => preloads.cancel(&params.thread_id),
                     Request::ThreadResume { params, .. } => preloads.cancel(&params.thread_id),
                     _ => {}
@@ -775,7 +963,7 @@ async fn run_worker_with_prepared(
             } => {
                 preloads.cancel(&params.thread_id);
                 prepared = tokio::select! {
-                    _ = output.closed() => return,
+                    _ = output.closed() => break,
                     candidate = prepare_thread_resume(
                         protocol::ClientRequest::ThreadResume { request_id, params: *params },
                         history, command.response, requests, replies, output,
@@ -943,7 +1131,8 @@ async fn run_worker_with_prepared(
                 // the handshake can replace the active attachment.
                 let result = tokio::select! {
                     biased;
-                    _ = output.closed() => return,
+                    _ = output.closed() => break,
+                    _ = stopping.wait_for(|stop| *stop), if is_read && interrupted.is_some() => continue,
                     _ = command.response.closed(), if is_read || is_thread_start => {
                         if let Some(root) = canceled {
                             replies.report_loss(&root, /*reason*/ None, output);
@@ -977,6 +1166,20 @@ async fn run_worker_with_prepared(
             replies.report_loss(&root, /*reason*/ None, output);
         }
         let _ = command.response.send(result);
+    }
+    replies.voice = None;
+    let _ = stop_voice.send(());
+    // Give the scoped stop a chance to reach Cloud, but never hold client shutdown
+    // behind an unresponsive sideband (the caller has a five-second shutdown budget).
+    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut voice_worker)
+        .await
+        .is_err()
+    {
+        voice_worker.abort();
+        let _ = voice_worker.await;
+    }
+    if let Some(response) = shutdown {
+        let _ = response.send(Ok(Ok(Value::Null)));
     }
 }
 
@@ -1267,6 +1470,14 @@ async fn advance_prepared_resume(
     None
 }
 
+fn send_rejection(error: color_eyre::Report) -> PreflightRejection {
+    PreflightRejection(if error.to_string() == CLOUD_RECOVERY_NETWORK_BLOCKED {
+        CLOUD_RECOVERY_NETWORK_BLOCKED
+    } else {
+        "Not sent. Check your Cloud login. If it changed, save your draft and restart Codex."
+    })
+}
+
 async fn handle_request(
     request: protocol::ClientRequest,
     mode: cloud::SubmissionMode,
@@ -1276,6 +1487,14 @@ async fn handle_request(
     replies: &mut Replies,
     output: &mpsc::UnboundedSender<AppServerEvent>,
 ) -> Result<Value> {
+    if let protocol::ClientRequest::ThreadRealtimeListVoices { .. } = &request {
+        // Cloud and the local app server both advertise this built-in catalog.
+        return Ok(serde_json::to_value(
+            protocol::ThreadRealtimeListVoicesResponse {
+                voices: codex_protocol::protocol::RealtimeVoicesList::builtin(),
+            },
+        )?);
+    }
     if let protocol::ClientRequest::ThreadLoadedList { .. } = &request {
         // The archive RPC can fail after closing Attach. Observe a ready EOF even
         // when the RPC result won the worker's select before the stream did.
@@ -1324,17 +1543,33 @@ async fn handle_request(
     let mut skill_files = Vec::new();
     let selected_mutation = match &request {
         protocol::ClientRequest::TurnStart { params, .. } => {
+            let login = replies.idle.as_ref().map(|idle| Arc::clone(&idle.login));
+            let verify = async {
+                if let Some(login) = login.filter(|login| login.supports_recovery()) {
+                    visible::check_login(Some(&login), &requests.client)
+                        .await
+                        .map_err(send_rejection)?;
+                }
+                Ok::<_, PreflightRejection>(())
+            };
             if let Some(mut download) = download {
                 let catalog = replies.plugin_catalog.clone().ok_or(PreflightRejection(
                     "Reopen Cloud to load the selected ChatGPT skill.",
                 ))?;
                 let selected = std::mem::take(&mut download.selected);
-                let files = Box::pin(catalog.builtin_skill_files(&selected));
+                // Keep cancellation open through the final login check, after the download.
+                let files = Box::pin(async {
+                    let files = catalog.builtin_skill_files(&selected).await?;
+                    verify.await?;
+                    Ok::<_, color_eyre::Report>(files)
+                });
                 let canceled = PreflightRejection("Skill download canceled. Prompt not sent.");
                 skill_files = download
                     .run(replies.while_listening(files, output))
                     .await
                     .ok_or(canceled)??;
+            } else {
+                replies.while_listening(Box::pin(verify), output).await?;
             }
             replies.admit_turn(&params.thread_id, output)?;
             true
@@ -1377,6 +1612,26 @@ async fn handle_request(
     let completed = replies.admission_completions.take();
     match response? {
         requests::Response::Value(value) => Ok(value),
+        requests::Response::SectionMoved(change) => {
+            // A move returns no placement metadata. Invalidate the previous section.
+            let parked = replies
+                .parked
+                .iter_mut()
+                .filter_map(|reply| reply.settings.as_mut());
+            for cached in requests.loaded.iter_mut().chain(parked) {
+                let thread = &mut cached.thread;
+                if thread.id == change.thread_id
+                    && thread.section.as_ref().map(|s| &s.id) != change.section_id.as_ref()
+                {
+                    thread.section = None;
+                    thread.section_entered_at = None;
+                }
+            }
+            let event = protocol::ServerNotification::ThreadSectionChanged(change);
+            send_notification(output, event);
+            let response = protocol::ThreadSectionMoveResponse {};
+            Ok(serde_json::to_value(response)?)
+        }
         requests::Response::NameSaved(params) => {
             replies.thread_name_saved(requests, params, output);
             Ok(serde_json::to_value(protocol::ThreadSetNameResponse {})?)
@@ -1440,6 +1695,7 @@ fn forward(
     output: &mpsc::UnboundedSender<AppServerEvent>,
     latest_status: &mut Option<(String, cloud::ThreadStatus)>,
     recovery: Option<&mut idle::Recovery>,
+    voice_closes: &realtime_closes::Closes,
 ) {
     if let Some(status) = event.thread_status_for(id) {
         if let Some(recovery) = recovery {
@@ -1474,14 +1730,19 @@ fn forward(
         }
     }
     let notification = match event {
-        cloud::Event::Transcript(event) => match events::transcript(event.thread_id, event.update) {
-            Ok(Some(notification)) => notification,
-            Ok(None) => return,
-            Err(_) => protocol::ServerNotification::Error(cloud_error(
-                id,
-                "The cloud sent an unsupported transcript event.",
-            )),
-        },
+        cloud::Event::Transcript(event) => {
+            if let cloud::TranscriptUpdate::Voice(voice) = event.update {
+                return voice_closes.native(output, event.thread_id, voice);
+            }
+            match events::transcript(event.thread_id, event.update) {
+                Ok(Some(notification)) => notification,
+                Ok(None) => return,
+                Err(_) => protocol::ServerNotification::Error(cloud_error(
+                    id,
+                    "The cloud sent an unsupported transcript event.",
+                )),
+            }
+        }
         cloud::Event::ServerRequest(_) => protocol::ServerNotification::Warning(protocol::WarningNotification {
             thread_id: Some(id.to_owned()),
             message: "This cloud turn requested an unsupported interaction. Open it in another client to continue.".into(),
@@ -1537,3 +1798,7 @@ mod tests;
 #[cfg(test)]
 #[path = "submission_tests.rs"]
 mod submission_tests;
+
+#[cfg(test)]
+#[path = "realtime_tests.rs"]
+mod realtime_tests;

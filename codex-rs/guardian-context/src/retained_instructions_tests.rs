@@ -6,6 +6,14 @@ use codex_history::VerifiedAnswer;
 use codex_history::VerifiedQuestionAnswer;
 use codex_thread_context_ids_test_support::thread_context_ids;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
+
+fn render_retained_instructions(
+    context: &RetainedContext,
+    render: impl Fn(&RetainedUserMessage) -> Option<GuardianRootMessage>,
+) -> Vec<RetainedInstructionItem> {
+    render_scoped_instructions(context, HistoryScope::Conversation, render)
+}
 
 #[test]
 fn instructions_preserve_source_order_and_whole_records() {
@@ -171,10 +179,18 @@ fn ordinary_exchanges_keep_roles_and_drop_assistant_context_before_restrictions(
         assert!(text.contains("Some context was omitted."));
         assert!(!text.contains("Deploy to staging?"));
     }
-    let user_instruction = render_retained_instructions(&context, retained_assistant_message)
-        .pop()
-        .unwrap();
+    let mut assistant_context = render_retained_instructions(&context, retained_assistant_message);
+    let user_instruction = assistant_context.pop().unwrap();
+    let local = |context: &RetainedContext| {
+        render_scoped_instructions(context, HistoryScope::Actor, retained_assistant_message)
+    };
+    assert_eq!(local(&context), assistant_context);
+
     let mut checkpoint = serde_json::to_value(&context).unwrap();
+    let mut fork = checkpoint.clone();
+    fork["assistant_messages"][0]["inherited"] = true.into();
+    assert!(local(&serde_json::from_value(fork).unwrap()).is_empty());
+
     checkpoint["assistant_messages"][0]["text"] = "".into();
     let restored = serde_json::from_value(checkpoint.clone()).unwrap();
     assert_eq!(
@@ -896,7 +912,7 @@ fn coalesced_repl_text_cannot_attest_to_host_omission_delivery() {
             }),
             Budgeted::required(ContentItem::InputImage {
                 image: codex_protocol::models::ImageReference::Inline {
-                    image_url: "data:image/png;base64,AA==".to_owned(),
+                    image_url: Arc::from("data:image/png;base64,AA=="),
                 },
                 detail: None,
             }),

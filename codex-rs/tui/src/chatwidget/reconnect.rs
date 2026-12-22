@@ -9,7 +9,90 @@ impl ChatWidget {
     pub(crate) const RECONNECT_VIEW_ID: &str = "reconnect";
     pub(crate) const RECONNECT_DISCARD_VIEW_ID: &str = "reconnect-discard";
 
+    /// Select the destination on its own widget before its app-server session is available.
+    pub(crate) fn begin_cloud_connection(&mut self, id: ThreadId, thread_name: Option<String>) {
+        self.pending_cloud_thread = Some(id);
+        self.thread_name = thread_name;
+        self.set_composer_restricted_input_mode(/*mode*/ None);
+        if self.has_cloud_task_submission() {
+            self.show_startup_submission_hint();
+        } else {
+            let hint = ("Connecting to Cloud…".into(), String::new());
+            self.set_footer_hint_override(Some(vec![hint]));
+        }
+    }
+
+    /// Release this editor only after the worker acknowledges the exact conversation.
+    pub(crate) fn finish_cloud_connection(&mut self, thread_id: ThreadId) {
+        if self.pending_cloud_thread == Some(thread_id) && self.thread_id == Some(thread_id) {
+            self.review_recovered_question_answers();
+            let writable = !self.read_only_history && !self.is_read_only_view();
+            if let Some(editor) = &mut self.bottom_pane.questions {
+                editor.delivery_enabled = writable;
+            }
+            self.thread_stream_disconnected = false;
+            self.pending_cloud_thread = None;
+            // Cold Cloud rows install their editor before the session is available.
+            self.bottom_pane.set_task_mentions_enabled(/*enabled*/ true);
+            self.set_composer_restricted_input_mode(/*mode*/ None);
+            if !self.has_cloud_task_submission() {
+                self.set_footer_hint_override(/*items*/ None);
+            }
+        }
+    }
+
+    pub(crate) fn archive_cloud_connection(&mut self) {
+        self.thread_id = self.pending_cloud_thread.take();
+        self.set_footer_hint_override(/*items*/ None);
+    }
+
+    pub(crate) fn cloud_input_turn(&self) -> Option<&str> {
+        let turn = self.admitted_turn_id().or(self.last_turn_id());
+        turn.filter(|_| self.thread_params_mode == crate::ThreadParamsMode::Cloud)
+    }
+
+    pub(crate) fn cloud_connection_pending(&self) -> bool {
+        self.pending_cloud_thread.is_some()
+    }
+
+    pub(super) fn block_recovered_recall(&mut self) -> bool {
+        if self.thread_params_mode == crate::ThreadParamsMode::Cloud
+            && (self.read_only_history
+                || self.input_queue.recovered_queue
+                || self.input_queue.recovered_answers
+                || self
+                    .input_queue
+                    .queued_user_messages
+                    .iter()
+                    .any(|message| message.protect_draft_on_recall)
+                || self.input_queue.has_unconfirmed_messages())
+            && !self.composer_is_empty()
+        {
+            self.add_warning_message(
+                "Save or clear your draft before editing a recovered message.".to_string(),
+            );
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn protects_cloud_draft(&self) -> bool {
+        let handoff = self.thread_params_mode == crate::ThreadParamsMode::Cloud
+            && self.input_queue.resume_handoff.strong_count() > 0;
+        (self.cloud_connection_pending() || handoff) && !self.composer_is_empty()
+    }
+
+    pub(crate) fn fail_cloud_connection(&mut self) {
+        let reason = "Cloud conversation did not open";
+        self.set_footer_hint_override(Some(vec![(reason.into(), "draft kept".into())]));
+    }
+
     pub(crate) fn record_realtime_disconnect_failure(&mut self) {
+        if self.realtime_conversation.end == super::realtime::RealtimeEnd::Backend
+            || self.accept_pending_system_sleep()
+        {
+            return;
+        }
         if matches!(
             self.realtime_conversation.phase,
             RealtimeConversationPhase::Starting | RealtimeConversationPhase::Active
@@ -103,6 +186,9 @@ impl ChatWidget {
         let running = self.turn_lifecycle.agent_turn_running;
         let reconnect_pending = input.as_ref().is_some_and(|input| input.reconnect_pending);
         if let Some(mut input) = input {
+            if self.cloud_connection_pending() && self.last_turn_id().is_none() {
+                self.turn_lifecycle.last_turn_id = input.input_turn_id.take();
+            }
             // Navigation can continue an unresolved recovery while new steers are in flight.
             input.reconnect_pending |= input.has_unconfirmed_messages();
             // Pending compact/review requests have no message receipt to reconcile.
@@ -138,7 +224,17 @@ impl ChatWidget {
         if reconnect_pending || self.input_queue.has_unconfirmed_messages() {
             self.reconcile_recovered_messages(confirmed_message_ids);
         }
+        if self.cloud_connection_pending() {
+            self.set_composer_restricted_input_mode(/*mode*/ None);
+        }
+        self.warn_unconfirmed_input(reconnect_pending);
+        self.turn_lifecycle.restore_running(running, Instant::now());
+        self.update_task_running_state();
+    }
+
+    pub(crate) fn warn_unconfirmed_input(&mut self, reconnect_pending: bool) {
         if reconnect_pending
+            && !self.cloud_connection_pending()
             && let Some(message) = self
                 .input_queue
                 .queued_user_messages
@@ -160,8 +256,6 @@ impl ChatWidget {
                 format!("Couldn't confirm whether “{preview}” was sent. It hasn't been resent.");
             self.add_info_message(notice, /*hint*/ None);
         }
-        self.turn_lifecycle.restore_running(running, Instant::now());
-        self.update_task_running_state();
     }
 
     /// Only submissions in flight need conversion to confirmed or held input.
@@ -188,6 +282,12 @@ impl ChatWidget {
 
     pub(crate) fn pause_unavailable_thread(&mut self) {
         self.read_only_history = true;
+        // Displaced calls can still block native scrollback, including the disconnect error.
+        for call in self.transcript.mcp_calls.values() {
+            if let Some(group) = &call.group {
+                group.freeze_snapshot();
+            }
+        }
         self.sync_context_window_visibility();
         self.refresh_status_line();
         if let Some(questions) = &mut self.bottom_pane.questions {
@@ -198,6 +298,12 @@ impl ChatWidget {
         // Cached activity must not keep recovery commands blocked on an unavailable thread.
         self.review.is_review_mode = false;
         self.mcp_startup_status = None;
+        // The disconnected stream already blocks sending until a live attachment replaces it.
+        // A manual recovery hold would outlive that attachment, even after all receipts arrive.
+        self.input_queue.recovered_queue |= !self.thread_stream_disconnected
+            || self.is_read_only_view()
+            || self.has_queued_question_answer()
+            || (self.input_queue.user_turn_pending_start && self.safety_buffering_prompt.is_none());
         if self.input_queue.user_turn_pending_start
             && let Some(prompt) = self.safety_buffering_prompt.take()
         {
@@ -215,8 +321,13 @@ impl ChatWidget {
                 .push_front(UserMessageHistoryRecord::UserMessageText);
         }
         self.input_queue.user_turn_pending_start = false;
-        self.input_queue.recovered_queue = true;
         if self.thread_stream_disconnected {
+            for message in &mut self.input_queue.queued_user_messages {
+                message.protect_draft_on_recall = true;
+            }
+            for steer in &mut self.input_queue.pending_steers {
+                steer.needs_confirmation = true;
+            }
             self.flush_answer_stream_with_separator();
         }
         self.update_task_running_state();
@@ -283,6 +394,15 @@ impl ChatWidget {
     }
 
     pub(crate) fn set_composer_restricted_input_mode(&mut self, mode: Option<RestrictedInputMode>) {
+        let pending = self.cloud_connection_pending();
+        if pending && let Some(editor) = &mut self.bottom_pane.questions {
+            editor.delivery_enabled = false;
+            if editor.expanded {
+                editor.set_expanded(/*expanded*/ false);
+            }
+        }
+        let handoff = RestrictedInputMode::DraftHandoff;
+        let mode = pending.then_some(handoff).or(mode);
         self.bottom_pane.set_composer_restricted_input_mode(mode);
     }
 
@@ -315,13 +435,22 @@ impl ChatWidget {
                 return KeyEventAction::None;
             }
             let context = ClipboardPasteContext::DraftHandoff;
-            if !protected && let Some(action) = self.image_paste_key_action(key, context) {
+            if !protected
+                && !self.cloud_connection_pending()
+                && let Some(action) = self.image_paste_key_action(key, context)
+            {
                 return action;
             }
-            let allow_submit = mode == RestrictedInputMode::CloudHandoff && !protected;
+            let task = self.cloud_connection_pending()
+                && self.view_id().backend_id.is_some()
+                && self.cloud_task_login.strong_count() > 0
+                && self.bottom_pane.is_startup_submit_key(key);
+            let allow_submit = !protected && (mode == RestrictedInputMode::CloudHandoff || task);
             if self.bottom_pane.handle_draft_handoff_key(key, allow_submit) {
                 let draft = self.composer_draft_snapshot();
-                self.confirm_cloud_draft(draft);
+                if !task || !draft.text.trim_start().starts_with('/') {
+                    self.confirm_cloud_draft(draft);
+                }
             }
             self.refresh_startup_recovery();
             return KeyEventAction::None;
@@ -349,6 +478,9 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
         if key.kind == KeyEventKind::Press && self.chat_keymap.edit_queued_message.is_pressed(key) {
+            if self.block_recovered_recall() {
+                return KeyEventAction::None;
+            }
             if let Some(composer) = self.pop_latest_queued_composer_state() {
                 self.restore_composer_state(composer);
             } else if let Some(steer) = self.input_queue.pending_steers.pop_back() {

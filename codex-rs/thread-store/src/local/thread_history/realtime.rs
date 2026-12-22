@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::super::LocalThreadStore;
+use super::images::ImageHydration;
+use super::images::hydrate_projected_payloads;
 use super::read::validate_thread_for_paginated_reads;
 use super::segment_paging::validate_page_size;
 use super::sqlite_integer;
@@ -55,6 +57,9 @@ pub(in crate::local) async fn list_timeline(
     let lineage = store
         .resolve_rollout_lineage_for_history_page(params.thread_id)
         .await?;
+    for segment in lineage.segments() {
+        super::super::thread_history_materialization::materialize_missing(store, segment).await?;
+    }
     let pool = store.thread_history_db().await?;
     let cursor = params
         .cursor
@@ -174,12 +179,14 @@ LIMIT ?7
                     .map_err(thread_history_error)?,
                 1 => ThreadTimelineEntry::Item {
                     position,
-                    turn_id: turn_id.ok_or_else(|| thread_history_error("missing turn ID"))?,
-                    item: Box::new(ThreadItem {
-                        payload: serde_json::from_str(&item_json).map_err(thread_history_error)?,
+                    turn_id: turn_id.ok_or_else(|| {
+                        thread_history_error(std::io::Error::other("missing turn ID"))
+                    })?,
+                    item: Box::new(ThreadItem::new(
+                        serde_json::from_str(&item_json).map_err(thread_history_error)?,
                         started_at_ms,
                         completed_at_ms,
-                    }),
+                    )),
                 },
                 2 => ThreadTimelineEntry::Realtime {
                     position,
@@ -187,7 +194,11 @@ LIMIT ?7
                         .map_err(thread_history_error)?
                         .into(),
                 },
-                _ => return Err(thread_history_error("invalid timeline entry kind")),
+                _ => {
+                    return Err(thread_history_error(std::io::Error::other(
+                        "invalid timeline entry kind",
+                    )));
+                }
             });
         }
     }
@@ -254,6 +265,18 @@ LIMIT 1
         }
     }
 
+    hydrate_projected_payloads(
+        store,
+        &lineage,
+        rows.iter_mut().filter_map(|entry| match entry {
+            ThreadTimelineEntry::Item { position, item, .. } => {
+                Some((Some(*position), &mut item.payload))
+            }
+            _ => None,
+        }),
+        ImageHydration::Eager,
+    )
+    .await?;
     rows.reverse();
     Ok(TimelinePage {
         items: rows,

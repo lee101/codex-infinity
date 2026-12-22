@@ -80,8 +80,8 @@ impl ChatWidget {
         self.bottom_pane.prepare_composer_mouse(event)
     }
 
-    pub(crate) fn agents_navigation_key_available(&self) -> bool {
-        self.bottom_pane.agents_navigation_key_available()
+    pub(crate) fn agents_navigation_key_available(&self, key: KeyEvent) -> bool {
+        self.bottom_pane.agents_navigation_key_available(key)
     }
 
     pub(crate) fn cancel_vim_count(&mut self) {
@@ -134,6 +134,12 @@ impl ChatWidget {
         guard: crate::activation_key_guard::ActivationKeyGuard,
     ) {
         self.bottom_pane.view_transition_key_guard = Some(guard);
+    }
+
+    pub(crate) fn resume_task_input(&mut self) {
+        if let Some(guard) = &mut self.bottom_pane.view_transition_key_guard {
+            guard.resume_task_input(Instant::now());
+        }
     }
 
     pub(crate) fn protect_modal_from_held_activation_key(&mut self, now: Instant) {
@@ -223,6 +229,10 @@ impl ChatWidget {
         key_event: KeyEvent,
         activation_key: Option<crate::key_hint::KeyBinding>,
     ) -> KeyEventAction {
+        if self.cloud_connection_pending() && !self.bottom_pane.has_active_view() {
+            let mode = crate::bottom_pane::RestrictedInputMode::DraftHandoff;
+            return self.handle_restricted_key(key_event, mode);
+        }
         if self.handle_quick_dial_menu(key_event) {
             return KeyEventAction::None;
         }
@@ -333,6 +343,14 @@ impl ChatWidget {
                 kind: KeyEventKind::Press,
                 ..
             } if modifiers.contains(KeyModifiers::CONTROL) && c.eq_ignore_ascii_case(&'c') => {
+                if self.active_view_is(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID) {
+                    self.set_view_transition_key_guard(
+                        crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                            KeyBinding::from_event(key_event),
+                            Instant::now(),
+                        ),
+                    );
+                }
                 self.on_ctrl_c();
                 return KeyEventAction::None;
             }
@@ -363,6 +381,9 @@ impl ChatWidget {
             && (self.has_queued_follow_up_messages() || self.pending_image_submission.is_some())
             && self.bottom_pane.no_modal_or_popup_active()
         {
+            if self.block_recovered_recall() {
+                return KeyEventAction::None;
+            }
             if let Some(composer) = self.pop_latest_queued_composer_state() {
                 self.restore_composer_state(composer);
                 self.refresh_startup_recovery();
@@ -376,7 +397,8 @@ impl ChatWidget {
 
         const REVIEW_STEER_UNAVAILABLE_MESSAGE: &str = "Steer messages aren't supported during /review. Press Ctrl+C now to cancel the review.";
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
+        let interrupt = self.chat_keymap.interrupt_turn.is_pressed(key_event);
+        if interrupt
             && self.review.is_review_mode
             && (!self.input_queue.pending_steers.is_empty()
                 || !self.input_queue.rejected_steers_queue.is_empty())
@@ -388,16 +410,23 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && (!self.input_queue.pending_steers.is_empty()
-                || self
-                    .cloud_steer_turns()
-                    .any(|turn| Some(turn) == self.last_turn_id()))
+        let pending = &self.input_queue.pending_steers;
+        let retry_queued = interrupt
+            && self
+                .input_queue
+                .queued_user_messages
+                .iter()
+                .filter_map(QueuedUserMessage::steer_turn_id)
+                .any(|turn| Some(turn) == self.last_turn_id());
+        if interrupt
+            && (!pending.is_empty() || retry_queued)
             && self.bottom_pane.is_task_running()
             && self.bottom_pane.no_modal_or_popup_active()
             && !self.should_handle_vim_insert_escape(key_event)
         {
-            self.input_queue.submit_pending_steers_after_interrupt = true;
+            // Esc still stops the turn when the only steer is waiting for a receipt.
+            self.input_queue.submit_pending_steers_after_interrupt =
+                retry_queued || pending.iter().any(|steer| !steer.needs_confirmation);
             if self.submit_op(AppCommand::interrupt()) {
                 self.pause_active_goal_for_interrupt();
             } else {
@@ -459,6 +488,13 @@ impl ChatWidget {
     }
 
     pub(super) fn can_attach_clipboard_image(&mut self, context: ClipboardPasteContext) -> bool {
+        if context == ClipboardPasteContext::EmptyPaste {
+            return !self.blocks_direct_input
+                && !self.shortcut_overlay_visible()
+                && !self.cloud_submission_freezes_composer()
+                && !self.startup_submission_has_protected_input()
+                && self.bottom_pane.accepts_image_paste();
+        }
         if self.dot_room.is_some() {
             return true;
         }
@@ -553,6 +589,10 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn take_active_view(&mut self, view_id: &str) -> Option<Box<dyn BottomPaneView>> {
+        self.bottom_pane.take_active_view(view_id)
+    }
+
     pub(crate) fn replace_bottom_pane_view_if_present(
         &mut self,
         view_id: &'static str,
@@ -582,8 +622,17 @@ impl ChatWidget {
         self.bottom_pane.shortcut_overlay_visible()
     }
 
-    pub(crate) fn handle_shortcut_view_key(&mut self, key: KeyEvent) -> bool {
-        self.bottom_pane.handle_shortcut_view_key(key)
+    pub(crate) fn shortcut_guide_is_keyboard(&self) -> bool {
+        self.bottom_pane.shortcut_guide_is_keyboard()
+    }
+
+    pub(crate) fn handle_shortcut_guide_event(
+        &mut self,
+        event: &crate::tui::TuiEvent,
+        guide_owns_input: bool,
+    ) -> bool {
+        self.bottom_pane
+            .handle_shortcut_guide_event(event, guide_owns_input)
     }
 
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
@@ -718,21 +767,29 @@ impl ChatWidget {
         }
     }
 
-    pub(crate) fn handle_paste(&mut self, text: String) {
+    pub(crate) fn handle_paste(&mut self, text: String) -> KeyEventAction {
         self.cancel_quick_dial_menu();
         if (self.is_read_only_view() || self.has_provider_error())
             && !self.bottom_pane.has_active_view()
         {
-            return;
+            return KeyEventAction::None;
         }
         if self.cloud_submission_freezes_composer() {
-            return;
+            return KeyEventAction::None;
         }
         if !self.startup_submission_has_protected_input() {
             self.cancel_startup_submission();
         }
-        self.bottom_pane.handle_paste(text);
+        let try_image = self.bottom_pane.handle_paste(text);
         self.refresh_startup_recovery();
+        if try_image {
+            KeyEventAction::PasteImage {
+                text_fallback: None,
+                context: ClipboardPasteContext::EmptyPaste,
+            }
+        } else {
+            KeyEventAction::None
+        }
     }
 
     pub(crate) fn is_in_paste_burst(&self) -> bool {

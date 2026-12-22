@@ -3,11 +3,14 @@ use crate::McpRefreshReason;
 use crate::agents_md_manager::AgentsMdManager;
 use crate::agents_md_manager::SessionInstructions;
 use crate::context::UserGoalUpdate;
+use crate::environment_selection::ThreadEnvironments;
+use crate::session::SessionSettingsUpdate;
 use crate::session::Submission;
 use crate::session::handlers::submission_loop;
 use crate::session::step_context::StepContext;
 use crate::session::step_settings::StepSettings;
 use crate::session::tests::HeldStepTask;
+use crate::session::tests::finish_active_task;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::update_selected_settings_for_test;
 use crate::session::tests::update_turn_settings_for_test;
@@ -49,9 +52,11 @@ use codex_protocol::openai_models::ModelTokenBudgetConfig;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::TurnAbortReason;
+use codex_protocol::protocol::TurnEnvironmentSelections;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeSet;
 use std::sync::Mutex as StdMutex;
@@ -202,6 +207,10 @@ async fn next_step_waits_for_environment_publication_before_capturing() {
         let mut state = session.state.lock().await;
         let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
         assert!(std::future::Future::poll(capture.as_mut(), &mut context).is_pending());
+        assert!(
+            session.active_turn.try_lock().is_ok(),
+            "step capture must release active_turn while waiting for state"
+        );
         session
             .services
             .turn_environments
@@ -222,6 +231,112 @@ async fn next_step_waits_for_environment_publication_before_capturing() {
         ("next-step-model", Some(&next_cwd), selections),
     );
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+enum PendingUpdate {
+    TurnOverride,
+    ThreadOverride,
+    ReplacementReady,
+    ReplacementFailed,
+    ActivatedWhilePending,
+}
+
+#[test_case(PendingUpdate::TurnOverride; "return to pending after a turn override")]
+#[test_case(PendingUpdate::ThreadOverride; "return to pending after a thread override")]
+#[test_case(PendingUpdate::ReplacementReady)]
+#[test_case(PendingUpdate::ReplacementFailed)]
+#[test_case(PendingUpdate::ActivatedWhilePending)]
+#[tokio::test]
+async fn inherited_pending_configuration_survives_reselection(
+    case: PendingUpdate,
+) -> anyhow::Result<()> {
+    let (mut session, turn) = make_session_and_context().await;
+    let parent = &session.services.turn_environments;
+    let local = turn
+        .initial_environments
+        .single_local_environment()
+        .unwrap();
+    let ready = &local.selection;
+    let pending = TurnEnvironmentSelection {
+        config: EnvironmentConfigState::Pending,
+        ..ready.clone()
+    };
+    let selected = std::slice::from_ref(&pending);
+    parent.update_selections(selected);
+    let inherited = parent.snapshot_now();
+    let child = Arc::new(ThreadEnvironments::for_test(
+        &parent.environment_manager(),
+        selected,
+        inherited,
+    ));
+    let parent = std::mem::replace(&mut session.services.turn_environments, Arc::clone(&child));
+    child.activate_configured(async_channel::unbounded().0);
+    let session = Arc::new(session);
+    session.follow_inherited_environment_configurations();
+    let settings = |selections| SessionSettingsUpdate {
+        environments: Some(TurnEnvironmentSelections::new(
+            turn.config.cwd.clone(),
+            selections,
+        )),
+        ..Default::default()
+    };
+    session.update_settings(settings(selected.to_vec())).await?;
+    match case {
+        PendingUpdate::TurnOverride => {
+            child.update_selections(std::slice::from_ref(ready));
+            child.activate_selections(selected);
+        }
+        PendingUpdate::ThreadOverride => {
+            session
+                .update_settings(settings(vec![ready.clone()]))
+                .await?;
+            session.update_settings(settings(selected.to_vec())).await?;
+        }
+        _ => {
+            // Even selecting the same executor again establishes a distinct binding.
+            session.update_settings(settings(vec![])).await?;
+            session.update_settings(settings(selected.to_vec())).await?;
+        }
+    }
+    let waiting = child.snapshot_now();
+    let waiter = waiting
+        .starting()
+        .next()
+        .expect("inherited configuration pending");
+    let config = match case {
+        PendingUpdate::TurnOverride | PendingUpdate::ThreadOverride => ready.config.clone(),
+        PendingUpdate::ReplacementReady => {
+            let mut config = local.config().clone();
+            config.allow_login_shell = !config.allow_login_shell;
+            session.environment_ready(&pending, config.clone()).await?;
+            EnvironmentConfigState::Ready(config)
+        }
+        PendingUpdate::ReplacementFailed => {
+            session
+                .environment_failed(&pending, "offline".into())
+                .await?;
+            EnvironmentConfigState::Failed("offline".into())
+        }
+        PendingUpdate::ActivatedWhilePending => {
+            child.activate_selections(selected);
+            EnvironmentConfigState::Pending
+        }
+    };
+    assert_eq!(child.selections(), selected);
+    parent.update_selections(std::slice::from_ref(ready));
+    // The owner callback holds the only status receiver in this fixture.
+    timeout(Duration::from_secs(5), session.agent_status.closed()).await?;
+    if matches!(case, PendingUpdate::ActivatedWhilePending) {
+        assert_eq!(child.selections(), selected);
+    } else {
+        timeout(Duration::from_secs(5), waiter.wait_until_ready()).await??;
+        assert_eq!(child.selections(), std::slice::from_ref(ready));
+    }
+    let configured = session.configured_environment_selections().await;
+    assert_eq!(configured, [TurnEnvironmentSelection { config, ..pending }]);
+    child.activate_selections(&configured);
+    assert_eq!(child.selections(), configured);
+    Ok(())
 }
 
 #[test_case(None; "thread only")]
@@ -397,10 +512,10 @@ impl ModelsManager for GatedModelsManager {
 
     fn refresh_if_new_etag(
         &self,
-        etag: String,
+        hint: codex_models_manager::EtagHint,
         factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, ()> {
-        self.inner.refresh_if_new_etag(etag, factory)
+        self.inner.refresh_if_new_etag(hint, factory)
     }
 
     fn get_model_info<'a>(
@@ -617,6 +732,8 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
             .token_budget = Some(ModelTokenBudgetConfig {
             enabled: false,
             use_history_notes_extension: false,
+            history_notes_tools_in_code_mode: false,
+            history_notes_api_version: None,
             reminder_threshold_tokens: 2_000,
             reminder_message_template: "{n_remaining} tokens remain.".into(),
             guidance_message: format!("Guidance for {}.", model.slug).into(),
@@ -672,6 +789,14 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
         .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
         .await
         .expect("capture initial step");
+    let active_model = || {
+        session
+            .services
+            .thread_extension_data
+            .get::<CatalogModel>()
+            .expect("active model selection")
+    };
+    assert!(Arc::ptr_eq(&active_model(), &before.settings.model_info));
     let (submission, first_reply) = settings_submission(
         "activate-model",
         &turn.sub_id,
@@ -773,6 +898,7 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
         ]
     );
     assert!(Arc::ptr_eq(&before.turn, &after.turn));
+    assert!(Arc::ptr_eq(&active_model(), &after.settings.model_info));
     assert_eq!(
         after.settings.model_info.as_ref(),
         &CatalogModel {
@@ -816,15 +942,7 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
     assert!(Arc::ptr_eq(&before.settings, &turn.initial_settings));
     assert_eq!(turn.model_info().slug, MODEL_A);
 
-    let done = {
-        let active = session.active_turn.lock().await;
-        Arc::clone(&active.as_ref().unwrap().task.as_ref().unwrap().done)
-    };
-    let completed = done.notified();
-    finish.notify_one();
-    timeout(Duration::from_secs(/*secs*/ 10), completed)
-        .await
-        .expect("original task completed");
+    finish_active_task(&session, &finish).await;
     assert!(session.active_turn.lock().await.is_none());
 
     // A retained context owns its last published snapshot even after the task
@@ -854,13 +972,12 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
 #[derive(Clone, Copy)]
 enum TaskChangeDuringLookup {
     CancelledWithRejectedDestination,
-    FinishedAndReplaced,
-    FinishedAndReusedContext,
+    FinishedAndReplaced { reuse_context: bool },
 }
 
 #[test_case(TaskChangeDuringLookup::CancelledWithRejectedDestination; "cancelled task is unavailable even when destination is rejected")]
-#[test_case(TaskChangeDuringLookup::FinishedAndReplaced; "completed task is replaced")]
-#[test_case(TaskChangeDuringLookup::FinishedAndReusedContext; "completed context is reused by another task")]
+#[test_case(TaskChangeDuringLookup::FinishedAndReplaced { reuse_context: false }; "replacement reuses the completed turn ID")]
+#[test_case(TaskChangeDuringLookup::FinishedAndReplaced { reuse_context: true }; "replacement reuses the completed turn context")]
 #[tokio::test]
 async fn delayed_activation_does_not_retarget_a_task(change: TaskChangeDuringLookup) {
     let mut models = activation_models();
@@ -897,37 +1014,25 @@ async fn delayed_activation_does_not_retarget_a_task(change: TaskChangeDuringLoo
     });
     lookup.wait_until_blocked().await;
     assert_eq!(desired_step_settings(&session).await, desired);
-    let (cancellation_token, done) = {
+    let cancellation_token = {
         let active = session.active_turn.lock().await;
-        let task = active
-            .as_ref()
-            .and_then(|active| active.task.as_ref())
-            .expect("active task");
-        (task.cancellation_token.clone(), Arc::clone(&task.done))
+        let turn = active.as_ref().expect("active turn");
+        let task = turn.task().expect("active task");
+        task.cancellation_token.clone()
     };
     let (expected_turn, expected_inputs) = match change {
         TaskChangeDuringLookup::CancelledWithRejectedDestination => {
             cancellation_token.cancel();
             (Arc::clone(&turn), original)
         }
-        TaskChangeDuringLookup::FinishedAndReplaced
-        | TaskChangeDuringLookup::FinishedAndReusedContext => {
-            let completed = done.notified();
-            finish.notify_one();
-            timeout(Duration::from_secs(/*secs*/ 10), completed)
-                .await
-                .expect("original task completed");
-            let replacement = match change {
-                TaskChangeDuringLookup::FinishedAndReplaced => {
-                    session
-                        .new_turn_with_default_settings(
-                            "replacement-turn".to_string(),
-                            Default::default(),
-                        )
-                        .await
-                }
-                TaskChangeDuringLookup::FinishedAndReusedContext => Arc::clone(&turn),
-                TaskChangeDuringLookup::CancelledWithRejectedDestination => unreachable!(),
+        TaskChangeDuringLookup::FinishedAndReplaced { reuse_context } => {
+            finish_active_task(&session, &finish).await;
+            let replacement = if reuse_context {
+                Arc::clone(&turn)
+            } else {
+                session
+                    .new_turn_with_default_settings(turn.sub_id.clone(), Default::default())
+                    .await
             };
             let inputs = replacement.next_step_settings.load_full();
             session
@@ -1512,10 +1617,6 @@ async fn unchanged_explicit_reviewer_does_not_use_parent_policy() {
 }
 
 #[test_case(GuardianV2ModelConfig {
-    classifier_instructions: Some("Review the complete action.".into()),
-    ..Default::default()
-}; "classifier instructions")]
-#[test_case(GuardianV2ModelConfig {
     review_threshold_basis_points: Some(6_000),
     ..Default::default()
 }; "review threshold")]
@@ -1638,7 +1739,7 @@ async fn inactive_guardian_v2_does_not_restrict_model_defaults(
 #[test_case(None, Some(AsyncClassifierMode::Conversation); "legacy conversation")]
 #[test_case(Some(AsyncClassifierMode::Snapshot), Some(AsyncClassifierMode::Conversation); "change legacy mode")]
 #[tokio::test]
-async fn guardian_v2_empty_or_legacy_model_defaults_are_equivalent(
+async fn guardian_v2_allows_compatible_model_defaults(
     admitted_mode: Option<AsyncClassifierMode>,
     destination_mode: Option<AsyncClassifierMode>,
 ) {
@@ -1662,6 +1763,10 @@ async fn guardian_v2_empty_or_legacy_model_defaults_are_equivalent(
     destination.context_window = Some(123_456);
     for mut settings in [
         GuardianV2ModelConfig::default(),
+        GuardianV2ModelConfig {
+            classifier_instructions: Some("Review the complete action.".into()),
+            ..Default::default()
+        },
         GuardianV2ModelConfig {
             transcript: Some(GuardianV2TranscriptModelConfig::default()),
             ..Default::default()

@@ -1,8 +1,13 @@
-//! Account details shared by startup and fresh threads, resolved by the connected server.
+//! Account requests and display details for the connected app server.
 
 use super::*;
 use crate::config_update::EffectiveConfig;
+use codex_app_server_protocol::AccountSessionsListParams;
+use codex_app_server_protocol::AccountSessionsResponse;
 use codex_app_server_protocol::ConfigReadParams;
+use codex_app_server_protocol::GetAccountRateLimitsParams;
+use codex_app_server_protocol::GetAuthStatusParams;
+use codex_app_server_protocol::GetAuthStatusResponse;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
 
@@ -90,6 +95,7 @@ impl AppServerSession {
                 request_id,
                 params: ConfigReadParams {
                     include_layers: false,
+                    exclude_origins: None,
                     cwd: None,
                 },
             })
@@ -110,4 +116,76 @@ impl AppServerSession {
         }
         Ok(response.into())
     }
+}
+
+/// The local daemon verifies its active login even if the default provider for
+/// new chats no longer uses OpenAI. Never match an inactive saved account.
+pub(crate) async fn local_chatgpt_identity(
+    server: &AppServerRequestHandle,
+) -> Option<(String, String)> {
+    let request_id = || RequestId::String(format!("local-account-{}", Uuid::new_v4()));
+    let sessions = server
+        .request_typed::<AccountSessionsResponse>(ClientRequest::AccountSessionsList {
+            request_id: request_id(),
+            params: AccountSessionsListParams {
+                refresh_workspace_metadata: false,
+            },
+        })
+        .await;
+    let (user, workspace) = if let Ok(list) = sessions
+        && let Some(active) = list.active_session_id
+    {
+        let session = list
+            .sessions
+            .into_iter()
+            .find(|s| s.is_active && s.session_id == active)?;
+        (session.user_id?, session.selected_workspace_account_id?)
+    } else {
+        // External logins and older daemons may not expose a managed session.
+        let account = read_account(server, request_id()).await.ok()?;
+        let Some(Account::Chatgpt { .. }) = account.account else {
+            return None;
+        };
+        chatgpt_identity(&account)?
+    };
+    (!user.trim().is_empty() && !workspace.trim().is_empty()).then_some((user, workspace))
+}
+
+pub(crate) async fn read_account(
+    server: &AppServerRequestHandle,
+    request_id: RequestId,
+) -> Result<GetAccountResponse, TypedRequestError> {
+    server
+        .request_typed(ClientRequest::GetAccount {
+            request_id,
+            params: GetAccountParams {
+                refresh_token: false,
+            },
+        })
+        .await
+}
+
+pub(crate) async fn read_auth_status_with_token(
+    server: &AppServerRequestHandle,
+    refresh_token: bool,
+) -> Result<GetAuthStatusResponse, TypedRequestError> {
+    server
+        .request_typed(ClientRequest::GetAuthStatus {
+            request_id: RequestId::String(Uuid::new_v4().to_string()),
+            params: GetAuthStatusParams {
+                include_token: Some(true),
+                refresh_token: Some(refresh_token),
+            },
+        })
+        .await
+}
+
+pub(crate) async fn read_rate_limits(
+    server: &AppServerRequestHandle,
+    request_id: RequestId,
+    params: Option<GetAccountRateLimitsParams>,
+) -> Result<GetAccountRateLimitsResponse, TypedRequestError> {
+    server
+        .request_typed(ClientRequest::GetAccountRateLimits { request_id, params })
+        .await
 }

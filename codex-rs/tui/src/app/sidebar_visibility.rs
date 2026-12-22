@@ -148,6 +148,7 @@ impl App {
                 PaneFocus::Sidebar => closing_focus,
             };
             pane.restore_content(content, focus);
+            self.refresh_visible_folder(server);
             if content == SidebarContent::Chooser
                 && let Some(parent) = parent
             {
@@ -196,11 +197,7 @@ impl App {
             }
             return result;
         }
-        if self
-            .sidebar()
-            .and_then(sidebar::SidebarPane::visible_content)
-            .is_some()
-        {
+        if self.sidebar().is_some_and(sidebar::SidebarPane::can_hide) {
             self.zoomed_thread = None;
             if self.panel_focus() == Some(PaneFocus::Sidebar) {
                 self.focus_current_parent_view(tui);

@@ -59,6 +59,21 @@ fn copying_wrapped_text_preserves_only_hard_newlines() {
     view.begin_selection(&cells, /*column*/ 2, /*row*/ 0, /*clicks*/ 1);
     view.extend_selection(/*column*/ 8, /*row*/ 63);
     assert_eq!(view.selected_text(&cells).as_deref(), Some(expected.text()));
+    // A streamed line can span cells without adding a hard line break.
+    use crossterm::event::KeyCode;
+    for (keys, expected) in [("gwY", "alpha   beta"), ("gwyj", "alpha   beta\n")] {
+        let mut view = crate::transcript_view::TranscriptView::default();
+        view.render(area, &mut Buffer::empty(area), &cells);
+        assert!(view.begin_select_mode(&cells));
+        let mut action = None;
+        for key in keys.chars() {
+            action = view.handle_key(KeyCode::Char(key).into(), &cells);
+        }
+        let Some(crate::transcript_view::ViewAction::Copy(text)) = action else {
+            panic!("{keys} should copy the logical line");
+        };
+        assert_eq!(text, expected, "{keys}");
+    }
 }
 
 #[test]
@@ -117,6 +132,45 @@ fn visible_rows_preserve_styles_and_wrapped_hyperlinks() {
         "\x1b]8;;https://example.com/docs\x07d\x1b]8;;\x07",
     );
     assert_eq!(layout.position_at(/*row*/ 1, /*column*/ 0), 5);
+}
+
+#[test]
+fn markdown_colors_keep_find_visible_when_the_heading_uses_all_emphasis() {
+    use crate::history_cell::AgentMarkdownCell;
+    use crate::history_cell::HistoryCell;
+    use crate::render::highlight::resolve_theme_by_name;
+    use crate::render::highlight::set_syntax_theme;
+    use crate::terminal_palette::StdoutColorLevel;
+    use crate::terminal_palette::with_test_palette_for_level;
+
+    set_syntax_theme(resolve_theme_by_name("catppuccin-latte", /*codex_home*/ None).unwrap());
+    with_test_palette_for_level(/*colors*/ None, StdoutColorLevel::Ansi256, || {
+        for (source, query) in [
+            ("# *Build* `make`", "m"),
+            ("# *./script.sh [./script.sh](./script.sh)*", "script.sh"),
+        ] {
+            let reply = AgentMarkdownCell::new(source.into(), &std::env::temp_dir());
+            let area = Rect::new(0, 0, 40, 1);
+            let lines = reply.retained_hyperlink_lines(area.width, /*detailed*/ false);
+            let layout = TextLayout::new(lines, area.width);
+            let mut buf = Buffer::empty(area);
+            layout.render(area, &mut buf, /*start_row*/ 0);
+            let code = layout.column_for_offset(layout.text().rfind(query).unwrap());
+            let cues = Modifier::REVERSED | Modifier::UNDERLINED;
+            assert!(buf[(code, 0)].modifier.contains(cues));
+            for (start, _) in layout.text().match_indices(query) {
+                let mut found = buf.clone();
+                let hit = start..start + query.len();
+                layout.highlight(hit, area, &mut found, /*start_row*/ 0);
+                let x = layout.column_for_offset(start);
+                for column in x..x + query.len() as u16 {
+                    assert_eq!(found[(column, 0)].modifier & cues, Modifier::REVERSED);
+                }
+                let next = x + query.len() as u16;
+                assert_eq!(found[(next, 0)], buf[(next, 0)]);
+            }
+        }
+    });
 }
 
 #[test]
@@ -563,7 +617,41 @@ fn rtl_transcript_preserves_command_boundaries() {
         "שלום https://example.org/?a=1&b=2 #",
         "שלום & https://example.org/#help",
         "שלום https://example.org/$name#help",
+        "שלום #145C43 עולם",
     ] {
         assert_eq!(paint(command), command);
+    }
+    for markdown in [
+        "שלום `#145C43 echo` עולם",
+        "שלום `a&b` עולם",
+        "./نص `#145C43` سلام :",
+        "שמש `#145C43`",
+        "שש קו`#abc` שש",
+        "שש `#abc` \u{5b0}שש",
+        "שמש `#145C43` שלום \u{5b0}.",
+        "سلام `#145C43` صدى echo",
+        "سلام `#145C43` هنا `أمر`",
+        "سلام `#145C43` !!",
+        "سلام `#145C43` صدى 123 .",
+    ] {
+        let mut lines = crate::markdown::render_markdown_for_viewport(markdown, /*width*/ 80);
+        bidi::prepare_message(&mut lines);
+        bidi::paint_rows(&mut lines, /*width*/ 80);
+        assert_eq!(lines[0].line.to_string(), markdown.replace('`', ""));
+    }
+    for (markdown, width, row, expected) in [
+        ("שמש `#145C43` עולם", 11, 0, "שמש #145C43"),
+        ("שלום `#145C43` שמש", 11, 1, "#145C43 שמש"),
+        ("אאאאאאאאאאא: ב `#abc` ש", 11, 1, ": ב #abc ש"),
+        ("אבג `#145C43`. שמש", 7, 2, ". שמש"),
+        ("אבג `#123456cd` בא", 7, 2, "cd בא"),
+    ] {
+        let mut lines = crate::markdown::render_markdown_for_viewport(markdown, width);
+        bidi::prepare_message(&mut lines);
+        bidi::resolve_paragraphs(&mut lines);
+        let fragment = TextLayout::new(vec![lines[row].clone()], width);
+        assert_eq!(fragment.rows[0].painted_line().line.to_string(), expected);
+        bidi::paint_rows(&mut lines, usize::from(width));
+        assert_eq!(lines[row].line.to_string(), expected);
     }
 }

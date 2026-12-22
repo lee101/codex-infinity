@@ -9,7 +9,6 @@ use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
 use codex_features::Feature;
 use codex_model_provider::RemoteCompactionSupport;
-use codex_user_input::ResolvedUserInput;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Default)]
@@ -25,7 +24,7 @@ impl SessionTask for CompactTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         session: Arc<Session>,
         ctx: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -39,7 +38,6 @@ impl SessionTask for CompactTask {
             turn.id = %ctx.sub_id,
         );
         // Preparation errors must reach the task runner, which reports them to the client.
-        session.emit_turn_started(&ctx, TaskKind::Compact).await;
         session.check_rollout_budget()?;
         let step_context = session
             .capture_step_context(Arc::clone(&ctx), &cancellation_token)
@@ -81,15 +79,7 @@ impl SessionTask for CompactTask {
                     "local",
                     /*manual*/ true,
                 );
-                let input = vec![ResolvedUserInput::text(
-                    ctx.config
-                        .compact_prompt
-                        .as_deref()
-                        .unwrap_or(crate::compact::SUMMARIZATION_PROMPT)
-                        .to_string(),
-                )];
-                crate::compact::run_compact_task(session.clone(), step_context, world_state, input)
-                    .await
+                crate::compact::run_compact_task(session.clone(), step_context, world_state).await
             }
         };
         if let Err(err) = result {

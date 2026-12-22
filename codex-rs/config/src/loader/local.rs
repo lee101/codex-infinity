@@ -20,6 +20,7 @@ use crate::RequirementsLayerEntry;
 use crate::compose_requirements;
 use crate::default_project_root_markers;
 use crate::merge_toml_values;
+use crate::permissions_toml::PermissionProfileToml;
 use codex_file_system::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::BTreeMap;
@@ -118,10 +119,12 @@ pub(super) async fn load_local_config_layers_with_overrides(
 
     let system_file = system_config_toml_file_with_overrides(overrides)?;
     let system =
-        load_config_toml_for_required_layer_raw(fs, &system_file, /*strict_config*/ false).await?;
+        load_config_toml_for_required_layer_raw(fs, &system_file, super::LayerOptions::default())
+            .await?;
     let user_file = codex_home.join(CONFIG_TOML_FILE);
     let user =
-        load_config_toml_for_required_layer_raw(fs, &user_file, /*strict_config*/ false).await?;
+        load_config_toml_for_required_layer_raw(fs, &user_file, super::LayerOptions::default())
+            .await?;
 
     let mut discovery_config = TomlValue::Table(toml::map::Map::new());
     merge_toml_values(&mut discovery_config, &system.toml);
@@ -183,7 +186,7 @@ pub(super) async fn load_local_config_layers_with_overrides(
         &trust_context.project_root,
         &trust_context,
         codex_home.as_path(),
-        /*strict_config*/ false,
+        super::LayerOptions::default(),
     )
     .await?;
 
@@ -222,6 +225,14 @@ pub(super) async fn load_local_config_layers_with_overrides(
             .as_table()
             .into_iter()
             .flatten()
+            .filter(|(_, profile)| {
+                // Credential-only overlays do not define the sandbox or its parent.
+                profile.get("credentials").is_none()
+                    || !(*profile)
+                        .clone()
+                        .try_into::<PermissionProfileToml>()
+                        .is_ok_and(|p| p.is_credentials_only())
+            })
             .map(|(name, profile)| {
                 (
                     name.clone(),

@@ -54,6 +54,7 @@ use crate::render::line_utils::line_to_static;
 use crate::style::accent_color;
 use crate::style::table_separator_style;
 use crate::terminal_hyperlinks::HyperlinkLine;
+use crate::terminal_hyperlinks::LinkSource;
 use crate::terminal_hyperlinks::TerminalHyperlink;
 use crate::terminal_hyperlinks::markdown_destination;
 use crate::terminal_hyperlinks::remap_wrapped_line;
@@ -78,16 +79,22 @@ use ratatui::text::Text;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use unicode_bidi::Direction;
+use unicode_bidi::get_base_direction;
 use unicode_segmentation::UnicodeSegmentation;
 
 mod inline_directives;
 mod list_spacing;
 mod local_links;
 pub(crate) use local_links::FileLink;
+pub(crate) use local_links::PreviewTarget;
 pub(crate) use local_links::SourceLocation;
 pub(crate) use local_links::is_markdown_file;
 pub(crate) use local_links::sidebar_file_link;
+pub(crate) use local_links::trim_trailing_local_path_separator;
 mod math;
+mod question_preview;
+pub(crate) use question_preview::question_preview;
 mod mermaid;
 pub(crate) mod preferences;
 mod source_tables;
@@ -112,6 +119,70 @@ mod list_spacing_tests;
 #[path = "markdown_render/task_list_tests.rs"]
 mod task_list_tests;
 pub(crate) use web_links::hide_web_link_destination;
+
+/// Protect standalone displays even when a link or code span prevents typesetting.
+/// Prose such as "echo $$" affects streaming lookahead but must not hide a question.
+#[cfg(test)]
+pub(crate) fn question_math_ranges(input: &str, options: Options) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if input.contains("$$") || input.contains("\\[") {
+        math::MathMarkdown::scan(
+            input,
+            options,
+            /*width*/ None,
+            /*render_math*/ false,
+            |range| ranges.push(range),
+        );
+    }
+    ranges
+}
+
+/// Markdown that must not be reinterpreted as directives or math, in source order.
+/// Report enclosing tags during the same pass so each caller can use its own
+/// boundaries (e.g. individual list items for question markers).
+pub(crate) fn literal_ranges(
+    input: &str,
+    options: Options,
+    mut on_container: impl FnMut(Tag<'_>, Range<usize>),
+) -> Vec<Range<usize>> {
+    // RefDefs keeps only the first definition per label. All definitions, even
+    // duplicates, are omitted from the event stream, including inside lists.
+    let definition_gap = |start: usize, end: usize| {
+        let mut gap = input.get(start..end)?;
+        // The next text event can omit a leading escape such as the '\' in '\['.
+        // Only protect whole lines, including an unterminated final definition.
+        if end != input.len() {
+            gap = gap.rsplit_once(['\r', '\n'])?.0;
+        }
+        gap.contains("]:").then_some(start..start + gap.len())
+    };
+    let mut literals = Vec::new();
+    let mut covered = 0;
+    for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
+        // Only lists and quotes can contain definitions. Other blocks cover
+        // even source the parser omits, such as extra cells in a table row.
+        let (start, end) = match event {
+            Event::Start(Tag::List(_) | Tag::Item | Tag::BlockQuote) => (range.start, range.start),
+            Event::End(_) => (range.end, range.end),
+            _ => (range.start, range.end),
+        };
+        literals.extend(definition_gap(covered, start));
+        covered = covered.max(end);
+        match event {
+            Event::Code(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+            | Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => {
+                literals.push(range);
+            }
+            Event::Start(tag) => on_container(tag, range),
+            _ => {}
+        }
+    }
+    literals.extend(definition_gap(covered, input.len()));
+    literals.sort_unstable_by_key(|range| range.start);
+    literals
+}
 
 /// Find file destinations in source order, including Codex file citations.
 pub(crate) fn file_links(input: &str, cwd: Option<&Path>) -> Vec<FileLink> {
@@ -145,6 +216,7 @@ pub(crate) fn file_links(input: &str, cwd: Option<&Path>) -> Vec<FileLink> {
             _ => {}
         }
     }
+    links.retain(|link| link.target() != PreviewTarget::Folder);
     links
 }
 
@@ -389,7 +461,7 @@ impl TableState {
 struct RenderedTableLines {
     table_lines: Vec<HyperlinkLine>,
     table_lines_prewrapped: bool,
-    spillover_lines: Vec<HyperlinkLine>,
+    spillover_lines: Vec<(HyperlinkLine, crate::markdown_copy::CopyLine)>,
 }
 
 /// Classification of a table column for width-allocation priority.
@@ -520,7 +592,7 @@ pub(crate) fn render_markdown_lines_with_list_spacing(
 #[derive(Clone, Debug)]
 struct LinkState {
     destination: String,
-    source: usize,
+    source: LinkSource,
     verbatim_destination: bool,
     style_label: bool,
     has_visible_label: bool,
@@ -530,6 +602,12 @@ struct LinkState {
     /// text serves as the target itself, retaining its formatting.
     local_target_display: Option<String>,
     local_label: Vec<(Span<'static>, Vec<crate::markdown_copy::Inline>)>,
+}
+
+/// The first child bounds the source prefix where pulldown-cmark can omit a task marker.
+struct ListItemPrefix {
+    end: usize,
+    own_line: bool,
 }
 
 /// Stateful pulldown-cmark event consumer that builds styled `ratatui` output.
@@ -640,16 +718,36 @@ impl<'a, 'policy> Writer<'a, 'policy> {
     where
         I: Iterator<Item = (Event<'a>, Range<usize>)>,
     {
-        while let Some((ev, range)) = iter.next() {
-            self.handle_event(ev, range, iter);
+        let mut events = iter.peekable();
+        while let Some((event, range)) = events.next() {
+            let item_prefix = if matches!(event, Event::Start(Tag::Item)) {
+                events.peek().map(|(first, child_range)| match first {
+                    Event::End(TagEnd::Item) => ListItemPrefix {
+                        end: range.end,
+                        own_line: true,
+                    },
+                    _ => ListItemPrefix {
+                        end: child_range.start,
+                        own_line: matches!(
+                            first,
+                            Event::Start(Tag::List(_) | Tag::HtmlBlock) | Event::Rule
+                        ),
+                    },
+                })
+            } else {
+                None
+            };
+            self.handle_event(event, range, item_prefix);
         }
         self.flush_current_line();
     }
 
-    fn handle_event<I>(&mut self, event: Event<'a>, range: Range<usize>, iter: &mut I)
-    where
-        I: Iterator<Item = (Event<'a>, Range<usize>)>,
-    {
+    fn handle_event(
+        &mut self,
+        event: Event<'a>,
+        range: Range<usize>,
+        item_prefix: Option<ListItemPrefix>,
+    ) {
         let source = self
             .code_sources
             .iter()
@@ -683,7 +781,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                     let prefix = self.copy_prefix(/*pending_marker_line*/ false).len();
                     self.blocks.push(kind, prefix);
                 }
-                self.start_tag(tag, range, iter);
+                self.start_tag(tag, range, item_prefix);
             }
             Event::End(tag) => {
                 self.end_tag(tag, range);
@@ -750,10 +848,12 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         self.push_line(Line::default());
     }
 
-    fn start_tag<I>(&mut self, tag: Tag<'a>, range: Range<usize>, iter: &mut I)
-    where
-        I: Iterator<Item = (Event<'a>, Range<usize>)>,
-    {
+    fn start_tag(
+        &mut self,
+        tag: Tag<'a>,
+        range: Range<usize>,
+        item_prefix: Option<ListItemPrefix>,
+    ) {
         match tag {
             Tag::Paragraph => self.start_paragraph(),
             Tag::Heading { level, .. } => self.start_heading(level),
@@ -791,35 +891,22 @@ impl<'a, 'policy> Writer<'a, 'policy> {
             }
             Tag::Item => {
                 self.start_item();
-                if let Some((next, next_range)) = iter.next() {
-                    // Recover markers consumed without an event before block content or empty items.
-                    let content_start = if matches!(next, Event::End(TagEnd::Item)) {
-                        range.end
-                    } else {
-                        next_range.start
-                    };
-                    if preferences::current().lists
-                        && let Some(prefix) = self.input.get(range.start..content_start)
-                        && let Some(prefix) = prefix.lines().next()
-                        && let Some((_, marker)) = prefix.trim().split_once(char::is_whitespace)
-                        && let Some(checked) = match marker.trim() {
-                            "[ ]" => Some(false),
-                            "[x]" | "[X]" => Some(true),
-                            _ => None,
-                        }
-                    {
-                        self.last_task_marker_end = content_start;
-                        self.task_list_marker(checked);
-                        if matches!(
-                            next,
-                            Event::Start(Tag::List(_) | Tag::HtmlBlock)
-                                | Event::End(TagEnd::Item)
-                                | Event::Rule
-                        ) {
-                            self.push_line(Line::default());
-                        }
+                if let Some(item_prefix) = item_prefix
+                    && preferences::current().lists
+                    && let Some(prefix) = self.input.get(range.start..item_prefix.end)
+                    && let Some(prefix) = prefix.lines().next()
+                    && let Some((_, marker)) = prefix.trim().split_once(char::is_whitespace)
+                    && let Some(checked) = match marker.trim() {
+                        "[ ]" => Some(false),
+                        "[x]" | "[X]" => Some(true),
+                        _ => None,
                     }
-                    self.handle_event(next, next_range, iter);
+                {
+                    self.last_task_marker_end = item_prefix.end;
+                    self.task_list_marker(checked);
+                    if item_prefix.own_line {
+                        self.push_line(Line::default());
+                    }
                 }
             }
             Tag::Emphasis => self.push_inline_style(self.styles.emphasis),
@@ -1399,8 +1486,9 @@ impl<'a, 'policy> Writer<'a, 'policy> {
             pending_marker_line = false;
         }
         self.pending_marker_line = false;
-        for spillover_line in spillover_lines {
-            self.push_hyperlink_line(spillover_line);
+        for (line, copy) in spillover_lines {
+            self.push_hyperlink_line(line);
+            self.copy_line.take_inline_from(copy);
             self.flush_current_line();
         }
         self.needs_newline = true;
@@ -1508,8 +1596,10 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                 span,
                 self.link.as_ref().map(|link| link.destination.as_str()),
             );
-            if let Some(link) = annotated.hyperlinks.last_mut() {
-                link.markdown_source = self.link.as_ref().map(|link| link.source);
+            if let Some(link) = annotated.hyperlinks.last_mut()
+                && let Some(state) = &self.link
+            {
+                link.source = state.source.clone();
             }
             annotated
         };
@@ -1612,9 +1702,9 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         let metrics = Self::collect_table_column_metrics(&header, &rows, column_count);
         let available_width = self.available_table_width(column_count);
         let widths = Self::compute_column_widths(&metrics, available_width);
-        let spillover_lines: Vec<HyperlinkLine> = spillover_rows
+        let spillover_lines = spillover_rows
             .into_iter()
-            .flat_map(|spillover| spillover.lines)
+            .flat_map(|cell| cell.lines.into_iter().zip(cell.copies))
             .collect();
         let header_style =
             foreground_style_for_scopes(&["entity.name.type", "support.type", "variable"])
@@ -1699,7 +1789,24 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                 end - TABLE_COLUMN_GAP / 2
             })
             .collect();
+        // Keep the grid in Markdown order. Only the terminal bidi pass needs
+        // its direction and the width of any omitted trailing cell padding.
+        let rtl = header
+            .iter()
+            .chain(rows.iter().flatten())
+            .flat_map(|cell| &cell.lines)
+            .filter_map(|line| line.source.as_ref())
+            .map(|source| get_base_direction(source.text.as_ref()))
+            .find(|direction| *direction != Direction::Mixed)
+            == Some(Direction::Rtl);
         for line in &mut out {
+            if rtl && line.source.is_none() {
+                // The rules between rows follow the same column order as the cells.
+                crate::markdown_copy::table::attach(
+                    line,
+                    Some(crate::markdown_copy::table::TableLine::empty(table)),
+                );
+            }
             if let Some(table) = line
                 .source
                 .as_mut()
@@ -1707,6 +1814,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                 .and_then(|copy| std::sync::Arc::make_mut(copy).table.as_mut())
             {
                 table.grid_columns = Some(std::sync::Arc::clone(&edges));
+                table.rtl_width = rtl.then_some(end - TABLE_COLUMN_GAP);
             }
         }
         RenderedTableLines {
@@ -2399,7 +2507,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         // style while comparing the same visible text as for formatted local paths.
         let verbatim_destination = !style_label && !is_local_path_like_link(&dest_url);
         self.link = Some(LinkState {
-            source,
+            source: LinkSource::markdown(source),
             verbatim_destination,
             style_label,
             has_visible_label: false,
@@ -2497,7 +2605,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
     }
 
     // Annotate the full target once, even when its label contains multiple styled spans.
-    fn annotate_document_target(&mut self, path: FileLink, source: usize, width: usize) {
+    fn annotate_document_target(&mut self, path: FileLink, source: LinkSource, width: usize) {
         let (line, columns) = if let Some(cell) = self
             .table_state
             .as_mut()
@@ -2513,7 +2621,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         if let Some(line) = line {
             let end = columns.measure(line, span_width);
             let mut link = TerminalHyperlink::document(end - width..end, path);
-            link.markdown_source = Some(source);
+            link.source = source;
             line.hyperlinks.push(link);
         }
     }
@@ -2527,12 +2635,14 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         let width = span_width(&span);
         let mut line = HyperlinkLine::new(Line::from(span));
         let mut link = TerminalHyperlink::document(0..width, path);
-        link.markdown_source = self.link.as_ref().map(|link| link.source);
+        if let Some(state) = &self.link {
+            link.source = state.source.clone();
+        }
         line.hyperlinks.push(link);
         line
     }
 
-    fn push_link_target(&mut self, span: Span<'static>, destination: &str, source: usize) {
+    fn push_link_target(&mut self, span: Span<'static>, destination: &str, source: LinkSource) {
         if let Some(link) = sidebar_file_link(destination) {
             let width = span_width(&span);
             self.push_inline_span(span);
@@ -2542,7 +2652,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         let mut target = HyperlinkLine::default();
         target.push_span(span, Some(destination));
         if let Some(link) = target.hyperlinks.last_mut() {
-            link.markdown_source = Some(source);
+            link.source = source;
         }
         if let Some(cell) = self
             .table_state
@@ -2574,6 +2684,8 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                 span.style = span.style.patch(style);
                 if plain_target {
                     inline.push(crate::markdown_copy::Inline::Literal);
+                } else {
+                    inline.push(crate::markdown_copy::Inline::FormattedPath);
                 }
             }
             let previous = std::mem::replace(&mut self.copy_inline, inline);
@@ -2605,15 +2717,17 @@ impl<'a, 'policy> Writer<'a, 'policy> {
     }
 
     fn push_local_link_label_span(&mut self, span: Span<'static>) {
+        use crate::markdown_copy::Inline;
+        use crate::markdown_copy::MAX_COPY_DEPTH;
+
         if let Some(link) = self.link.as_mut() {
-            link.local_label.push((
-                span,
-                self.copy_inline[..self
-                    .copy_inline
-                    .len()
-                    .min(crate::markdown_copy::MAX_COPY_DEPTH)]
-                    .to_vec(),
-            ));
+            let marks = &self.copy_inline;
+            let mut inline = marks[..marks.len().min(MAX_COPY_DEPTH)].to_vec();
+            // CopyLine needs the code leaf even when a file label exceeds the depth limit.
+            if marks.len() > MAX_COPY_DEPTH && marks.last() == Some(&Inline::Code) {
+                inline[MAX_COPY_DEPTH - 1] = Inline::Code;
+            }
+            link.local_label.push((span, inline));
         }
     }
 
@@ -2790,8 +2904,10 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                 let start = self.source_columns.measure(line, source_span_width);
                 let previous = line.hyperlinks.len();
                 line.push_linked_span(span, start, destination);
-                if let Some(link) = line.hyperlinks.get_mut(previous) {
-                    link.markdown_source = self.link.as_ref().map(|link| link.source);
+                if let Some(link) = line.hyperlinks.get_mut(previous)
+                    && let Some(state) = &self.link
+                {
+                    link.source = state.source.clone();
                 }
             } else {
                 line.line.push_span(span);
@@ -2828,8 +2944,10 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         } else if let Some(destination) = destination {
             let mut annotated = HyperlinkLine::new(Line::default());
             annotated.push_span(span, Some(&destination));
-            if let Some(link) = annotated.hyperlinks.last_mut() {
-                link.markdown_source = self.link.as_ref().map(|link| link.source);
+            if let Some(link) = annotated.hyperlinks.last_mut()
+                && let Some(state) = &self.link
+            {
+                link.source = state.source.clone();
             }
             annotated
         } else if self.link.is_some() || self.in_code_block {

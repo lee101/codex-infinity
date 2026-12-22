@@ -50,6 +50,7 @@ fn voice_snapshot_directory_keeps_header_width_for_windows_paths() {
 
 pub(super) fn test_agent_message(id: &str, text: &str) -> ThreadItemPayload {
     ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: id.into(),
         text: text.into(),
@@ -57,6 +58,7 @@ pub(super) fn test_agent_message(id: &str, text: &str) -> ThreadItemPayload {
         questions: None,
         memory_citation: None,
         delivery: None,
+        intelligent_ui: None,
     }
 }
 
@@ -435,6 +437,48 @@ async fn shutdown_stops_backend_voice_once_through_app_server() -> Result<()> {
         vec![serde_json::json!({"threadId": thread_id.to_string()})]
     );
     app_server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_sleep_stop_allows_the_app_to_process_the_logical_close() -> Result<()> {
+    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+    let (mut server, requests, proxy) = start_recording_realtime_speech_app_server(
+        &app.config,
+        RealtimeRequestBehavior::AcceptSpeechAndStallStop,
+    )
+    .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let id = ThreadId::new();
+    app.ensure_thread_channel(id);
+    app.bind_thread_view(Some(id));
+    app.configure_test_thread_quiet(id);
+    crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, id);
+    while events.try_recv().is_ok() {}
+    while ops.try_recv().is_ok() {}
+    crate::system_sleep::publish(&app.app_event_tx.system_sleep);
+    Box::pin(app.handle_event(&mut tui, &mut server, events.try_recv()?)).await?;
+    tokio::time::timeout(
+        crate::app::event_dispatch::SHUTDOWN_FIRST_EXIT_TIMEOUT,
+        Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::CodexOp(ops.try_recv()?))),
+    )
+    .await??;
+    assert_eq!(
+        recorded_params(&requests, "thread/realtime/stop"),
+        vec![serde_json::json!({"threadId": id.to_string()})]
+    );
+    assert!(app.chat_widget.waiting_for_sleep_stop());
+    app.handle_thread_event_now(ThreadBufferedEvent::Notification(Box::new(
+        ServerNotification::ThreadRealtimeClosed(
+            codex_app_server_protocol::ThreadRealtimeClosedNotification {
+                thread_id: id.to_string(),
+                reason: Some("requested".into()),
+            },
+        ),
+    )));
+    assert!(!app.chat_widget.realtime_conversation_is_running());
+    server.shutdown().await?;
     proxy.await??;
     Ok(())
 }
@@ -962,6 +1006,7 @@ async fn retained_caption_consumes_only_one_matching_answer_fallback_on_reattach
         .into(),
     );
     let answer = |id: &str, text: &str| ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: id.into(),
         text: text.into(),
@@ -969,6 +1014,7 @@ async fn retained_caption_consumes_only_one_matching_answer_fallback_on_reattach
         questions: None,
         memory_citation: None,
         delivery: None,
+        intelligent_ui: None,
     };
     app.threads.pending_realtime_speech_replay.insert(
         source,
@@ -1401,6 +1447,7 @@ async fn inactive_caption_precedes_later_buffered_turn_without_start_event() {
                             turn_id: "later-turn".into(),
                             item_id: "later-answer".into(),
                             delta: "Later typed question".into(),
+                            delta_encoded: None,
                         },
                     ),
                 )));

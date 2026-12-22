@@ -695,7 +695,7 @@ impl NetworkProxyState {
         &self.audit_metadata
     }
 
-    fn credential_broker(&self) -> CredentialBroker {
+    pub(crate) fn credential_broker(&self) -> CredentialBroker {
         self.credential_broker
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -837,6 +837,33 @@ impl NetworkProxyState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         mask_local_aws_text(&signers, text);
         self.credential_broker().virtualize_text(text, env)
+    }
+
+    pub(crate) fn mask_context_text<'a>(
+        &self,
+        text: &'a str,
+        environment_id: Option<&str>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        self.credential_broker()
+            .mask_context_text(text, environment_id)
+    }
+
+    pub(crate) fn redact_context_blocks(
+        &self,
+        blocks: &[&str],
+        environment_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        self.credential_broker()
+            .redact_context_blocks(blocks, environment_id)
+    }
+
+    pub(crate) fn context_text_replacement(
+        &self,
+        text: Option<&str>,
+        environment_id: Option<&str>,
+    ) -> Option<String> {
+        self.credential_broker()
+            .context_text_replacement(text, environment_id)
     }
 
     pub(crate) fn handle_unmasked_credentials(
@@ -1033,6 +1060,23 @@ impl NetworkProxyState {
         self.install_config(&mut guard, new_state);
         info!("updated network proxy config state");
         Ok(())
+    }
+
+    /// Select requests to capture without resolving a statically allowed hostname.
+    /// The full policy check still runs before calling the reviewer or dialing.
+    pub(crate) async fn host_requires_review(&self, host: &str, port: u16) -> Result<bool> {
+        let host = Host::parse(host)?;
+        let decision = if crate::policy::is_local_literal(host.as_str()) {
+            // Apply local restrictions before buffering. Literals need no DNS lookup.
+            self.host_blocked(host.as_str(), port).await?
+        } else {
+            self.reload_if_needed().await?;
+            self.state
+                .read()
+                .await
+                .configured_host_decision(host.as_str())
+        };
+        Ok(decision == HostBlockDecision::Blocked(HostBlockReason::NotAllowed))
     }
 
     pub async fn host_blocked(&self, host: &str, port: u16) -> Result<HostBlockDecision> {

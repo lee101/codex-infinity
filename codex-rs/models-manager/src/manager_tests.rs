@@ -385,6 +385,7 @@ async fn file_cache_implements_models_cache_contract() {
         models: vec![ModelInfo {
             available_access_programs: Some(ModelAccessPrograms {
                 daybreak_availability: DaybreakAvailability::EnrollmentRequired,
+                has_unknown_cyber_programs: false,
                 cyber: vec![CyberAccessProgram::Standard],
             }),
             ..remote_model("file-cached", "File Cached", /*priority*/ 0)
@@ -659,16 +660,10 @@ async fn etag_hint_counts_one_outcome_per_comparison() -> Result<(), Box<dyn std
         OpenAiModelsManager::new_without_cache(endpoint.clone(), /*auth_manager*/ None);
 
     // The first hint has no cached ETag. The fetch supplies the baseline for subsequent hints.
-    manager
-        .refresh_if_new_etag("current".into(), DEFAULT_HTTP_CLIENT_FACTORY)
-        .await;
-    manager
-        .refresh_if_new_etag("current".into(), DEFAULT_HTTP_CLIENT_FACTORY)
-        .await;
+    apply_hint(&manager, EtagHint::Catalog("current".into())).await;
+    apply_hint(&manager, EtagHint::Catalog("current".into())).await;
     assert_eq!(endpoint.fetch_count(), 1);
-    manager
-        .refresh_if_new_etag("different".into(), DEFAULT_HTTP_CLIENT_FACTORY)
-        .await;
+    apply_hint(&manager, EtagHint::Catalog("different".into())).await;
     assert_eq!(endpoint.fetch_count(), 2);
 
     // The comparison counts even when auth prevents a fetch. An equal ETag from another
@@ -677,13 +672,9 @@ async fn etag_hint_counts_one_outcome_per_comparison() -> Result<(), Box<dyn std
     let manager =
         OpenAiModelsManager::new_without_cache(disabled.clone(), /*auth_manager*/ None);
     manager.remote_models.write().await.entry.etag = Some("old".into());
-    manager
-        .refresh_if_new_etag("new".into(), DEFAULT_HTTP_CLIENT_FACTORY)
-        .await;
+    apply_hint(&manager, EtagHint::Catalog("new".into())).await;
     manager.remote_models.write().await.entry.identity = Some("other-provider".into());
-    manager
-        .refresh_if_new_etag("old".into(), DEFAULT_HTTP_CLIENT_FACTORY)
-        .await;
+    apply_hint(&manager, EtagHint::Catalog("old".into())).await;
     assert_eq!(disabled.fetch_count(), 0);
 
     let snapshot = metrics.snapshot()?;
@@ -713,6 +704,78 @@ async fn etag_hint_counts_one_outcome_per_comparison() -> Result<(), Box<dyn std
     Ok(())
 }
 
+fn model_hint(slug: &str, etag: &str) -> EtagHint {
+    EtagHint::Model {
+        slug: slug.into(),
+        etag: etag.into(),
+    }
+}
+
+async fn apply_hint(manager: &OpenAiModelsManager, hint: EtagHint) {
+    manager
+        .refresh_if_new_etag(hint, DEFAULT_HTTP_CLIENT_FACTORY)
+        .await;
+}
+
+#[tokio::test]
+async fn model_etag_refreshes_changed_and_untagged_provider_rows() {
+    let mut selected = remote_model("selected", "Selected", /*priority*/ 0);
+    selected.model_etag = Some("old".into());
+    let legacy = remote_model("legacy", "Legacy", /*priority*/ 1);
+    let mut updated = selected.clone();
+    updated.model_etag = Some("new".into());
+    let mut tagged = legacy.clone();
+    tagged.model_etag = Some("first".into());
+    let first_refresh = vec![selected.clone(), tagged];
+    let endpoint = TestModelsEndpoint::new(vec![first_refresh.clone(), vec![updated.clone()]]);
+    let cache = TestModelsCache::with_entry(ModelsCacheEntry {
+        identity: Some("test-provider".into()),
+        fetched_at: Utc::now(),
+        etag: Some("catalog".into()),
+        client_version: Some(crate::client_version_to_whole()),
+        models: vec![selected, legacy],
+    });
+    let manager = OpenAiModelsManager::new_with_cache(
+        cache.clone(),
+        endpoint.clone(),
+        /*auth_manager*/ None,
+    );
+    manager
+        .raw_model_catalog(
+            RefreshStrategy::OnlineIfUncached,
+            DEFAULT_HTTP_CLIENT_FACTORY,
+        )
+        .await;
+    let bundled = load_remote_models_from_file().expect("bundled models should parse");
+    for (slug, hint) in [
+        ("selected", "old"),
+        (bundled[0].slug.as_str(), "new"),
+        ("absent", "new"),
+        ("selected-test", "different-slug"),
+        ("custom/selected", "different-slug"),
+    ] {
+        apply_hint(&manager, model_hint(slug, hint)).await;
+    }
+    assert_eq!(endpoint.fetch_count(), 0);
+    assert_eq!(cache.stored_entries(), vec![]);
+    manager.remote_models.write().await.entry.identity = Some("other".into());
+    apply_hint(&manager, model_hint("selected", "new")).await;
+    apply_hint(&manager, model_hint("legacy", "first")).await;
+    assert_eq!(endpoint.fetch_count(), 0);
+    manager.remote_models.write().await.entry.identity = Some("test-provider".into());
+    for _ in 0..2 {
+        apply_hint(&manager, model_hint("legacy", "first")).await;
+    }
+    assert_eq!(endpoint.fetch_count(), 1);
+    assert_eq!(cache.stored_entries()[0].models, first_refresh);
+    for _ in 0..2 {
+        apply_hint(&manager, model_hint("selected", "new")).await;
+    }
+    assert_eq!(endpoint.fetch_count(), 2);
+    assert_eq!(cache.stored_entries().len(), 2);
+    assert_eq!(cache.stored_entries()[1].models, vec![updated]);
+}
+
 #[tokio::test]
 async fn injected_cache_ttl_refresh_preserves_cached_payload() {
     let cached_models = vec![remote_model("cached", "Cached", /*priority*/ 0)];
@@ -739,9 +802,7 @@ async fn injected_cache_ttl_refresh_preserves_cached_payload() {
             DEFAULT_HTTP_CLIENT_FACTORY,
         )
         .await;
-    manager
-        .refresh_if_new_etag("cached-etag".to_string(), DEFAULT_HTTP_CLIENT_FACTORY)
-        .await;
+    apply_hint(&manager, EtagHint::Catalog("cached-etag".into())).await;
 
     let stored_entries = cache.stored_entries();
     assert_eq!(stored_entries.len(), 1);
@@ -1056,6 +1117,48 @@ async fn get_model_info_rejects_multi_segment_namespace_suffix_matching() {
 }
 
 #[tokio::test]
+async fn fresh_provider_models_requires_a_current_unexpired_provider_snapshot() {
+    let mut model = remote_model_with_visibility(
+        "provider-only",
+        "Provider only",
+        /*priority*/ 1,
+        "hide",
+    );
+    model.available_access_programs = Some(ModelAccessPrograms {
+        cyber: vec![CyberAccessProgram::Standard],
+        daybreak_availability: DaybreakAvailability::UnavailableForModel,
+        has_unknown_cyber_programs: false,
+    });
+    let catalog = vec![model.clone()];
+    let home = tempdir().expect("temp dir");
+    let endpoint = TestModelsEndpoint::new(vec![catalog.clone()]);
+    let manager = openai_manager_for_tests(home.path().to_path_buf(), endpoint.clone());
+    assert_eq!(manager.fresh_provider_models(), None);
+
+    manager
+        .refresh_available_models(RefreshStrategy::Online, &DEFAULT_HTTP_CLIENT_FACTORY)
+        .await
+        .expect("refresh");
+    // The ordinary picker merges this hidden-only catalog with bundled models.
+    assert_eq!(manager.fresh_provider_models(), Some(catalog));
+    assert!(manager.confirms_access_programs(&model));
+    manager.catalog_updates.send_modify(|catalog| {
+        let update = Arc::get_mut(catalog.as_mut().unwrap()).unwrap();
+        update.identity = "another-account".into();
+    });
+    assert_eq!(manager.fresh_provider_models(), None);
+    assert!(!manager.confirms_access_programs(&model));
+    manager.catalog_updates.send_modify(|catalog| {
+        let update = Arc::get_mut(catalog.as_mut().unwrap()).unwrap();
+        update.identity = endpoint.identity().unwrap();
+        update.fetched_at = Utc::now() - chrono::Duration::hours(1);
+    });
+    assert_eq!(manager.fresh_provider_models(), None);
+    assert!(!manager.confirms_access_programs(&model));
+    assert_eq!(endpoint.fetch_count(), 1);
+}
+
+#[tokio::test]
 async fn refresh_available_models_sorts_by_priority() {
     let remote_models = vec![
         remote_model("priority-low", "Low", /*priority*/ 1),
@@ -1155,7 +1258,7 @@ async fn refresh_available_models_uses_cached_remote_only_catalog_for_chatgpt_au
 }
 
 #[tokio::test]
-async fn get_model_info_uses_fallback_for_bundled_models_when_chatgpt_remote_is_authoritative() {
+async fn custom_endpoint_omitting_a_bundled_model_keeps_synthetic_metadata() {
     let remote_models = vec![remote_model(
         "chatgpt-authoritative-model-info",
         "ChatGPT Model Info",
@@ -1421,9 +1524,7 @@ async fn authoritative_catalog_refresh_failure_preserves_snapshot_and_freshness(
         let stored = cache.stored_entries();
         assert_eq!(initial.models, models);
 
-        manager
-            .refresh_if_new_etag("new-etag".to_string(), DEFAULT_HTTP_CLIENT_FACTORY)
-            .await;
+        apply_hint(&manager, EtagHint::Catalog("new-etag".into())).await;
         assert_eq!(manager.get_remote_models().await, models);
         assert_eq!(
             manager
@@ -1539,6 +1640,7 @@ async fn online_refresh_updates_access_programs_with_unchanged_etag() {
     let granted_model = ModelInfo {
         available_access_programs: Some(ModelAccessPrograms {
             daybreak_availability: Default::default(),
+            has_unknown_cyber_programs: false,
             cyber: vec![
                 CyberAccessProgram::Standard,
                 CyberAccessProgram::DaybreakBlue,
@@ -1550,6 +1652,7 @@ async fn online_refresh_updates_access_programs_with_unchanged_etag() {
         available_access_programs: Some(ModelAccessPrograms {
             cyber: Vec::new(),
             daybreak_availability: Default::default(),
+            has_unknown_cyber_programs: false,
         }),
         ..granted_model.clone()
     };
@@ -1563,7 +1666,7 @@ async fn online_refresh_updates_access_programs_with_unchanged_etag() {
     let manager = openai_manager_for_tests(codex_home.path().to_path_buf(), endpoint.clone());
 
     // Caller-specific access can change without changing the catalog ETag.
-    for model in [granted_model, revoked_model] {
+    for model in [granted_model.clone(), revoked_model] {
         let mut expected = ModelPreset::from(model.clone());
         expected.is_default = true;
         // This catalog is owned by the backend, so the fork's gateway models stay out of it.
@@ -1573,13 +1676,24 @@ async fn online_refresh_updates_access_programs_with_unchanged_etag() {
                 .await,
             vec![expected.clone()]
         );
-        assert_eq!(manager.get_remote_models().await, vec![model.clone()]);
+        assert_eq!(manager.fresh_provider_models(), Some(vec![model.clone()]));
+        assert_eq!(
+            manager.confirms_access_programs(&granted_model),
+            model == granted_model
+        );
+        assert_eq!(manager.get_remote_models().await, vec![model]);
         assert_eq!(
             manager.remote_models.read().await.entry.etag.as_deref(),
             Some("stable-catalog-etag")
         );
 
-        // A new manager must read the latest access metadata from the disk cache.
+        // An ETag can renew the picker cache, but cannot establish fresh access
+        // for an automatic retry in a new process.
+        mutate_file_cache_for_test(codex_home.path(), |entry| {
+            entry.fetched_at = Utc::now() - chrono::Duration::hours(1);
+        })
+        .await;
+        apply_hint(&manager, EtagHint::Catalog("stable-catalog-etag".into())).await;
         let cache_endpoint = TestModelsEndpoint::new(Vec::new());
         let cache_manager =
             openai_manager_for_tests(codex_home.path().to_path_buf(), cache_endpoint.clone());
@@ -1593,6 +1707,8 @@ async fn online_refresh_updates_access_programs_with_unchanged_etag() {
             vec![expected]
         );
         assert_eq!(cache_endpoint.fetch_count(), 0);
+        assert_eq!(cache_manager.fresh_provider_models(), None);
+        assert!(!cache_manager.confirms_access_programs(&granted_model));
         assert_eq!(
             cache_manager
                 .remote_models

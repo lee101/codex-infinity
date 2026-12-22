@@ -61,6 +61,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn absolute_path_string(path: &str) -> String {
@@ -2245,6 +2246,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
             cli_auth_credentials_store: None,
             chatgpt_base_url: None,
             additional_developer_instructions: None,
+            workspace_announcements: None,
             allowed_approval_policies: Some(vec![AskForApproval::Granular {
                 sandbox_approval: true,
                 rules: true,
@@ -3345,6 +3347,29 @@ fn prompt_wellbeing_results_round_trip_with_or_without_display() {
 }
 
 #[test]
+fn agent_message_without_a_saved_cwd_preserves_its_workspace_roots() {
+    let message: ThreadItemPayload = serde_json::from_value(json!({
+        "type": "agentMessage", "id": "previous", "text": "Older reply",
+        "fileEnvironment": {"environmentId": "remote", "workspaceRoots": ["/repo"]}
+    }))
+    .unwrap();
+    let ThreadItemPayload::AgentMessage {
+        file_environment, ..
+    } = message
+    else {
+        panic!("expected an assistant message");
+    };
+    assert_eq!(
+        file_environment,
+        Some(MessageFileEnvironment {
+            environment_id: String::from("remote"),
+            cwd: None,
+            workspace_roots: vec![LegacyAppPathString::from_string("/repo")],
+        })
+    );
+}
+
+#[test]
 fn core_turn_item_into_thread_item_converts_supported_variants() {
     let user_item = TurnItem::UserMessage(UserMessageItem {
         id: "user-1".to_string(),
@@ -3356,7 +3381,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             },
             CoreUserInput::Image {
                 image: CoreImageReference::Inline {
-                    image_url: "https://example.com/image.png".to_string(),
+                    image_url: Arc::from("https://example.com/image.png"),
                 },
                 detail: Some(ImageDetail::Original),
             },
@@ -3400,7 +3425,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                 },
                 UserInput::Image {
                     image: ImageReference::Inline {
-                        url: "https://example.com/image.png".to_string(),
+                        url: Arc::from("https://example.com/image.png"),
                     },
                     detail: Some(ImageDetail::Original),
                 },
@@ -3448,6 +3473,9 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         memory_citation: None,
         delivery: None,
         questions: None,
+        file_environment: None,
+        content_format: None,
+        rendering: None,
     });
 
     let agent_payload = ThreadItemPayload::from(agent_item);
@@ -3467,6 +3495,8 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
+            intelligent_ui: None,
         }
     );
 
@@ -3492,6 +3522,9 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         }),
         delivery: None,
         questions: None,
+        file_environment: None,
+        content_format: None,
+        rendering: None,
     });
 
     assert_eq!(
@@ -3516,6 +3549,8 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             }),
             delivery: None,
             questions: None,
+            file_environment: None,
+            intelligent_ui: None,
         }
     );
 
@@ -3532,14 +3567,31 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             title: "Which?".to_string(),
             options: None,
         }]),
+        file_environment: Some(MessageFileEnvironment {
+            environment_id: String::from("desktop"),
+            cwd: Some(LegacyAppPathString::from_string(r"C:\analysis\data")),
+            workspace_roots: vec![LegacyAppPathString::from_string(r"C:\analysis")],
+        }),
+        content_format: None,
+        rendering: None,
     }));
+    let wire_item = serde_json::to_value(&async_item).unwrap();
     assert_eq!(
-        serde_json::to_value(&async_item).unwrap(),
+        wire_item,
         json!({
             "type": "agentMessage", "id": "async-1", "text": "Which?", "phase": "final_answer",
             "moderation": null,
-            "memoryCitation": null, "delivery": "async", "questions": [{"title": "Which?", "options": null}]
+            "memoryCitation": null, "delivery": "async", "questions": [{"title": "Which?", "options": null}],
+            "fileEnvironment": {
+                "environmentId": "desktop",
+                "cwd": r"C:\analysis\data",
+                "workspaceRoots": [r"C:\analysis"]
+            }
         })
+    );
+    assert_eq!(
+        serde_json::from_value::<ThreadItemPayload>(wire_item).unwrap(),
+        async_item
     );
     let old_item: ThreadItemPayload = serde_json::from_value(json!({
         "type": "agentMessage", "id": "old-1", "text": "An old message"
@@ -3549,6 +3601,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         old_item,
         ThreadItemPayload::AgentMessage {
             questions: None,
+            file_environment: None,
             ..
         }
     ));
@@ -3571,6 +3624,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     let command_item = TurnItem::CommandExecution(CommandExecutionItem {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: Some("launch-environment".to_string()),
         id: "exec-1".to_string(),
         plugin_id: Some("sample@openai-curated".to_string()),
         script_path: Some("scripts/run.py".to_string()),
@@ -3597,11 +3651,17 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         duration: Some(Duration::from_millis(5)),
     });
 
+    let wire = serde_json::to_string(&command_item).expect("serialize core command");
+    assert!(!wire.contains("launch-environment"));
+    let command = ThreadItemPayload::from(command_item);
+    let wire = serde_json::to_string(&command).expect("serialize app-server command");
+    assert!(!wire.contains("launch-environment"));
     assert_eq!(
-        ThreadItemPayload::from(command_item),
+        command,
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: Some("launch-environment".to_string()),
             id: "exec-1".to_string(),
             plugin_id: Some("sample@openai-curated".to_string()),
             script_path: Some("scripts/run.py".to_string()),
@@ -3632,7 +3692,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                 text: "ok".to_string(),
             },
             codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
@@ -3656,7 +3716,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                     text: "ok".to_string(),
                 },
                 DynamicToolCallOutputContentItem::InputImage {
-                    image_url: "data:image/png;base64,AAA".to_string(),
+                    image_url: Arc::from("data:image/png;base64,AAA"),
                 },
                 DynamicToolCallOutputContentItem::InputAudio {
                     audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
@@ -3790,6 +3850,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     );
 
     let image_view_item = TurnItem::ImageView(ImageViewItem {
+        environment_id: None,
         id: "view-image-1".to_string(),
         path: PathUri::from_abs_path(&test_path_buf("/tmp/view-image.png").abs()),
     });
@@ -3797,15 +3858,17 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     assert_eq!(
         ThreadItemPayload::from(image_view_item),
         ThreadItemPayload::ImageView {
+            path_uri: None,
             id: "view-image-1".to_string(),
             path: LegacyAppPathString::from_abs_path(&test_path_buf("/tmp/view-image.png").abs()),
         }
     );
 
     let file_change_item = TurnItem::FileChange(FileChangeItem {
+        environment_cwd: None,
         id: "patch-1".to_string(),
         changes: [(
-            PathBuf::from("README.md"),
+            "README.md".into(),
             codex_protocol::protocol::FileChange::Add {
                 content: "hello\n".to_string(),
             },
@@ -3823,6 +3886,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         ThreadItemPayload::FileChange {
             id: "patch-1".to_string(),
             changes: vec![FileUpdateChange {
+                path_uri: None,
                 path: "README.md".to_string(),
                 kind: PatchChangeKind::Add,
                 diff: "hello\n".to_string(),
@@ -4021,7 +4085,7 @@ fn user_input_image_references_round_trip_with_stable_wire_shapes() {
         (
             UserInput::Image {
                 image: ImageReference::Inline {
-                    url: "data:image/png;base64,AAA".to_string(),
+                    url: Arc::from("data:image/png;base64,AAA"),
                 },
                 detail: Some(ImageDetail::High),
             },
@@ -4083,14 +4147,14 @@ fn user_input_into_core_preserves_media_fields() {
     assert_eq!(
         UserInput::Image {
             image: ImageReference::Inline {
-                url: "https://example.com/image.png".to_string(),
+                url: Arc::from("https://example.com/image.png"),
             },
             detail: Some(ImageDetail::Original),
         }
         .into_core(),
         CoreUserInput::Image {
             image: CoreImageReference::Inline {
-                image_url: "https://example.com/image.png".to_string(),
+                image_url: Arc::from("https://example.com/image.png"),
             },
             detail: Some(ImageDetail::Original),
         }
@@ -5291,7 +5355,7 @@ fn dynamic_tool_response_serializes_text_image_and_audio_content_items() {
                 text: "dynamic-ok".to_string(),
             },
             DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
@@ -5671,6 +5735,42 @@ fn thread_settings_update_params_preserve_explicit_null_service_tier() {
     let serialized_without_override =
         serde_json::to_value(&without_override).expect("params should serialize");
     assert_eq!(serialized_without_override.get("serviceTier"), None);
+}
+
+#[test]
+fn thread_start_disables_implicit_project_trust_only_when_requested() {
+    for input in [json!({}), json!({ "disableImplicitProjectTrust": false })] {
+        let params: ThreadStartParams = serde_json::from_value(input).unwrap();
+        assert_eq!(params, ThreadStartParams::default());
+        assert_eq!(
+            crate::experimental_api::ExperimentalApi::experimental_reason(&params),
+            None
+        );
+        assert!(
+            serde_json::to_value(params)
+                .unwrap()
+                .get("disableImplicitProjectTrust")
+                .is_none()
+        );
+    }
+
+    let params: ThreadStartParams = serde_json::from_value(json!({
+        "disableImplicitProjectTrust": true,
+        "sessionStartSource": "clear",
+    }))
+    .unwrap();
+    assert_eq!(
+        params,
+        ThreadStartParams {
+            disable_implicit_project_trust: true,
+            session_start_source: Some(ThreadStartSource::Clear),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        crate::experimental_api::ExperimentalApi::experimental_reason(&params),
+        Some("thread/start.disableImplicitProjectTrust")
+    );
 }
 
 #[test]

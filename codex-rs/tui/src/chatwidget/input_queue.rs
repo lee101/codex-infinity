@@ -53,6 +53,9 @@ pub(super) struct InputQueueState {
     /// fresh user turn instead of restoring them into the composer.
     pub(super) submit_pending_steers_after_interrupt: bool,
     pub(super) suppress_queue_autosend: bool,
+    /// Don't let a queued command replace a picker opened during a turn.
+    pub(super) wait_for_picker: bool,
+    pub(super) picker_handoff: std::sync::Weak<()>,
     /// Independent of settings suppression, which a drained event can set.
     pub(super) resume_handoff: std::sync::Weak<()>,
     pub(super) transcript_copy: std::sync::Weak<crate::copy_input_guard::CopyInputGuard>,
@@ -125,6 +128,10 @@ impl InputQueueState {
         self.queued_user_messages
             .iter()
             .any(QueuedUserMessage::is_unconfirmed)
+            || self
+                .pending_steers
+                .iter()
+                .any(|steer| steer.needs_confirmation)
     }
 
     pub(super) fn has_queued_follow_up_messages(&self) -> bool {
@@ -204,6 +211,7 @@ mod tests {
             client_id: "test-submission".to_string(),
             admitted_turn_id: None,
             retry_on_interrupt: false,
+            needs_confirmation: false,
             optimistically_rendered: false,
             user_message: UserMessage::from("pending"),
             history_record: UserMessageHistoryRecord::UserMessageText,

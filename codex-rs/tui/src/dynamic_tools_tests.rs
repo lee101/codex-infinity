@@ -145,9 +145,372 @@ async fn call_tool(
         },
         Features::with_defaults(),
         status_receiver,
-        /*app_event_tx*/ None,
+        /*origin*/ None,
     )
     .await
+}
+
+#[tokio::test]
+async fn cancelling_discovery_releases_new_and_unclaimed_resumed_threads() {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
+    use codex_app_server_client::CloudOperation;
+
+    for resumed in [false, true] {
+        let id = ThreadId::new();
+        let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 1);
+        let client = AppServerClient::Cloud(client);
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let tx = AppEventSender::new(tx);
+        let lock = tx.background_resumes.for_thread(id);
+        let (target, registration) = if resumed {
+            (
+                PendingTarget::Resumed(tx, id),
+                Some(lock.clone().lock_owned().await),
+            )
+        } else {
+            (PendingTarget::New(id.to_string()), None)
+        };
+        let mut subscription = PendingSubscription {
+            handle: client.request_handle(),
+            target: Some(target),
+            registration,
+        };
+        let mut tool = Box::pin(async move {
+            subscription
+                .validate(std::future::pending::<Result<(), String>>())
+                .await
+        });
+        assert!(futures::poll!(&mut tool).is_pending());
+        drop(tool);
+        tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+            if resumed {
+                let Some(AppEvent::DynamicToolResumeFailed { thread_id, release, .. }) = events.recv().await else {
+                    panic!("expected a subscription ownership check");
+                };
+                assert_eq!(thread_id, id);
+                assert!(lock.try_lock().is_err());
+                release.send(Default::default()).unwrap();
+            }
+            let command = commands.recv().await.unwrap();
+            let CloudOperation::Request(request) = command.operation else {
+                panic!("expected an unsubscribe request");
+            };
+            assert!(matches!(*request, ClientRequest::ThreadUnsubscribe { params, .. } if params.thread_id == id.to_string()));
+            command.response.send(Ok(Ok(json!({"status": "unsubscribed"})))).unwrap();
+            assert!(!*lock.lock().await);
+        }).await.unwrap();
+    }
+}
+
+fn background_thread(id: ThreadId) -> Value {
+    json!({
+        "id": id, "sessionId": "session", "preview": "", "ephemeral": false,
+        "modelProvider": "openai", "createdAt": 0, "updatedAt": 0,
+        "status": {"type": "idle"}, "cwd": "/workspace", "cliVersion": "",
+        "source": "cli", "turns": []
+    })
+}
+
+#[tokio::test]
+async fn cancelled_registration_waits_for_the_ui_before_releasing_ownership() {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
+
+    for accepted in [false, true] {
+        let id = ThreadId::new();
+        let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 1);
+        let client = AppServerClient::Cloud(client);
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let tx = AppEventSender::new(tx);
+        let lock = tx.background_resumes.for_thread(id);
+        let subscription = PendingSubscription {
+            handle: client.request_handle(),
+            target: Some(PendingTarget::Resumed(tx.clone(), id)),
+            registration: Some(lock.clone().lock_owned().await),
+        };
+        let thread = serde_json::from_value(background_thread(id)).unwrap();
+        let registration =
+            register_background_thread(Some(&tx), thread, /*task_tools_available*/ false);
+        let mut tool = Box::pin(subscription.acknowledge(registration));
+        assert!(futures::poll!(&mut tool).is_pending());
+        let AppEvent::DynamicToolThreadStarted { registered, .. } = events.try_recv().unwrap()
+        else {
+            panic!("expected registration");
+        };
+        drop(tool);
+        assert!(lock.try_lock().is_err());
+        tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+            if accepted {
+                registered.send(()).unwrap();
+            } else {
+                drop(registered);
+                let Some(AppEvent::DynamicToolResumeFailed {
+                    thread_id, release, ..
+                }) = events.recv().await
+                else {
+                    panic!("a rejected registration must check for existing subscribers");
+                };
+                assert_eq!(thread_id, id);
+                // A live UI subscriber retains ownership on this backend.
+                drop(release);
+            }
+            assert_eq!(*lock.lock().await, accepted);
+        })
+        .await
+        .unwrap();
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_background_discovery_does_not_block_validation() {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
+
+    for attached in [true, false] {
+        // Keep the host connected without answering any discovery request.
+        let (client, _commands, _events) = CloudClient::channel(/*capacity*/ 2);
+        let client = AppServerClient::Cloud(client);
+        let mut features = Features::with_defaults();
+        features.set_enabled(Feature::CliDaybreak, !attached);
+        let mut thread: Thread =
+            serde_json::from_value(background_thread(ThreadId::new())).unwrap();
+        thread.attached_to_thread_id = attached.then(|| ThreadId::new().to_string());
+        let error = tokio::time::timeout(
+            Duration::from_secs(/*secs*/ 6),
+            background_turn_program(
+                &features,
+                &client.request_handle(),
+                &thread,
+                BackgroundModel {
+                    model: "test",
+                    provider: "openai",
+                    supports_selector: true,
+                },
+                Some(true),
+                BackgroundConfig::Resumed(&thread.cwd),
+            ),
+        )
+        .await
+        .expect("discovery blocked validation")
+        .unwrap_err();
+        if attached {
+            assert!(
+                error.contains("Could not verify Standard access"),
+                "{error}"
+            );
+        } else {
+            assert!(error.contains("Account discovery timed out"), "{error}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_resume_config_leaves_automatic_daybreak_with_the_host() {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
+    use codex_app_server_client::CloudOperation;
+
+    let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 2);
+    let client = AppServerClient::Cloud(client);
+    let handle = client.request_handle();
+    let mut thread: Thread = serde_json::from_value(background_thread(ThreadId::new())).unwrap();
+    thread.daybreak_program_propagation_enrolled = Some(true);
+    let mut features = Features::with_defaults();
+    features.set_enabled(Feature::CliDaybreak, /*enabled*/ true);
+    let lookup = background_turn_program(
+        &features,
+        &handle,
+        &thread,
+        BackgroundModel {
+            model: "test",
+            provider: "openai",
+            supports_selector: true,
+        },
+        /*enabled*/ None,
+        BackgroundConfig::Resumed(&thread.cwd),
+    );
+    let host = async {
+        loop {
+            let command = commands.recv().await.unwrap();
+            let CloudOperation::Request(request) = command.operation else {
+                panic!("expected a request");
+            };
+            let response = match *request {
+                ClientRequest::GetAccount { .. } => json!({
+                    "account": {"type": "chatgpt", "email": null, "planType": "plus"},
+                    "requiresOpenaiAuth": true,
+                }),
+                ClientRequest::ModelList { .. } => json!({"data": [{
+                    "id": "test", "model": "test", "displayName": "Test", "description": "",
+                    "hidden": false, "supportedReasoningEfforts": [],
+                    "defaultReasoningEffort": "medium", "isDefault": true,
+                    "availableAccessPrograms": {"cyber": ["daybreakBlue"]}
+                }], "nextCursor": null}),
+                // Hold the response channel open while the config probe times out.
+                ClientRequest::ConfigRead { .. } => break command.response,
+                _ => panic!("unexpected background request"),
+            };
+            command.response.send(Ok(Ok(response))).unwrap();
+        }
+    };
+    let (program, _pending) = tokio::time::timeout(Duration::from_secs(/*secs*/ 6), async {
+        tokio::join!(lookup, host)
+    })
+    .await
+    .expect("config discovery blocked the turn");
+    assert_eq!(program.unwrap(), None);
+}
+
+#[tokio::test]
+async fn failed_background_validation_releases_only_the_requested_subscription() {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
+    use codex_app_server_client::CloudOperation;
+    use codex_app_server_protocol::JSONRPCErrorError;
+    use std::sync::Arc;
+
+    for (mismatch, saved, required, account) in [
+        (false, None, false, "chatgpt"),
+        (false, None, false, "gateway"),
+        (true, None, false, "chatgpt"),
+        (false, Some(false), false, "chatgpt"),
+        (false, Some(true), false, "chatgpt"),
+        (false, Some(false), false, "unavailable"),
+        (false, Some(false), false, "apiKey"),
+        (false, Some(false), true, "unavailable"),
+        (false, Some(false), true, "missing"),
+        (false, Some(false), true, "apiKey"),
+        (false, Some(true), false, "apiKey"),
+        (false, Some(true), false, "legacyKey"),
+        (false, Some(false), true, "gcp"),
+    ] {
+        let target = ThreadId::new();
+        let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 4);
+        let client = AppServerClient::Cloud(client);
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let tx = AppEventSender::new(tx);
+        let mut features = Features::with_defaults();
+        // Both attached-chat cases require catalog validation but no account lookup.
+        let provider = if account == "gateway" {
+            "gateway"
+        } else {
+            "openai"
+        };
+        features.set_enabled(
+            Feature::CliDaybreak,
+            saved.is_some() || provider == "gateway",
+        );
+        let caller = client.request_handle();
+        let mut call = Box::pin(execute_inner(
+            caller.clone(),
+            &caller,
+            DynamicToolCallParams {
+                supported_result_format: None,
+                thread_id: ThreadId::new().to_string(),
+                turn_id: "turn".into(),
+                call_id: "call".into(),
+                namespace: Some(NAMESPACE.into()),
+                tool: "send_message_to_thread".into(),
+                arguments: json!({"threadId": target, "prompt": "hello"}),
+            },
+            ThreadStartParams::default(),
+            features,
+            broadcast::channel(/*capacity*/ 1).1,
+            Some(ToolOrigin::AppServer(&tx)),
+        ));
+        let mut released = false;
+        let error = loop {
+            tokio::select! {
+                result = &mut call => break result.unwrap_err(),
+                event = events.recv() => {
+                    let Some(AppEvent::DynamicToolResumeFailed { thread_id, release, .. }) = event else {
+                        panic!("a rejected turn must not register a task");
+                    };
+                    assert_eq!(thread_id, target);
+                    release.send(Arc::default()).unwrap();
+                }
+                Some(command) = commands.recv() => {
+                    let CloudOperation::Request(request) = command.operation else {
+                        panic!("expected a request");
+                    };
+                    let mut thread = background_thread(target);
+                    let response = match *request {
+                        ClientRequest::ThreadRead { .. } => {
+                            if saved.is_some() {
+                                thread["daybreakEnabled"] = json!(saved);
+                            } else {
+                                thread["attachedToThreadId"] = json!(ThreadId::new());
+                            }
+                            Ok(json!({"thread": thread}))
+                        }
+                        ClientRequest::ThreadResume { .. } => {
+                            if mismatch {
+                                thread["id"] = json!(ThreadId::new());
+                            }
+                            Ok(json!({"thread": thread, "model": "test", "modelProvider": provider,
+                                "cwd": "/workspace", "approvalPolicy": "never", "approvalsReviewer": "user",
+                                "sandbox": {"type": "readOnly"}}))
+                        }
+                        ClientRequest::ModelList { .. } if required || (account == "apiKey" && saved == Some(true)) =>
+                            Ok(json!({"data": [{
+                                "id": "test", "model": "test", "displayName": "Test", "description": "",
+                                "hidden": false, "supportedReasoningEfforts": [],
+                                "defaultReasoningEffort": "medium", "isDefault": true,
+                                "availableAccessPrograms": {"cyber": if required {
+                                    vec!["daybreakBlue"]
+                                } else {
+                                    vec!["standard", "daybreakBlue"]
+                                }}
+                            }], "nextCursor": null})),
+                        ClientRequest::ModelList { .. } if !mismatch => Err(JSONRPCErrorError {
+                            code: -32603, message: "catalog unavailable".into(), data: None
+                        }),
+                        ClientRequest::GetAccount { .. } if !mismatch && saved.is_some() => match account {
+                            "unavailable" => Err(JSONRPCErrorError {
+                                code: -32603, message: "account unavailable".into(), data: None
+                            }),
+                            "missing" => Ok(json!({"account": null, "requiresOpenaiAuth": true})),
+                            "legacyKey" => Ok(json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true})),
+                            "chatgpt" => Ok(json!({"account": {"type": "chatgpt", "email": null, "planType": "plus"}, "requiresOpenaiAuth": true})),
+                            kind => Ok(json!({"account": {"type": kind}, "requiresOpenaiAuth": true})),
+                        },
+                        ClientRequest::ExperimentalFeatureList { .. } if account == "apiKey" => Err(JSONRPCErrorError {
+                            code: -32603, message: "features unavailable".into(), data: None
+                        }),
+                        ClientRequest::ExperimentalFeatureList { .. } if account == "legacyKey" => Err(JSONRPCErrorError {
+                            code: -32601, message: "method not found".into(), data: None
+                        }),
+                        ClientRequest::ThreadUnsubscribe { params, .. } => {
+                            assert_eq!(params.thread_id, target.to_string());
+                            released = true;
+                            Ok(json!({"status": "unsubscribed"}))
+                        }
+                        _ => panic!("unexpected request during validation"),
+                    };
+                    command.response.send(Ok(response)).unwrap();
+                }
+            }
+        };
+        assert!(released, "{error}");
+        let expected = if mismatch {
+            "different thread"
+        } else if saved == Some(true) && account == "apiKey" {
+            "Could not verify Daybreak API-key forwarding"
+        } else if required {
+            "test requires Daybreak"
+        } else if saved.is_some() {
+            "Could not verify the saved Daybreak choice"
+        } else {
+            "Could not verify Standard access"
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Value {
+    summarize_turn(turn, include_outputs, output_chars, &mut HashMap::new())
 }
 
 fn response_json(response: DynamicToolCallResponse) -> Value {
@@ -179,6 +542,8 @@ async fn read_thread_returns_the_newest_twenty_items_in_order() -> color_eyre::R
             )
             .await,
         );
+        assert_eq!(read["pathScope"], "source chat only");
+        assert_eq!(read["ownerGroupScope"], "this response only");
         let ids = read["turns"][0]["items"]
             .as_array()
             .unwrap()
@@ -278,6 +643,7 @@ stream_max_retries = 0
     .await;
     let expected = response_json(result.clone());
     assert_eq!(expected["truncated"], true);
+    assert_eq!(expected["pathScope"], "source chat only");
     assert_eq!(
         expected["turns"][0]["items"],
         json!([{
@@ -333,17 +699,26 @@ stream_max_retries = 0
 
 #[test]
 fn delegated_prompts_match_desktop_xml_contract() {
-    let output = FunctionCallOutputBody::Text(delegated_prompt("thread-1", "Check status"));
-    for namespace in ["codex_tui", "codex_app"] {
+    for (namespace, kind, expected) in [
+        ("codex_tui", Some(FunctionCallOutputKind::Delegation), true),
+        ("codex_app", None, true),
+        ("codex_app", Some(FunctionCallOutputKind::ToolResult), false),
+        ("codex_app", Some(FunctionCallOutputKind::Automation), false),
+        ("untrusted", Some(FunctionCallOutputKind::Delegation), false),
+    ] {
+        let item = ThreadItemPayload::FunctionCallOutput {
+            id: "delivery".into(),
+            name: "send_message_to_thread".into(),
+            namespace: Some(namespace.into()),
+            output: FunctionCallOutputBody::Text(delegated_prompt("thread-1", "Check status")),
+            kind,
+            is_steer: false,
+        };
         assert_eq!(
-            parse_delegated_tool_output("send_message_to_thread", Some(namespace), &output),
-            Some(("thread-1".to_string(), "Check status".to_string()))
+            parse_delegated_tool_output(&item),
+            expected.then(|| ("thread-1".to_string(), "Check status".to_string()))
         );
     }
-    assert_eq!(
-        parse_delegated_tool_output("send_message_to_thread", Some("untrusted"), &output),
-        None
-    );
     assert_eq!(
         delegated_prompt("thread-1", "Check <main> & report > status"),
         "<codex_delegation>\n  <source_thread_id>thread-1</source_thread_id>\n  <input>Check &lt;main&gt; &amp; report &gt; status</input>\n</codex_delegation>"
@@ -383,7 +758,23 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
                 "revisedPrompt": "a cat", "result": "image bytes"},
             {"type": "enteredReviewMode", "id": "review-1", "review": "review changes"},
             {"type": "functionCallOutput", "id": "delegation-1", "name": "send_message_to_thread",
-                "namespace": "codex_tui", "output": delegated_prompt("source-2", "Follow <up> & report")}
+                "namespace": "codex_tui", "output": delegated_prompt("source-2", "Follow <up> & report")},
+            {"type": "functionCallOutput", "id": "prompt-1", "name": "assign", "namespace": "tasks",
+                "kind": "delegation", "isSteer": true, "output": "Check the build"},
+            {"type": "functionCallOutput", "id": "receipt-1", "name": "assign", "namespace": "tasks",
+                "kind": "toolResult", "output": "Delivery confirmed"},
+            {"type": "functionCallOutput", "id": "automation-1", "name": "send_message_to_thread",
+                "namespace": "codex_tui", "kind": "automation",
+                "output": delegated_prompt("source-3", "Scheduled work")},
+            {"type": "functionCallOutput", "id": "compact", "name": "assign", "namespace": "tasks",
+                "kind": "delegation", "output": concat!(
+                    "<codex_delegation><source_thread_id>source-4</source_thread_id>",
+                    "<source_orbit_id>orbit</source_orbit_id>",
+                    "<input>Check &lt;main&gt; &amp; report</input></codex_delegation>"
+                )},
+            {"type": "functionCallOutput", "id": "handoff", "name": "handoff_thread",
+                "namespace": "codex_app", "kind": "delegation",
+                "output": delegated_prompt("source-5", "Continue <review>")}
         ]
     }))?;
 
@@ -418,7 +809,16 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
             {"type": "functionCallOutput", "id": "delegation-1", "name": "send_message_to_thread",
                 "namespace": "codex_tui", "codexDelegation": {
                     "sourceThreadId": "source-2", "input": "Follow <up> & report"
-                }}
+                }},
+            {"type": "functionCallOutput", "id": "prompt-1", "name": "assign", "namespace": "tasks",
+                "prompt": "Check the build"},
+            {"type": "functionCallOutput", "id": "receipt-1", "name": "assign", "namespace": "tasks"},
+            {"type": "functionCallOutput", "id": "automation-1", "name": "send_message_to_thread",
+                "namespace": "codex_tui"},
+            {"type": "functionCallOutput", "id": "compact", "name": "assign", "namespace": "tasks",
+                "prompt": "Check <main> & report"},
+            {"type": "functionCallOutput", "id": "handoff", "name": "handoff_thread",
+                "namespace": "codex_app", "prompt": "Continue <review>"}
         ])
     );
 
@@ -439,6 +839,10 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
         full["items"][8]["result"],
         json!({"text": "image bytes", "truncated": false})
     );
+    assert_eq!(
+        full["items"][13]["output"],
+        json!({"text": delegated_prompt("source-3", "Scheduled work"), "truncated": false})
+    );
 
     let no_outputs = turn_summary(
         &turn, /*include_outputs*/ true, /*output_chars*/ 0,
@@ -452,6 +856,53 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
         no_outputs["items"][8]["result"],
         json!({"text": "", "truncated": true, "originalChars": 11})
     );
+    Ok(())
+}
+
+#[test]
+fn reading_another_chats_remote_history_does_not_export_its_selectors() -> color_eyre::Result<()> {
+    let turn: Turn = serde_json::from_value(json!({
+        "id": "turn-1", "status": "completed",
+        "items": [
+            {"type": "fileChange", "id": "edit", "status": "completed",
+             "changes": [{"path": "/a", "pathUri": "env://source-machine/a", "kind": {"type": "add"}, "diff": ""},
+                         {"path": "/C:/old", "kind": {"type": "update", "move_path": "/b", "movePathUri": "env://source-machine/b"}, "diff": ""}]},
+            {"type": "imageView", "id": "view", "path": "/a", "pathUri": "env://source-machine/a"},
+            {"type": "imageGeneration", "id": "image", "status": "completed", "fileId": "file-result",
+             "savedPath": "/a", "savedPathUri": "env://source-machine/a"},
+            {"type": "imageGeneration", "id": "uri", "status": "completed", "fileId": "file-uri",
+             "savedPathUri": "env://source-machine/a%FE"},
+            {"type": "imageView", "id": "other", "path": "file:///a%FE", "pathUri": "env://other-machine/a%FE"},
+            {"type": "imageGeneration", "id": "legacy", "status": "completed", "fileId": "file-legacy",
+             "savedPathDisplay": r"C:\work\a.png"},
+            {"type": "imageGeneration", "id": "private", "status": "completed", "fileId": "file-private",
+             "savedPathDisplay": "[private-machine] /tmp/a.png"}
+        ]
+    }))?;
+    for include_outputs in [false, true] {
+        let summary = turn_summary(&turn, include_outputs, DEFAULT_OUTPUT_CHARS);
+        assert!(!summary.to_string().contains("-machine"));
+        let items = &summary["items"];
+        assert_eq!(items[0]["changes"][0]["path"], "/a");
+        assert_eq!(items[1]["path"], "/a");
+        assert_eq!(items[2]["savedPath"], "/a");
+        assert!(items[3]["savedPath"].is_null());
+        assert_eq!(items[3]["savedPathDisplay"], "file:///a%FE");
+        assert!(items[4].get("path").is_none());
+        assert_eq!(items[4]["displayPath"], "file:///a%FE");
+        assert_eq!(items[5]["savedPathDisplay"], r"C:\work\a.png");
+        let owner = &items[1]["ownerGroup"];
+        assert!(owner.is_number());
+        assert_eq!(owner, &items[0]["changes"][0]["ownerGroup"]);
+        assert_eq!(owner, &items[0]["changes"][1]["ownerGroup"]);
+        assert_eq!(
+            items[0]["changes"][1]["kind"],
+            json!({"type":"update", "move_path":"/b"})
+        );
+        assert_eq!(owner, &items[2]["ownerGroup"]);
+        assert!(items[4]["ownerGroup"].is_number());
+        assert_ne!(owner, &items[4]["ownerGroup"]);
+    }
     Ok(())
 }
 
@@ -897,4 +1348,33 @@ async fn task_creation_and_followup_start_background_turns() -> color_eyre::Resu
 
     server.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn non_openai_background_turn_skips_discovery() {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
+    use futures::FutureExt;
+
+    let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 2);
+    let client = AppServerClient::Cloud(client);
+    let mut features = Features::with_defaults();
+    features.set_enabled(Feature::CliDaybreak, /*enabled*/ true);
+    let thread: Thread = serde_json::from_value(background_thread(ThreadId::new())).unwrap();
+    let program = background_turn_program(
+        &features,
+        &client.request_handle(),
+        &thread,
+        BackgroundModel {
+            model: "test",
+            provider: "gateway",
+            supports_selector: true,
+        },
+        Some(true),
+        BackgroundConfig::Resumed(&thread.cwd),
+    )
+    .now_or_never()
+    .expect("an ineligible turn must not wait for discovery");
+    assert_eq!(program.unwrap(), None);
+    assert!(commands.try_recv().is_err());
 }

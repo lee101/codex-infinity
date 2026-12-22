@@ -1,13 +1,14 @@
 //! Native client for Codex Cloud threads, using shared transport policy for gRPC and voice signaling.
 //!
-//! Credentials and account selection belong to the caller. Requests are never retried:
-//! a timeout or disconnect can leave Resume admitted. Attach delivers live events only;
-//! dropping its stream detaches without interrupting the thread or answering approvals.
+//! Credentials and account selection belong to the caller. Only reads and initial Attach
+//! setup may retry a malformed status. Resume and mutations may already have been admitted.
+//! Dropping a live stream detaches without interrupting the thread or answering approvals.
 
 mod activation;
 mod activation_wire;
 mod discovery;
 mod environments;
+mod fork;
 mod history;
 mod history_wire;
 mod item_wire;
@@ -16,6 +17,7 @@ mod prewarm;
 mod realtime;
 mod transcript;
 mod transcript_wire;
+mod transport;
 mod turns;
 mod turns_wire;
 mod types;
@@ -60,6 +62,7 @@ pub use items::CommandSummary;
 pub use items::ItemLifecycle;
 pub use items::ItemStatus;
 pub use items::ItemSummary;
+pub use items::MessageFileEnvironment;
 pub use prewarm::EnvironmentSelection;
 pub use prewarm::ProjectEnvironment;
 pub use realtime::RealtimeConnection;
@@ -73,6 +76,7 @@ pub use transcript::TranscriptUpdate;
 pub use transcript::TurnFailure;
 pub use transcript::TurnStatus;
 pub use transcript::TurnSummary;
+pub use transcript::VoiceEvent;
 pub use turns::AddUserMessageRequest;
 pub use turns::Admission;
 pub use turns::AdmissionOutcome;
@@ -91,65 +95,53 @@ pub use types::RpcStatus;
 
 use bytes::Bytes;
 use bytes::BytesMut;
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClient;
-use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
-use codex_http_client::RouteAwareClientPool;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use http_body_util::BodyExt;
 use prost::Message;
-use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
-use tonic::body::Body;
 use tonic::client::Grpc;
 use tonic_prost::ProstCodec;
-use tower::service_fn;
-use tower::util::BoxCloneSyncService;
+use transport::HttpPool;
+use transport::Transport;
 use url::Url;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
-const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MODEL_CATALOG_BYTES: usize = 1024 * 1024;
-type Transport = BoxCloneSyncService<http::Request<Body>, http::Response<Body>, io::Error>;
 
 /// One fixed origin and account. Construct a new client when credentials change.
 /// Supply a trusted native gRPC origin, without a path (not the HTTP `/grpc` gateway).
 #[derive(Clone)]
 pub struct Client {
     grpc: Grpc<Transport>,
-    http: HttpClient,
+    http: Arc<HttpPool>,
     model_catalog_url: Url,
     factory: HttpClientFactory,
     credentials: Credentials,
 }
 
 impl Client {
-    async fn raw_unary<T: prost::Message + Send + 'static>(
+    async fn read_unary<T: prost::Message + Clone + Send + 'static>(
         &self,
         value: T,
         path: &'static str,
     ) -> Result<bytes::Bytes, Error> {
-        let mut grpc = self.grpc.clone();
-        let mut request = tonic::Request::new(value);
-        *request.metadata_mut() =
-            tonic::metadata::MetadataMap::from_headers(self.credentials.headers.clone());
-        let response = tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            grpc.unary(
-                request,
-                http::uri::PathAndQuery::from_static(path),
-                wire::RawResponseCodec::<T>(std::marker::PhantomData),
-            ),
-        )
+        transport::read_with_retry(&self.credentials, value, |request| async move {
+            self.grpc
+                .clone()
+                .unary(
+                    request,
+                    http::uri::PathAndQuery::from_static(path),
+                    wire::RawResponseCodec::<T>(std::marker::PhantomData),
+                )
+                .await
+        })
         .await
-        .map_err(|_| Error::Timeout)?
-        .map_err(Error::from)?;
-        Ok(response.into_inner())
     }
 
     pub fn new(
@@ -183,43 +175,15 @@ impl Client {
         {
             return Err(Error::InvalidEndpoint);
         }
-        let builder = HttpClientBuilder::new()
-            .without_redirects()
-            .without_request_logging()
-            .http2_prior_knowledge()
-            .http2_keep_alive(HTTP2_KEEP_ALIVE_INTERVAL, HTTP2_KEEP_ALIVE_TIMEOUT)
-            .connect_timeout(Duration::from_secs(30));
-        let http = if local_http {
-            // Plaintext credentials must never leave loopback through an outbound proxy.
-            builder.build_direct().map_err(|_| Error::ClientBuild)?
-        } else {
-            RouteAwareClientPool::with_builder(factory.clone(), ClientRouteClass::Api, builder)
-                .into_client()
-        };
+        let http = HttpPool::new(factory, &endpoint)?;
         let origin = endpoint
             .as_str()
             .parse()
             .map_err(|_| Error::InvalidEndpoint)?;
-        let grpc_http = http.clone();
-        let transport = service_fn(move |request: http::Request<Body>| {
-            let http = grpc_http.clone();
-            async move {
-                let (parts, body) = request.into_parts();
-                let response = http
-                    .request(parts.method, parts.uri.to_string())
-                    .version(parts.version)
-                    .headers(parts.headers)
-                    .body_stream(body.into_data_stream())
-                    .send()
-                    .await
-                    .map_err(|_| io::Error::other("gRPC transport failed"))?;
-                Ok(response.into_http_response().map(Body::new))
-            }
-        });
         let mut model_catalog_url = endpoint;
         model_catalog_url.set_path("/v2/models");
         Ok(Self {
-            grpc: Grpc::with_origin(BoxCloneSyncService::new(transport), origin)
+            grpc: Grpc::with_origin(http.transport(), origin)
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
             http,
@@ -271,6 +235,7 @@ impl Client {
         }
         let mut response = self
             .http
+            .current()
             .get(url)
             .headers(self.credentials.headers.clone())
             .timeout(MODEL_CATALOG_TIMEOUT)
@@ -316,7 +281,7 @@ impl Client {
     }
 
     async fn read_thread_payload(&self, thread_id: &str) -> Result<Bytes, Error> {
-        self.raw_unary(
+        self.read_unary(
             wire::ThreadIdRequest {
                 thread_id: thread_id.to_owned(),
             },
@@ -359,6 +324,38 @@ impl Client {
         wire::EmptyResponse::decode(payload)
             .map_err(|_| MutationError::OutcomeUnknown(Error::InvalidResponse))?;
         Ok(())
+    }
+
+    /// Export saved Cloud history once. The caller must obtain explicit sharing consent.
+    /// The returned Sentry event ID is distinct from the reported thread ID.
+    pub async fn upload_feedback_with_history(
+        &self,
+        thread_id: &str,
+        classification: &str,
+        reason: Option<&str>,
+    ) -> Result<String, MutationError> {
+        if thread_id.trim().is_empty() {
+            return Err(MutationError::InvalidRequest);
+        }
+        let payload = self
+            .mutate(
+                wire::UploadFeedbackRequest {
+                    thread_id: thread_id.to_owned(),
+                    classification: classification.to_owned(),
+                    reason: reason.map(str::to_owned),
+                    include_logs: true,
+                    internal_safety_share_consent: "v1".to_owned(),
+                },
+                "/oaiproto.codex_app_server_backend.ThreadService/UploadFeedback",
+            )
+            .await?;
+        let id = wire::UploadFeedbackResponse::decode(payload)
+            .map_err(|_| MutationError::OutcomeUnknown(Error::InvalidResponse))?
+            .sentry_event_id;
+        if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(MutationError::OutcomeUnknown(Error::InvalidResponse));
+        }
+        Ok(id)
     }
 
     /// Archives a conversation using the current account, without opening an attachment.
@@ -411,30 +408,33 @@ impl Client {
         &self,
         thread_id: &str,
     ) -> Result<BoxStream<'static, Result<Event, Error>>, Error> {
-        let mut grpc = self.grpc.clone();
-        let mut request = tonic::Request::new(wire::ThreadIdRequest {
+        let request = wire::ThreadIdRequest {
             thread_id: thread_id.to_owned(),
-        });
-        *request.metadata_mut() =
-            tonic::metadata::MetadataMap::from_headers(self.credentials.headers.clone());
-        let response = tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            grpc.server_streaming(
-                request,
-                http::uri::PathAndQuery::from_static(
-                    "/oaiproto.codex_app_server_backend.ThreadService/Attach",
-                ),
-                ProstCodec::<wire::ThreadIdRequest, wire::AttachResponse>::default(),
-            ),
-        )
-        .await
-        .map_err(|_| Error::Timeout)?
-        .map_err(Error::from)?;
-        let mut stream = response.into_inner();
+        };
+        let mut stream =
+            transport::read_with_retry(&self.credentials, request, |request| async move {
+                let mut response = self
+                    .grpc
+                    .clone()
+                    .server_streaming(
+                        request,
+                        http::uri::PathAndQuery::from_static(
+                            "/oaiproto.codex_app_server_backend.ThreadService/Attach",
+                        ),
+                        ProstCodec::<wire::ThreadIdRequest, wire::AttachResponse>::default(),
+                    )
+                    .await?
+                    .map(StreamExt::peekable);
+                // Check for trailers already available at setup without waiting for
+                // an idle thread or consuming its first event. Never retry after handoff.
+                let _ = Pin::new(response.get_mut()).peek().now_or_never();
+                Ok(response)
+            })
+            .await?;
         let thread_id = thread_id.to_owned();
         Ok(async_stream::try_stream! {
-            while let Some(message) = stream.message().await.map_err(Error::from)? {
-                yield match message.event.ok_or(Error::InvalidResponse)? {
+            while let Some(message) = stream.next().await {
+                yield match message?.event.ok_or(Error::InvalidResponse)? {
                     wire::Payload::Notification(bytes) => {
                         match TranscriptEvent::decode(&thread_id, &bytes)? {
                             Some(event) => Event::Transcript(Box::new(event)),

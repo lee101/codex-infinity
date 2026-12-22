@@ -65,7 +65,7 @@ impl ResponseResampling {
         };
         match event {
             ResponseEvent::OutputItemDone(item) => {
-                let dispatch = !matches!(router.build_tool_call(item.clone()), Ok(None));
+                let dispatch = !matches!(router.build_tool_call(&item), Ok(None));
                 review.output.push(item);
                 if dispatch {
                     // Tool calls proceed immediately, with their preceding reasoning.
@@ -91,7 +91,8 @@ impl ResponseResampling {
             | ResponseEvent::GuardianAssessment(_)
             | ResponseEvent::ServerReasoningIncluded(_)
             | ResponseEvent::RateLimits(_)
-            | ResponseEvent::ModelsEtag(_) => {}
+            | ResponseEvent::ModelsEtag(_)
+            | ResponseEvent::ModelEtag(_) => {}
         }
         Some(event)
     }

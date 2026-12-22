@@ -11,6 +11,8 @@ use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
+use codex_app_server_protocol::HooksListParams;
+use codex_app_server_protocol::HooksListResponse;
 use codex_app_server_protocol::JSONRPCError;
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::JSONRPCNotification;
@@ -39,6 +41,7 @@ use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol::ThreadStartSource;
 use codex_app_server_protocol::ThreadStartedNotification;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadStatusChangedNotification;
@@ -107,7 +110,7 @@ async fn start_thread_with_model(
 }
 
 #[tokio::test]
-async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
+async fn thread_start_reports_daybreak_propagation_for_legacy_clients() -> Result<()> {
     #[derive(Debug)]
     enum Policy {
         Enabled,
@@ -137,12 +140,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
             .with_env_overrides(&[("CODEX_SQLITE_HOME", None)])
             .build_initialized()
             .await?;
-        let cases: &[(Option<bool>, bool)] = match policy {
-            Policy::Enabled => &[(None, true), (Some(false), false), (Some(true), true)],
-            Policy::Required => &[(Some(false), true)],
-            Policy::Disabled => &[(Some(true), false)],
-        };
-        for &(requested, expected) in cases {
+        for requested in [None, Some(false), Some(true)] {
             let started = server
                 .start_thread(ThreadStartParams {
                     thread_source: Some(ThreadSource::User),
@@ -152,7 +150,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
                 .await?;
             assert_eq!(
                 started.thread.daybreak_program_propagation_enrolled,
-                Some(expected),
+                Some(enabled),
                 "policy {policy:?}, requested {requested:?}"
             );
             if !matches!(policy, Policy::Enabled) || requested.is_none() {
@@ -189,7 +187,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
             let live: ThreadReadResponse = server.request(read).await?;
             assert_eq!(
                 live.thread.daybreak_program_propagation_enrolled,
-                Some(expected)
+                Some(enabled)
             );
             let updated: ThreadMetadataUpdateResponse = server
                 .request(|request_id| ClientRequest::ThreadMetadataUpdate {
@@ -204,12 +202,12 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
                 .await?;
             assert_eq!(
                 updated.thread.daybreak_program_propagation_enrolled,
-                Some(expected)
+                Some(enabled)
             );
             let resumed: ThreadResumeResponse = server.request(resume).await?;
             assert_eq!(
                 resumed.thread.daybreak_program_propagation_enrolled,
-                Some(expected)
+                Some(enabled)
             );
             let list_id = server
                 .send_raw_request("thread/list", Some(json!({})))
@@ -221,7 +219,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
                 .iter()
                 .find(|thread| thread.id == thread_id)
                 .context("started thread absent from list")?;
-            assert_eq!(listed.daybreak_program_propagation_enrolled, Some(expected));
+            assert_eq!(listed.daybreak_program_propagation_enrolled, Some(enabled));
 
             let _: ThreadUnsubscribeResponse = server
                 .request(|request_id| ClientRequest::ThreadUnsubscribe {
@@ -241,7 +239,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
             let cold: ThreadResumeResponse = server.request(resume).await?;
             assert_eq!(
                 cold.thread.daybreak_program_propagation_enrolled,
-                Some(false)
+                Some(enabled)
             );
         }
     }
@@ -507,7 +505,7 @@ async fn thread_start_provider_model_fallback_ignores_dynamic_catalog() -> Resul
 }
 
 #[tokio::test]
-async fn thread_start_defaults_to_manual_review_and_respects_auto_review_override() -> Result<()> {
+async fn thread_start_defaults_to_auto_review_and_respects_manual_override() -> Result<()> {
     let mut server = TestAppServer::builder()
         .without_managed_config()
         .build_initialized()
@@ -517,49 +515,91 @@ async fn thread_start_defaults_to_manual_review_and_respects_auto_review_overrid
         ..Default::default()
     };
     let default = server.start_thread(params.clone()).await?;
-    let auto_review = server
+    let manual = server
         .start_thread(ThreadStartParams {
-            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
             ..params
         })
         .await?;
     assert_eq!(
-        (default.approvals_reviewer, auto_review.approvals_reviewer),
-        (ApprovalsReviewer::User, ApprovalsReviewer::AutoReview)
+        (default.approvals_reviewer, manual.approvals_reviewer),
+        (ApprovalsReviewer::AutoReview, ApprovalsReviewer::User)
     );
-    assert_eq!(default.approval_policy, auto_review.approval_policy);
-    assert_eq!(default.sandbox, auto_review.sandbox);
+    assert_eq!(default.approval_policy, manual.approval_policy);
+    assert_eq!(default.sandbox, manual.sandbox);
     Ok(())
 }
 
 #[tokio::test]
-async fn thread_start_defaults_to_manual_review_without_writable_workspace_roots() -> Result<()> {
+async fn thread_start_defaults_to_review_for_effective_workspace_roots() -> Result<()> {
     let mut server = TestAppServer::builder()
         .without_managed_config()
         .build_initialized()
         .await?;
     let profile = json!({ "filesystem": { ":root": "read", ":workspace_roots": "write" } });
-    // An explicit test environment would supply its own workspace roots.
-    let response: ThreadStartResponse = server
-        .request(|request_id| ClientRequest::ThreadStart {
-            request_id,
-            params: ThreadStartParams {
-                config: Some([("permissions".into(), json!({ "dev": profile }))].into()),
-                permissions: Some("dev".into()),
-                runtime_workspace_roots: Some(Vec::new()),
-                ..Default::default()
-            },
-        })
-        .await?;
+    let mut params = ThreadStartParams {
+        config: Some([("permissions".into(), json!({ "dev": profile }))].into()),
+        permissions: Some("dev".into()),
+        runtime_workspace_roots: Some(Vec::new()),
+        ..Default::default()
+    };
+    // The automatic environment supplies a writable root even when the thread has none.
+    let writable = server.start_thread(params.clone()).await?;
+    assert_eq!(writable.approvals_reviewer, ApprovalsReviewer::AutoReview);
 
-    assert_eq!(
-        (response.sandbox, response.approvals_reviewer),
-        (
-            codex_app_server_protocol::SandboxPolicy::ReadOnly {
-                network_access: false,
-            },
-            ApprovalsReviewer::User,
+    let mut environment = server.auto_env_params()?;
+    environment.runtime_workspace_roots = Some(Vec::new());
+    let read_only_environment = ThreadStartParams {
+        environments: Some(vec![environment]),
+        runtime_workspace_roots: None,
+        ..params.clone()
+    };
+    for params in [params.clone(), read_only_environment] {
+        let response: ThreadStartResponse = server
+            .request(|request_id| ClientRequest::ThreadStart { request_id, params })
+            .await?;
+        assert_eq!(
+            (response.sandbox, response.approvals_reviewer),
+            (
+                codex_app_server_protocol::SandboxPolicy::ReadOnly {
+                    network_access: false,
+                },
+                ApprovalsReviewer::User,
+            )
+        );
+    }
+
+    // A single implicit environment inherits the thread's writable roots.
+    params.runtime_workspace_roots = None;
+    let id = server.send_thread_start_request(params.clone()).await?;
+    let single: ThreadStartResponse = server.read_response(id).await?;
+    assert_eq!(single.approvals_reviewer, ApprovalsReviewer::AutoReview);
+
+    // With two environments, neither supplies default roots, even when selected implicitly.
+    params
+        .config
+        .get_or_insert_default()
+        .insert("features.deferred_executor".into(), json!(true));
+    let id = server
+        .send_raw_request(
+            "environment/add",
+            Some(json!({"environmentId": "other", "execServerUrl": "ws://127.0.0.1:1"})),
         )
+        .await?;
+    let _: codex_app_server_protocol::EnvironmentAddResponse = server.read_response(id).await?;
+    let id = server.send_thread_start_request(params.clone()).await?;
+    let implicit: ThreadStartResponse = server.read_response(id).await?;
+    let environments = implicit
+        .thread
+        .environments
+        .context("missing environments")?;
+    assert_eq!(environments.len(), 2);
+    params.environments = Some(serde_json::from_value(json!(environments))?);
+    let id = server.send_thread_start_request(params).await?;
+    let explicit: ThreadStartResponse = server.read_response(id).await?;
+    assert_eq!(
+        (implicit.approvals_reviewer, explicit.approvals_reviewer),
+        (ApprovalsReviewer::User, ApprovalsReviewer::User)
     );
     Ok(())
 }
@@ -755,6 +795,98 @@ async fn thread_start_history_mode_accepts_legacy_and_paginated() -> Result<()> 
         .await?;
 
     assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn thread_start_preserves_unset_tmpdir_for_default_workspace_filesystem() -> Result<()> {
+    use codex_protocol::permissions::FileSystemSpecialPath::SlashTmp;
+    use codex_protocol::permissions::FileSystemSpecialPath::Tmpdir;
+
+    core_test_support::skip_if_remote!(
+        Ok(()),
+        "the local sandbox report uses the app server's TMPDIR"
+    );
+    // Keep the /tmp spelling on macOS, where the sandbox reports /private/tmp.
+    let workspace = TempDir::new_in("/tmp")?;
+    let root = workspace.path().to_path_buf();
+    let cwd = root.join("task");
+    std::fs::create_dir(&cwd)?;
+    let private = root.join("private").to_string_lossy().into_owned();
+    let custom = json!({ "extends": ":workspace", "filesystem": { (private): "read" } });
+    let mut server = TestAppServer::builder()
+        .without_managed_config()
+        .with_env_overrides(&[("TMPDIR", None)])
+        .build_initialized()
+        .await?;
+
+    let canonical_root = root.canonicalize()?;
+    let extra = TempDir::new_in("/tmp")?;
+    let roots = vec![canonical_root.abs().into()];
+    let mut both_roots = roots.clone();
+    both_roots.push(extra.path().canonicalize()?.abs().into());
+    let runtime_root = root.abs().into();
+    let selected = std::slice::from_ref(&runtime_root);
+    for (profile, cwd, runtime_roots, writable_roots, excluded) in [
+        (Some(":workspace"), &cwd, selected, roots.clone(), None),
+        (Some("custom"), &cwd, selected, roots, Some(Tmpdir)),
+        (
+            Some(":workspace"),
+            &canonical_root,
+            selected,
+            Vec::new(),
+            None,
+        ),
+        (Some(":workspace"), &cwd, &[], Vec::new(), None),
+        (None, &cwd, selected, both_roots.clone(), Some(SlashTmp)),
+        (None, &cwd, selected, both_roots, Some(Tmpdir)),
+    ] {
+        let exclude_tmpdir_env_var = excluded == Some(Tmpdir);
+        let exclude_slash_tmp = excluded == Some(SlashTmp);
+        let config = if profile.is_some() {
+            [("permissions".into(), json!({ "custom": custom }))].into()
+        } else {
+            // A trusted project implicitly selects workspace access with configured roots.
+            let project = cwd.canonicalize()?.to_string_lossy().into_owned();
+            [
+                (
+                    "projects".into(),
+                    json!({ (project): { "trust_level": "trusted" } }),
+                ),
+                (
+                    "sandbox_workspace_write".into(),
+                    json!({
+                        "writable_roots": [extra.path()],
+                        "exclude_tmpdir_env_var": exclude_tmpdir_env_var,
+                        "exclude_slash_tmp": exclude_slash_tmp,
+                    }),
+                ),
+            ]
+            .into()
+        };
+        let response: ThreadStartResponse = server
+            .request(|request_id| ClientRequest::ThreadStart {
+                request_id,
+                params: ThreadStartParams {
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    runtime_workspace_roots: Some(runtime_roots.to_vec()),
+                    permissions: profile.map(Into::into),
+                    config: Some(config),
+                    ..Default::default()
+                },
+            })
+            .await?;
+        assert_eq!(
+            response.sandbox,
+            SandboxPolicy::WorkspaceWrite {
+                writable_roots,
+                network_access: false,
+                exclude_tmpdir_env_var,
+                exclude_slash_tmp,
+            },
+        );
+    }
     Ok(())
 }
 
@@ -2012,6 +2144,150 @@ async fn thread_start_projectless_does_not_preapprove_later_project_config() -> 
         .await?;
     assert_eq!(response.reasoning_effort, None);
     assert_eq!(std::fs::read_to_string(&config_path)?, config_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_can_reject_implicit_project_trust() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
+    let config_path = codex_home.path().join("config.toml");
+    let config_before = std::fs::read_to_string(&config_path)?;
+    let root = TempDir::new()?;
+    let cwd = root.path().join("chat");
+    std::fs::create_dir(&cwd)?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let guarded = ThreadStartParams {
+        cwd: Some(cwd.display().to_string()),
+        sandbox: Some(SandboxMode::DangerFullAccess),
+        disable_implicit_project_trust: true,
+        ..Default::default()
+    };
+
+    // Starting an unmarked chat folder needs no trust decision.
+    let response = mcp.start_thread(guarded.clone()).await?;
+    assert_eq!(
+        response.sandbox,
+        codex_app_server_protocol::SandboxPolicy::DangerFullAccess
+    );
+    assert_eq!(std::fs::read_to_string(&config_path)?, config_before);
+
+    // Discover an enclosing project on a subsequent start in the same folder.
+    std::fs::create_dir(root.path().join(".git"))?;
+    std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    for session_start_source in [None, Some(ThreadStartSource::Clear)] {
+        let request_id = mcp
+            .send_thread_start_request_with_auto_env(ThreadStartParams {
+                session_start_source,
+                ..guarded.clone()
+            })
+            .await?;
+        let error: JSONRPCError = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+        )
+        .await??;
+        assert_eq!(error.error.code, INVALID_REQUEST_ERROR_CODE);
+        assert_eq!(
+            error.error.message,
+            "thread start would implicitly trust the project"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path)?, config_before);
+    }
+
+    mcp.start_thread(ThreadStartParams {
+        disable_implicit_project_trust: false,
+        ..guarded.clone()
+    })
+    .await?;
+    let trusted = std::fs::read_to_string(&config_path)?;
+    assert!(trusted.contains("trust_level = \"trusted\""));
+    mcp.start_thread(guarded).await?;
+    assert_eq!(std::fs::read_to_string(&config_path)?, trusted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_without_implicit_trust_preserves_startup_behavior() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    let cwd = TempDir::new()?;
+    std::fs::write(codex_home.path().join("AGENTS.md"), "startup-guide-marker")?;
+    create_config_toml(
+        codex_home.path(),
+        &server.uri(),
+        r#"sandbox_mode = "read-only""#,
+        r#"
+[[hooks.SessionStart]]
+matcher = "^startup$"
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "echo startup-hook-marker"
+"#,
+    )?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let id = mcp
+        .send_hooks_list_request(HooksListParams {
+            cwds: vec![cwd.path().to_path_buf()],
+            ..Default::default()
+        })
+        .await?;
+    let hooks: HooksListResponse = mcp.read_response(id).await?;
+    let hook = &hooks.data[0].hooks[0];
+    let trust = json!({ hook.key.clone(): { "trusted_hash": hook.current_hash } });
+    let params = ThreadStartParams {
+        cwd: Some(cwd.path().display().to_string()),
+        config: Some([("hooks.state".to_string(), trust)].into()),
+        ..Default::default()
+    };
+    let ordinary = mcp.start_thread(params.clone()).await?;
+    let guarded = mcp
+        .start_thread(ThreadStartParams {
+            disable_implicit_project_trust: true,
+            ..params
+        })
+        .await?;
+    assert_eq!(guarded.sandbox, ordinary.sandbox);
+    assert_eq!(guarded.approval_policy, ordinary.approval_policy);
+    assert_eq!(guarded.approvals_reviewer, ordinary.approvals_reviewer);
+    assert_eq!(
+        guarded.active_permission_profile,
+        ordinary.active_permission_profile
+    );
+
+    for thread_id in [ordinary.thread.id, guarded.thread.id] {
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id,
+            input: vec![V2UserInput::Text {
+                text: "hello".into(),
+                text_elements: vec![],
+            }],
+            ..Default::default()
+        })
+        .await?;
+    }
+    let requests = server
+        .received_requests()
+        .await
+        .context("expected model requests")?;
+    let turns: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .collect();
+    assert_eq!(turns.len(), 2);
+    for turn in turns {
+        let body = turn.body_json::<Value>()?;
+        let input = body["input"].to_string();
+        assert_eq!(input.matches("startup-hook-marker").count(), 1);
+        assert!(input.contains("startup-guide-marker"));
+    }
     Ok(())
 }
 

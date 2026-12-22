@@ -1,7 +1,230 @@
 //! Cloud prompt labels and policy-checked lookups by listed name or package.
 
 use super::*;
+use codex_config::SkillCatalogLayout::Descriptions;
+use codex_config::SkillCatalogLayout::DescriptionsAndNames;
+use codex_config::SkillCatalogLayout::Legacy;
 use pretty_assertions::assert_eq;
+
+#[tokio::test]
+async fn pathless_catalogs_read_cloud_and_executor_skills_by_the_advertised_name() -> TestResult {
+    for layout in [Legacy, DescriptionsAndNames, Descriptions] {
+        for discovery_v2 in [false, true] {
+            let mut cloud = cloud_skill("review")
+                .with_remote_plugin_id(/*remote_plugin_id*/ None)
+                .with_alias_root("skill://Plugin_123");
+            cloud.name = "code-review".into();
+            let mut executor = installed_skill("workspace", "lint")?
+                .with_remote_plugin_id(/*remote_plugin_id*/ None)
+                .with_plugin_id(/*plugin_id*/ None);
+            executor.name = "lint".into();
+            let plugin = cloud_skill("work");
+            let mut harness = MergeHarness::new(
+                provider(vec![executor.clone()]),
+                provider(vec![cloud.clone(), plugin.clone()]),
+                TestConfig {
+                    catalog_layout: Some(layout),
+                    omit_descriptions: true,
+                    catalog_deltas_enabled: discovery_v2,
+                    ..default_config()
+                },
+            )
+            .await?;
+            if !discovery_v2 {
+                harness.snapshots = None;
+            }
+            harness.turn_store.insert(selected_plugins(&[None], &[]));
+            harness.step_store.insert(host_skills_read()?);
+            let tools = harness.tools(&harness.step_store).await;
+            let control = harness.render().await?;
+            assert!(
+                control.contains("skill://Plugin_123") && control.contains("skill://workspace"),
+                "{control}"
+            );
+            // Core sets this marker only after skills.read survives tool filtering.
+            harness
+                .step_store
+                .insert(codex_skills_extension::PathlessHostSkills);
+            let body = harness.render().await?;
+            let mut rows = body
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            let plugin_row = match layout {
+                Legacy => "- deploy:work",
+                DescriptionsAndNames => "- deploy (plugin, 1 skill) | work",
+                Descriptions => "- deploy (plugin, 1 skill)",
+            };
+            assert_eq!(rows, ["- code-review", plugin_row, "- lint"], "{body}");
+            if layout.is_grouped() {
+                // Only the two standalone package locators should change.
+                let expected = control
+                    .replace(" [cloud skill://Plugin_123/review]", "")
+                    .replace(" [executor skill://workspace/lint]", "");
+                assert_eq!(body, expected);
+            }
+            assert!(
+                !body.contains("skill://") && !body.contains("### Skill roots"),
+                "{body}"
+            );
+            for entry in [&cloud, &executor, &plugin] {
+                let result = call_tool(&tools, "read", json!({"package":entry.name})).await?;
+                assert_eq!(result["resource"], entry.main_prompt.as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pathless_catalogs_keep_packages_for_names_that_resolve_to_another_skill() -> TestResult {
+    let mut cloud = cloud_skill("review")
+        .with_remote_plugin_id(/*remote_plugin_id*/ None)
+        .with_alias_root("skill://Plugin_123");
+    let mut executor = installed_skill("workspace", "lint")?
+        .with_remote_plugin_id(/*remote_plugin_id*/ None)
+        .with_plugin_id(/*plugin_id*/ None);
+    cloud.name = executor.id.0.clone();
+    executor.name = "c0/review".into();
+    for layout in [Legacy, DescriptionsAndNames, Descriptions] {
+        let harness = MergeHarness::new(
+            provider(vec![executor.clone()]),
+            provider(vec![cloud.clone()]),
+            TestConfig {
+                catalog_layout: Some(layout),
+                omit_descriptions: true,
+                ..default_config()
+            },
+        )
+        .await?;
+        let tools = harness.tools(&harness.step_store).await;
+        harness
+            .step_store
+            .insert(codex_skills_extension::PathlessHostSkills);
+        let body = harness.render().await?;
+        for (entry, other) in [(&cloud, &executor), (&executor, &cloud)] {
+            let kind = &entry.authority.kind;
+            let package = &entry.id.0;
+            let row = if layout.is_grouped() {
+                format!("- {} [{kind} {package}]", entry.name)
+            } else {
+                format!("- {}: ({kind} package: {package})", entry.name)
+            };
+            assert!(body.lines().any(|line| line == row), "{body}");
+            let by_name = call_tool(&tools, "read", json!({"package": entry.name})).await?;
+            assert_eq!(by_name["resource"], other.main_prompt.as_str());
+            let by_id = call_tool(&tools, "read", json!({"package": package})).await?;
+            assert_eq!(by_id["resource"], entry.main_prompt.as_str());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pathless_collisions_use_existing_discovery_and_source_selection() -> TestResult {
+    let mut cloud = cloud_skill("first").with_remote_plugin_id(/*remote_plugin_id*/ None);
+    let mut executor = installed_skill("workspace", "second")?
+        .with_remote_plugin_id(/*remote_plugin_id*/ None)
+        .with_plugin_id(/*plugin_id*/ None);
+    cloud.name = "search".into();
+    executor.name = cloud.name.clone();
+    for layout in [Legacy, DescriptionsAndNames, Descriptions] {
+        let harness = MergeHarness::new(
+            provider(vec![executor.clone()]),
+            provider(vec![cloud.clone()]),
+            TestConfig {
+                catalog_layout: Some(layout),
+                omit_descriptions: true,
+                ..default_config()
+            },
+        )
+        .await?;
+        harness.step_store.insert(host_skills_read()?);
+        let tools = harness.tools(&harness.step_store).await;
+        harness
+            .step_store
+            .insert(codex_skills_extension::PathlessHostSkills);
+        let body = harness.render().await?;
+        let mut rows = body
+            .lines()
+            .filter(|line| line.starts_with("- search"))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        let expected = if layout == Legacy {
+            ["- search", "- search"]
+        } else {
+            ["- search [cloud]", "- search [executor]"]
+        };
+        assert_eq!(rows, expected, "{body}");
+        assert!(!body.contains("skill://"), "{body}");
+        let Err(FunctionCallError::RespondToModel(message)) =
+            call_tool(&tools, "read", json!({"package":"search"})).await
+        else {
+            panic!("ambiguous names must not silently select an installation");
+        };
+        for (entry, kind, source) in [
+            (&cloud, "cloud", json!({"kind": "cloud"})),
+            (
+                &executor,
+                "executor",
+                json!({"kind": "executor", "environment_id":"env-1"}),
+            ),
+        ] {
+            assert!(message.contains(&entry.id.0), "{message}");
+            let list = call_tool(&tools, "list", json!({"authority":{"kind":kind}})).await?;
+            let package = &list["skills"][0]["package"];
+            let output = call_tool(&tools, "read", json!({"package":package})).await?;
+            assert_eq!(output["resource"], entry.main_prompt.as_str());
+            assert_eq!(
+                call_tool(&tools, "read", json!({"package":"search", "source":source})).await?,
+                output
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pathless_cloud_labels_must_be_readable_with_the_active_tool() -> TestResult {
+    for discovery_v2 in [false, true] {
+        let mut cloud = cloud_skill("work");
+        cloud.name = "app-0123456789abcdef0123456789abcdef:work".into();
+        let mut harness = MergeHarness::new(
+            provider(vec![]),
+            provider(vec![cloud.clone()]),
+            default_config(),
+        )
+        .await?;
+        if !discovery_v2 {
+            harness.snapshots = None;
+        }
+        let mut selection = selected_plugins(&[None], &[]);
+        selection
+            .hosted_plugin_display_names
+            .insert("Plugin_123".into(), "Team Tools".into());
+        harness.turn_store.insert(selection);
+        harness.step_store.insert(host_skills_read()?);
+        let tools = harness.tools(&harness.step_store).await;
+        harness
+            .step_store
+            .insert(codex_skills_extension::PathlessHostSkills);
+        let body = harness.render().await?;
+        let name = if discovery_v2 {
+            "team-tools:work"
+        } else {
+            &cloud.name
+        };
+        assert!(
+            body.contains(&format!("- {name}: Cloud work description")),
+            "{body}"
+        );
+        assert!(!body.contains("skill://"), "{body}");
+        let result = call_tool(&tools, "read", json!({"package": name})).await?;
+        assert_eq!(result["resource"], cloud.main_prompt.as_str());
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn skill_names_preserve_package_and_alias_precedence_in_both_versions() -> TestResult {
@@ -62,7 +285,8 @@ async fn skill_names_preserve_package_and_alias_precedence_in_both_versions() ->
             if tool == "read" {
                 assert_eq!(expected["resource"], cloud.main_prompt.as_str());
             }
-            for package in [disabled_package.as_str(), "c0/disabled"] {
+            // Without host reads, the friendly cloud label is display-only.
+            for package in [disabled_package.as_str(), "c0/disabled", "team-tools:work"] {
                 assert_eq!(
                     call_tool(&tools, tool, json!({"package": package})).await,
                     Err(FunctionCallError::RespondToModel(
@@ -82,6 +306,13 @@ async fn cloud_prompt_preserves_names_when_a_readable_prefix_would_be_ambiguous(
     let mut authored =
         cloud_skill("authored").with_remote_plugin_id(/*remote_plugin_id*/ None);
     authored.name = "dev-tools:work".into();
+    let mut manual = cloud_skill("manual");
+    manual.name = "dev-0123456789abcdef0123456789abcdef:manual".into();
+    let mut hidden = installed_skill("local", "manual")?
+        .with_remote_plugin_id(/*remote_plugin_id*/ None)
+        .with_plugin_id(/*plugin_id*/ None)
+        .hidden_from_prompt();
+    hidden.name = "dev-tools:manual".into();
     // The final character doesn't fit in the 256-byte name returned by skills.list.
     let suffix = "🦀".repeat(61);
     let mut long_generated = cloud_skill("long");
@@ -92,10 +323,11 @@ async fn cloud_prompt_preserves_names_when_a_readable_prefix_would_be_ambiguous(
     let mut missing_title = cloud_skill("missing").with_remote_plugin_id(Some("Plugin_456".into()));
     missing_title.name = "app-fedcba9876543210fedcba9876543210:missing".into();
     let harness = MergeHarness::new(
-        provider(vec![]),
+        provider(vec![hidden.clone()]),
         provider(vec![
             generated.clone(),
             authored.clone(),
+            manual.clone(),
             long_generated.clone(),
             long_authored.clone(),
             missing_title.clone(),
@@ -115,6 +347,13 @@ async fn cloud_prompt_preserves_names_when_a_readable_prefix_would_be_ambiguous(
     });
     harness.turn_store.insert(selection);
     let rendered = harness.render().await?;
+    let tools = harness.tools(&harness.step_store).await;
+    let result = call_tool(&tools, "read", json!({"package": hidden.name})).await?;
+    assert_eq!(result["resource"], hidden.main_prompt.as_str());
+    assert!(!rendered.contains(&hidden.name), "{rendered}");
+    assert!(rendered.contains(&format!("- {}: Cloud manual description", manual.name)));
+    let result = call_tool(&tools, "read", json!({"package": manual.name})).await?;
+    assert_eq!(result["resource"], manual.main_prompt.as_str());
     assert!(rendered.contains(&format!("- {}: Cloud work description", generated.name)));
     assert!(rendered.contains("- dev-tools:work: Cloud authored description"));
     assert!(rendered.contains(&format!(
@@ -122,7 +361,6 @@ async fn cloud_prompt_preserves_names_when_a_readable_prefix_would_be_ambiguous(
         long_generated.name
     )));
     assert!(rendered.contains(&missing_title.name));
-    let tools = harness.tools(&harness.step_store).await;
     let result = call_tool(&tools, "read", json!({"package": "dev-tools:work"})).await?;
     assert_eq!(result["resource"], authored.main_prompt.as_str());
     for tool in ["read", "installations"] {
@@ -263,6 +501,44 @@ async fn listed_skill_names_preserve_merged_locations_and_source_filters() -> Te
 }
 
 #[tokio::test]
+async fn hidden_skills_can_be_read_by_name_without_being_listed() -> TestResult {
+    let cloud = cloud_skill("hidden").hidden_from_prompt();
+    let executor = installed_skill("local", "manual")?
+        .with_remote_plugin_id(/*remote_plugin_id*/ None)
+        .with_plugin_id(/*plugin_id*/ None)
+        .hidden_from_prompt();
+    for discovery_v2 in [false, true] {
+        let mut harness = MergeHarness::new(
+            provider(vec![executor.clone()]),
+            provider(vec![cloud.clone()]),
+            default_config(),
+        )
+        .await?;
+        if !discovery_v2 {
+            harness.snapshots = None;
+        }
+        harness.turn_store.insert(selected_plugins(&[None], &[]));
+        let tools = harness.tools(&harness.step_store).await;
+        for (kind, skill) in [("cloud", &cloud), ("executor", &executor)] {
+            let listed = call_tool(&tools, "list", json!({"authority":{"kind":kind}})).await?;
+            assert_eq!(listed["skills"], json!([]));
+            let args = json!({"package":skill.name});
+            let read = call_tool(&tools, "read", args.clone()).await?;
+            assert_eq!(read["resource"], skill.main_prompt.as_str());
+            if discovery_v2 {
+                assert_eq!(
+                    call_tool(&tools, "installations", args).await,
+                    Err(FunctionCallError::RespondToModel(
+                        "skill package is not available".to_string()
+                    )),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn ambiguous_skill_names_require_a_package_locator() -> TestResult {
     let prefix = format!("x:{}", "🦀".repeat(63));
     let mut first = cloud_skill("work");
@@ -271,11 +547,10 @@ async fn ambiguous_skill_names_require_a_package_locator() -> TestResult {
     second.name = first.name.clone();
     let mut shorter = cloud_skill("shorter");
     shorter.name = prefix.clone();
-    let hidden = cloud_skill("hidden").hidden_from_prompt();
     let disabled = cloud_skill("disabled").disabled();
     let harness = MergeHarness::new(
         provider(vec![]),
-        provider(vec![first.clone(), second, shorter, hidden, disabled]),
+        provider(vec![first.clone(), second, shorter, disabled]),
         default_config(),
     )
     .await?;
@@ -290,14 +565,12 @@ async fn ambiguous_skill_names_require_a_package_locator() -> TestResult {
                 )),
             );
         }
-        for package in ["deploy:hidden", "deploy:disabled"] {
-            assert_eq!(
-                call_tool(&tools, tool, json!({"package": package})).await,
-                Err(FunctionCallError::RespondToModel(
-                    "skill package is not available".to_string()
-                )),
-            );
-        }
+        assert_eq!(
+            call_tool(&tools, tool, json!({"package": "deploy:disabled"})).await,
+            Err(FunctionCallError::RespondToModel(
+                "skill package is not available".to_string()
+            )),
+        );
         call_tool(&tools, tool, json!({"package": first.id.0})).await?;
     }
     Ok(())

@@ -8,8 +8,10 @@ use super::feedback_upload::deliver_feedback;
 use super::plugin_mentions::fetch_plugin_mentions;
 use super::*;
 use crate::app_event::ConnectorsSnapshot;
+use crate::app_event::FeedbackConsent;
 use crate::app_event::FeedbackDestination;
 use crate::app_event::FeedbackReceipt;
+use crate::app_event::FeedbackShareTarget;
 use crate::app_event::RateLimitReadError;
 use crate::app_info::app_info_from_api;
 use crate::chatwidget::ThreadUsageOutcome;
@@ -91,6 +93,55 @@ impl App {
                 detail,
                 thread_id,
             });
+        });
+    }
+
+    pub(super) fn fetch_mcp_server_names(
+        &self,
+        app_server: &AppServerSession,
+        request_id: Uuid,
+        environment_id: Option<String>,
+    ) {
+        let tx = self.chat_widget.event_sender().clone();
+        // A login always targets the active session. Never fall back to global inventory.
+        let Some(thread) = self.mcp_inventory_request_thread_id(self.chat_widget.thread_id())
+        else {
+            tx.send(AppEvent::McpServerNamesLoaded {
+                request_id,
+                names: None,
+            });
+            return;
+        };
+        let handle = app_server.request_handle();
+        let tui_tools = matches!(
+            app_server.thread_tool_transport(),
+            crate::dynamic_tools_mcp::ThreadToolTransport::Mcp(_)
+        );
+        tokio::spawn(async move {
+            let names = fetch_all_mcp_server_statuses(
+                handle,
+                McpServerStatusDetail::ToolsAndAuthOnly,
+                Some(thread),
+            )
+            .await
+            .ok()
+            .map(|rows| {
+                let mut names: Vec<_> = rows
+                    .into_iter()
+                    .filter(|row| environment_id.is_none() || row.environment_id == environment_id)
+                    .filter(|row| {
+                        !tui_tools
+                            || row.environment_id.is_some()
+                            || row.name != crate::dynamic_tools::NAMESPACE
+                    })
+                    .map(|row| row.name)
+                    .filter(|name| !name.trim().is_empty() && !name.contains(char::is_control))
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+                names
+            });
+            tx.send(AppEvent::McpServerNamesLoaded { request_id, names });
         });
     }
 
@@ -362,19 +413,19 @@ impl App {
     }
 
     pub(super) fn refresh_cloud_account_skills(&mut self, app_server: &AppServerSession) {
-        if self.chat_widget.pending_cloud_skills_refresh.is_some() {
-            return;
-        }
-        let request_id = Uuid::new_v4();
-        self.chat_widget.pending_cloud_skills_refresh = Some(request_id);
         let backend = app_server.backend_id();
+        let Some(request_id) = self.backend_registry.begin_skill_lookup(backend) else {
+            return;
+        };
         let request_handle = app_server.request_handle();
-        let app_event_tx = self.chat_widget.event_sender().clone();
+        let app_event_tx = self.backend_completion_sender(backend);
         tokio::spawn(async move {
-            let result = request_handle
-                .cloud_account_skills()
+            // Bound credential reads as well as HTTP so later editors can retry.
+            let timeout = std::time::Duration::from_secs(/*secs*/ 60);
+            let result = tokio::time::timeout(timeout, request_handle.cloud_account_skills())
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|_| "Cloud skill discovery timed out".to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
             app_event_tx.send(AppEvent::CloudAccountSkillsLoaded {
                 backend,
                 request_id,
@@ -604,92 +655,6 @@ impl App {
         });
     }
 
-    pub(super) fn set_plugin_enabled(
-        &mut self,
-        app_server: &AppServerSession,
-        cwd: PathBuf,
-        plugin_id: String,
-        enabled: bool,
-    ) {
-        if let Some(queued_enabled) = self.pending_plugin_enabled_writes.get_mut(&plugin_id) {
-            *queued_enabled = Some(enabled);
-            return;
-        }
-
-        self.pending_plugin_enabled_writes
-            .insert(plugin_id.clone(), None);
-        self.spawn_plugin_enabled_write(app_server, cwd, plugin_id, enabled);
-    }
-
-    pub(super) fn spawn_plugin_enabled_write(
-        &mut self,
-        app_server: &AppServerSession,
-        cwd: PathBuf,
-        plugin_id: String,
-        enabled: bool,
-    ) {
-        let owner = app_server.backend_id();
-        let request_handle = app_server.request_handle();
-        let app_event_tx = self.app_event_tx.clone();
-        tokio::spawn(async move {
-            let cwd_for_event = cwd.clone();
-            let plugin_id_for_event = plugin_id.clone();
-            let result = write_plugin_enabled(request_handle, plugin_id, enabled)
-                .await
-                .map(|_| ())
-                .map_err(|err| format!("Failed to update plugin config: {err}"));
-            app_event_tx.send(AppEvent::PluginEnabledSet {
-                owner,
-                cwd: cwd_for_event,
-                plugin_id: plugin_id_for_event,
-                enabled,
-                result,
-            });
-        });
-    }
-
-    pub(super) fn set_hook_enabled(
-        &mut self,
-        app_server: &AppServerSession,
-        key: String,
-        enabled: bool,
-    ) {
-        if let Some(queued_enabled) = self.pending_hook_enabled_writes.get_mut(&key) {
-            *queued_enabled = Some(enabled);
-            return;
-        }
-
-        self.pending_hook_enabled_writes.insert(key.clone(), None);
-        self.spawn_hook_enabled_write(app_server, key, enabled);
-    }
-
-    pub(super) fn spawn_hook_enabled_write(
-        &mut self,
-        app_server: &AppServerSession,
-        key: String,
-        enabled: bool,
-    ) {
-        let request_handle = app_server.request_handle();
-        let app_event_tx = self.app_event_tx.clone();
-        tokio::spawn(async move {
-            let key_for_event = key.clone();
-            let result = write_hook_enabled(request_handle, key, enabled)
-                .await
-                .map(|_| ())
-                .map_err(|err| {
-                    format!(
-                        "Failed to update hook config: {}",
-                        format_config_error(&err)
-                    )
-                });
-            app_event_tx.send(AppEvent::HookEnabledSet {
-                key: key_for_event,
-                enabled,
-                result,
-            });
-        });
-    }
-
     pub(super) fn trust_hook(
         &mut self,
         app_server: &AppServerSession,
@@ -743,10 +708,19 @@ impl App {
             return;
         }
 
+        let account_tx = (mode == crate::ThreadParamsMode::Cloud)
+            .then(|| self.backend_completion_sender(backend));
         tokio::spawn(async move {
             let result = fetch_plugin_mentions(request_handle, request_id, cwd.clone(), mode)
                 .await
                 .map(Some);
+            if let Some(tx) = account_tx
+                && result
+                    .as_ref()
+                    .is_err_and(ChatWidget::cloud_sign_in_changed)
+            {
+                tx.send(AppEvent::CloudAccountAccessLost { backend });
+            }
             app_event_tx.send(AppEvent::PluginMentionsLoaded {
                 generation,
                 backend,
@@ -757,13 +731,49 @@ impl App {
         });
     }
 
+    pub(super) async fn feedback_share_target(
+        &self,
+        app_server: &AppServerSession,
+    ) -> Option<FeedbackShareTarget> {
+        let chat = &self.chat_widget;
+        let config = chat.config_ref();
+        if !config.feedback_enabled
+            || chat.has_pending_submission()
+            || !chat.has_chatgpt_account()
+            || config.model_provider_id != codex_model_provider_info::OPENAI_PROVIDER_ID
+            || !config.model_provider.supports_codex_backend_routes()
+            || config.features.enabled(Feature::RuntimeAgentInstances)
+            || app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+        {
+            return None;
+        }
+        let thread_id = chat.thread_id()?;
+        let channel = self.threads.thread_event_channels.get(&thread_id)?;
+        let turn_id = channel
+            .store
+            .lock()
+            .await
+            .feedback_turn_id(chat.last_turn_id())?
+            .to_owned();
+        Uuid::parse_str(&turn_id).ok()?;
+        let (user_id, chatgpt_account_id) = app_server.chatgpt_identity.clone()?;
+        Some(FeedbackShareTarget {
+            thread_id,
+            turn_id,
+            share: codex_app_server_protocol::FeedbackModelRequestShare {
+                user_id,
+                chatgpt_account_id,
+            },
+        })
+    }
+
     pub(super) fn submit_feedback(
         &mut self,
         app_server: &AppServerSession,
         category: FeedbackCategory,
         reason: Option<String>,
         turn_id: Option<String>,
-        include_logs: bool,
+        consent: FeedbackConsent,
         destination: FeedbackDestination,
     ) {
         if destination == FeedbackDestination::LocalZip && app_server.uses_remote_workspace() {
@@ -773,25 +783,82 @@ impl App {
             );
             return;
         }
-        let request_handle = app_server.request_handle();
-        let app_event_tx = self.app_event_tx.clone();
         let origin_thread_id = self.chat_widget.thread_id();
+        let cloud = app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud;
+        let mut consent_matches = match consent {
+            FeedbackConsent::CloudHistory(id) => {
+                cloud
+                    && origin_thread_id == Some(id)
+                    && self.chat_widget.config_ref().feedback_enabled
+            }
+            FeedbackConsent::SessionLogs | FeedbackConsent::NoteOnly => !cloud,
+        };
+        let mut turn_id = turn_id;
+        if let FeedbackDestination::OpenAi(Some(target)) = &destination {
+            consent_matches &= !cloud
+                && origin_thread_id == Some(target.thread_id)
+                && self.chat_widget.config_ref().feedback_enabled;
+            turn_id = Some(target.turn_id.clone());
+        }
+        if !consent_matches {
+            self.chat_widget.add_error_message(
+                "The thread or feedback settings changed. Reopen /feedback to send a report."
+                    .into(),
+            );
+            return;
+        }
+        let request_handle = app_server.request_handle();
         let params = build_feedback_params(
             origin_thread_id,
             self.chat_widget.rollout_path(),
             category,
             reason,
             turn_id,
-            include_logs,
-            destination,
+            consent,
+            &destination,
         );
+        let include_logs = params.include_logs;
+        if let FeedbackConsent::CloudHistory(id) = consent {
+            // Cloud collects saved history itself. Never stage client diagnostics.
+            let key = app_server.backend_id().thread(id);
+            let audience = self.feedback_audience;
+            let tx = self.saved_openings.tx.clone();
+            tokio::spawn(async move {
+                let result = super::feedback_upload::upload_feedback(
+                    &request_handle,
+                    params,
+                    /*share*/ None,
+                )
+                .await;
+                let cell: Box<dyn HistoryCell> = match result {
+                    Ok(report) => Box::new(crate::bottom_pane::feedback_success_cell(
+                        category,
+                        include_logs,
+                        &id.to_string(),
+                        Some(&report),
+                        audience,
+                    )),
+                    Err(err) => Box::new(history_cell::new_error_event(format!("{err:#}"))),
+                };
+                tx.send(AppEvent::CloudFeedbackReady(key, cell));
+            });
+            return;
+        }
+        let app_event_tx = self.app_event_tx.clone();
         let codex_home = app_server.codex_home_path(&self.config.codex_home);
         let feedback = self.feedback.clone();
+        let tui_log_dir = self.tui_log_dir.clone();
         tokio::spawn(async move {
-            let result =
-                deliver_feedback(request_handle, codex_home, params, feedback, destination)
-                    .await
-                    .map_err(|err| format!("{err:#}"));
+            let result = deliver_feedback(
+                request_handle,
+                codex_home,
+                params,
+                feedback,
+                tui_log_dir,
+                destination,
+            )
+            .await
+            .map_err(|err| format!("{err:#}"));
             app_event_tx.send(AppEvent::FeedbackSubmitted {
                 origin_thread_id,
                 category,
@@ -799,6 +866,28 @@ impl App {
                 result,
             });
         });
+    }
+
+    /// Let queued navigation settle, then commit directly so retiring an editor
+    /// cannot discard an in-flight receipt or its history insertion.
+    pub(super) fn flush_cloud_feedback(
+        &mut self,
+        tui: &mut tui::Tui,
+        has_pending_app_events: bool,
+    ) {
+        if !self.threads.pending_feedback.is_empty()
+            && !has_pending_app_events
+            && self.pending_thread_switch_resets == 0
+            // A successful reconnect rebuilds the transcript. On failure the displayed
+            // thread stays readable even if its subscription has been detached.
+            && (self.reconnect.failed || (!self.reconnect.offline && self.active_thread_id().is_some()))
+            && let Some(key) = self.thread_views.current_key()
+            && let Some(cells) = self.threads.pending_feedback.remove(&key)
+        {
+            for cell in cells {
+                self.insert_history_cell(tui, cell);
+            }
+        }
     }
 }
 
@@ -811,6 +900,7 @@ impl super::thread_views::ThreadView {
                         event.category,
                         event.include_logs,
                         &thread_id,
+                        /*cloud_feedback_id*/ None,
                         event.feedback_audience,
                     ))
             }
@@ -967,11 +1057,10 @@ async fn fetch_account_rate_limits(
 ) -> Result<GetAccountRateLimitsResponse, RateLimitReadError> {
     let request_id = RequestId::String(format!("account-rate-limits-{}", Uuid::new_v4()));
     let read = |params| {
-        request_handle.request_typed::<GetAccountRateLimitsResponse>(
-            ClientRequest::GetAccountRateLimits {
-                request_id: request_id.clone(),
-                params,
-            },
+        crate::app_server_session::account::read_rate_limits(
+            &request_handle,
+            request_id.clone(),
+            params,
         )
     };
     let response = match read(Some(params)).await {
@@ -1400,77 +1489,35 @@ pub(super) async fn fetch_plugin_uninstall(
         .wrap_err("plugin/uninstall failed in TUI")
 }
 
-pub(super) async fn write_plugin_enabled(
-    request_handle: AppServerRequestHandle,
-    plugin_id: String,
-    enabled: bool,
-) -> Result<ConfigWriteResponse> {
-    let request_id = RequestId::String(format!("plugin-enable-{}", Uuid::new_v4()));
-    request_handle
-        .request_typed(ClientRequest::ConfigValueWrite {
-            request_id,
-            params: ConfigValueWriteParams {
-                key_path: format!("plugins.{plugin_id}"),
-                value: serde_json::json!({ "enabled": enabled }),
-                merge_strategy: MergeStrategy::Upsert,
-                file_path: None,
-                expected_version: None,
-            },
-        })
-        .await
-        .wrap_err("config/value/write failed while updating plugin enablement in TUI")
-}
-
-pub(super) async fn write_hook_enabled(
-    request_handle: AppServerRequestHandle,
-    key: String,
-    enabled: bool,
-) -> Result<ConfigWriteResponse> {
-    let request_id = RequestId::String(format!("hooks-config-write-{}", Uuid::new_v4()));
-    request_handle
-        .request_typed(ClientRequest::ConfigBatchWrite {
-            request_id,
-            params: ConfigBatchWriteParams {
-                edits: vec![codex_app_server_protocol::ConfigEdit {
-                    key_path: "hooks.state".to_string(),
-                    value: serde_json::json!({
-                        key: {
-                            "enabled": enabled,
-                        }
-                    }),
-                    merge_strategy: MergeStrategy::Upsert,
-                }],
-                file_path: None,
-                expected_version: None,
-                reload_user_config: true,
-            },
-        })
-        .await
-        .wrap_err("config/batchWrite failed while updating hook enablement in TUI")
-}
-
 pub(super) fn build_feedback_params(
     origin_thread_id: Option<ThreadId>,
     rollout_path: Option<PathBuf>,
     category: FeedbackCategory,
     reason: Option<String>,
     turn_id: Option<String>,
-    include_logs: bool,
-    destination: FeedbackDestination,
-) -> FeedbackUploadParams {
+    consent: FeedbackConsent,
+    destination: &FeedbackDestination,
+) -> FeedbackParams {
     // The app-server `feedback/save` RPC handler selects persisted transcripts by thread ID.
     // The TUI can already know a future rollout path before the first turn writes it.
-    let extra_log_files = if include_logs && destination == FeedbackDestination::OpenAi {
+    let session_logs = consent == FeedbackConsent::SessionLogs;
+    let extra_log_files = if session_logs && matches!(destination, FeedbackDestination::OpenAi(_)) {
         rollout_path.map(|rollout_path| vec![rollout_path])
     } else {
         None
     };
-    let tags = turn_id.map(|turn_id| BTreeMap::from([(String::from("turn_id"), turn_id)]));
-    FeedbackUploadParams {
+    let tag = match consent {
+        FeedbackConsent::CloudHistory(_) => Some(("internal_safety_share_consent", "v1".into())),
+        FeedbackConsent::NoteOnly | FeedbackConsent::SessionLogs => {
+            turn_id.map(|id| ("turn_id", id))
+        }
+    };
+    let tags = tag.map(|(key, value)| BTreeMap::from([(key.to_string(), value)]));
+    FeedbackParams {
         classification: crate::bottom_pane::feedback_classification(category).to_string(),
         reason,
         thread_id: origin_thread_id.map(|thread_id| thread_id.to_string()),
-        include_logs,
+        include_logs: consent != FeedbackConsent::NoteOnly,
         extra_log_files,
         tags,
     }
@@ -1521,7 +1568,6 @@ mod tests {
             &crate::AppServerTarget::Embedded,
             app.cli_kv_overrides.clone(),
             app.loader_overrides.clone(),
-            /*state_db*/ None,
             app.environment_manager.clone(),
         )
         .await
@@ -1756,8 +1802,8 @@ mod tests {
             FeedbackCategory::SafetyCheck,
             Some("needs follow-up".to_string()),
             Some("turn-123".to_string()),
-            /*include_logs*/ true,
-            FeedbackDestination::OpenAi,
+            FeedbackConsent::SessionLogs,
+            &FeedbackDestination::OpenAi(None),
         );
 
         assert_eq!(params.classification, "safety_check");
@@ -1783,8 +1829,8 @@ mod tests {
             FeedbackCategory::GoodResult,
             /*reason*/ None,
             /*turn_id*/ None,
-            /*include_logs*/ false,
-            FeedbackDestination::OpenAi,
+            FeedbackConsent::NoteOnly,
+            &FeedbackDestination::OpenAi(None),
         );
 
         assert_eq!(params.classification, "good_result");

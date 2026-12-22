@@ -63,7 +63,9 @@ use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
 use crate::outgoing_message::QueuedOutgoingMessage;
 use crate::plugin_config_reload::PluginStartupConfig;
+pub use crate::startup_error::LocalStateDbStartupError;
 use crate::transport::CHANNEL_CAPACITY;
+use crate::transport::MCP_INPUT_SLOTS;
 use crate::transport::OutboundConnectionState;
 use crate::transport::route_outgoing_envelope;
 pub use bootstrap::EmbeddedNetworkPolicy;
@@ -96,6 +98,7 @@ use codex_protocol::protocol::SessionSource;
 pub use codex_rollout::StateDbHandle;
 pub use codex_state::log_db::LogDbLayer;
 use codex_utils_path_uri::PathUri;
+pub use storage::EmbeddedStorage;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -104,6 +107,8 @@ use tracing::warn;
 
 #[path = "in_process_bootstrap.rs"]
 mod bootstrap;
+#[path = "in_process_storage.rs"]
+mod storage;
 
 const IN_PROCESS_CONNECTION_ID: ConnectionId = ConnectionId(0);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -118,8 +123,19 @@ fn server_notification_requires_delivery(
     client_name: &str,
     notification: &ServerNotification,
 ) -> bool {
-    // Exec drains events in the background. Other embedders may wait for an RPC
-    // reply before draining events, so preserve their backpressure policy.
+    // Both built-in clients drain events in the background. Turn summaries omit
+    // tool results, so keep the MCP item boundaries even if progress is dropped.
+    if matches!(client_name, "codex_exec" | "codex-tui") {
+        let item = match notification {
+            ServerNotification::ItemStarted(event) => Some(&event.item),
+            ServerNotification::ItemCompleted(event) => Some(&event.item),
+            _ => None,
+        };
+        if item.is_some_and(|item| matches!(item.payload, ThreadItemPayload::McpToolCall { .. })) {
+            return true;
+        }
+    }
+    // Other embedders may wait for an RPC reply before draining events.
     if client_name == "codex_exec"
         && matches!(
             notification,
@@ -539,7 +555,10 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
     let config_manager = ConfigManager::new(
         args.config.codex_home.to_path_buf(),
         args.cli_overrides,
-        args.loader_overrides,
+        LoaderOverrides {
+            feature_policy: args.config.features.feature_policy(),
+            ..args.loader_overrides
+        },
         args.strict_config,
         args.cloud_config_bundle,
         args.arg0_paths.clone(),
@@ -884,6 +903,11 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                         }
                         OutgoingMessage::AppServerNotification(envelope) => {
                             let notification = envelope.notification;
+                            if matches!(notification, ServerNotification::McpToolCallProgress(_))
+                                && event_tx.capacity() <= MCP_INPUT_SLOTS
+                            {
+                                continue;
+                            }
                             if server_notification_requires_delivery(
                                 &args.initialize.client_info.name,
                                 &notification,
@@ -918,6 +942,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
             }
         }
 
+        codex_rmcp_client::trace_mcp_oauth_shutdown("in_process");
         drop(pending_event);
         drop(writer_rx);
         drop(process_reply_rx);
@@ -1230,6 +1255,46 @@ mod tests {
     }
 
     #[test]
+    fn built_in_clients_keep_mcp_item_boundaries_when_the_queue_fills() {
+        use codex_app_server_protocol::ItemStartedNotification;
+
+        let item = |status: &str| {
+            serde_json::from_value(serde_json::json!({
+                "type": "mcpToolCall", "id": "call", "server": "warehouse", "tool": "query",
+                "status": status, "arguments": {}
+            }))
+            .expect("MCP item")
+        };
+        let start = ServerNotification::ItemStarted(ItemStartedNotification::new(
+            "thread".into(),
+            "turn".into(),
+            item("inProgress"),
+            /*started_at_ms*/ 0,
+        ));
+        let end = ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            "thread".into(),
+            "turn".into(),
+            item("completed"),
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 1,
+        ));
+        for notification in [start, end] {
+            assert!(server_notification_requires_delivery(
+                "codex-tui",
+                &notification
+            ));
+            assert!(server_notification_requires_delivery(
+                "codex_exec",
+                &notification
+            ));
+            assert!(!server_notification_requires_delivery(
+                "embedder",
+                &notification
+            ));
+        }
+    }
+
+    #[test]
     fn guaranteed_delivery_helpers_cover_required_server_notifications() {
         let error = ServerNotification::Error(ErrorNotification {
             thread_id: "thread-1".to_string(),
@@ -1320,6 +1385,7 @@ mod tests {
                 "thread-1".to_string(),
                 "turn-1".to_string(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "item-1".to_string(),
                     text: "Still working".to_string(),
@@ -1327,6 +1393,7 @@ mod tests {
                     memory_citation: None,
                     delivery: Some(AgentMessageDelivery::Async),
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0

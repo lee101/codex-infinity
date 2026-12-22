@@ -58,6 +58,7 @@ impl AgentsOverviewView {
             self.load_search_matches(/*additional*/ 0);
         }
         let indices = self.selectable_indices();
+        self.update_revealed_threads(&indices);
         let mut state = self.state();
         let padding = u16::from(area.height >= 3);
         state.list_width = area.width;

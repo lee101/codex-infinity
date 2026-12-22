@@ -6,6 +6,8 @@ use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::ThreadHintStatus;
 use codex_analytics::ThreadHintStatusEvent;
 use codex_core::config::Config;
+use codex_core::config::HistoryNotesConfig;
+use codex_core::config::RecentNotes;
 use codex_extension_api::ConfigContributor;
 use codex_extension_api::ContentItemKind;
 use codex_extension_api::ContextContributor;
@@ -22,6 +24,7 @@ use codex_protocol::AgentPath;
 use codex_utils_output_truncation::TruncationPolicy;
 use serde_json::json;
 
+use crate::backend::Backend;
 use crate::backend::HttpBackend;
 use crate::backend::HttpContext;
 use crate::tools::Executor;
@@ -29,6 +32,7 @@ use crate::tools::history_notes_tools;
 
 // Bound model context even when note paths are unusually long.
 const MAX_THREAD_HINT_BYTES: usize = 4_000;
+const MAX_NOTE_CONTENT_BYTES: usize = 16_000;
 
 struct HistoryNotesExtension {
     auth_manager: Arc<AuthManager>,
@@ -44,11 +48,7 @@ impl HistoryNotesExtension {
                     runtime_auth: None,
                 })
             });
-        if config
-            .token_budget
-            .as_ref()
-            .is_some_and(|token_budget| token_budget.use_history_notes_extension)
-            && config.model_provider.is_openai()
+        if config.model_provider.is_openai()
             && auth.credentials.current_auth_uses_codex_backend()
             && let Some(context) = thread_store.get::<HttpContext>()
         {
@@ -61,6 +61,12 @@ impl HistoryNotesExtension {
             thread_store.remove::<HttpBackend>();
         }
     }
+}
+
+pub(crate) fn selection(step: &ExtensionData) -> HistoryNotesConfig {
+    step.get::<Config>()
+        .map(|config| config.history_notes())
+        .unwrap_or_default()
 }
 
 impl ThreadLifecycleContributor<Config> for HistoryNotesExtension {
@@ -99,11 +105,22 @@ impl ContextContributor for HistoryNotesExtension {
         &'a self,
         session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
-        _step_store: &'a ExtensionData,
+        step_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(async move {
             let Some(backend) = thread_store.get::<HttpBackend>() else {
                 return Vec::new();
+            };
+            let backend = match selection(step_store).recent_notes {
+                RecentNotes::None => return Vec::new(),
+                // The unversioned endpoint returns metadata only.
+                RecentNotes::Names => backend.as_ref().clone(),
+                RecentNotes::Content => backend.for_step(step_store),
+            };
+            let hint_limit = if backend.uses_harness_contract() {
+                MAX_THREAD_HINT_BYTES + MAX_NOTE_CONTENT_BYTES
+            } else {
+                MAX_THREAD_HINT_BYTES
             };
             let track_status = |status| {
                 if let Some(analytics) = session_store.get::<AnalyticsEventsClient>() {
@@ -118,7 +135,7 @@ impl ContextContributor for HistoryNotesExtension {
                 .call(
                     "alpha/notes/v2/thread_hint",
                     json!({}),
-                    TruncationPolicy::Bytes(MAX_THREAD_HINT_BYTES),
+                    TruncationPolicy::Bytes(hint_limit),
                 )
                 .await
             else {
@@ -129,7 +146,7 @@ impl ContextContributor for HistoryNotesExtension {
                 track_status(ThreadHintStatus::Failed);
                 return Vec::new();
             };
-            if text.len() > MAX_THREAD_HINT_BYTES {
+            if text.len() > hint_limit {
                 track_status(ThreadHintStatus::Failed);
                 return Vec::new();
             }
@@ -148,17 +165,16 @@ impl ContextContributor for HistoryNotesExtension {
 }
 
 impl ToolContributor for HistoryNotesExtension {
-    fn tools(&self, _session: &ExtensionData, thread: &ExtensionData) -> Vec<Executor> {
-        history_notes_tools(thread.get::<HttpBackend>().as_deref(), /*step*/ None)
-    }
-
     fn tools_for_step(
         &self,
         _session: &ExtensionData,
         thread: &ExtensionData,
         step: &ExtensionData,
     ) -> Vec<Executor> {
-        history_notes_tools(thread.get::<HttpBackend>().as_deref(), Some(step))
+        let Some(backend) = thread.get::<HttpBackend>() else {
+            return Vec::new();
+        };
+        history_notes_tools(&backend.for_step(step), selection(step), step)
     }
 }
 

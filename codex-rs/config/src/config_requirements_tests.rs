@@ -33,6 +33,33 @@ fn system_requirements_toml_file_for_test() -> Result<AbsolutePathBuf> {
 }
 
 #[test]
+fn rejects_invalid_workspace_announcements() {
+    let long_message = "é".repeat(501);
+    let long_label = "é".repeat(101);
+    for entries in [
+        "['a', 'Notice']",
+        "{ message = 'Notice' }",
+        "{ id = 'a' }",
+        "{ id = 1, message = 'Notice' }",
+        "{ id = 'a', message = false }",
+        "{ id = '  ', message = 'Notice' }",
+        "{ id = 'a', message = '  ' }",
+        "{ id = 'a', message = 'Notice', title = '  ' }",
+        "{ id = 'a', message = 'Notice', button_label = '  ' }",
+        "{ id = 'a', message = 'First' }, { id = 'a', message = 'Second' }",
+        &format!("{{ id = 'a', message = '{long_message}' }}"),
+        &format!("{{ id = 'a', message = 'Notice', title = '{long_label}' }}"),
+        &format!("{{ id = 'a', message = 'Notice', button_label = '{long_label}' }}"),
+    ] {
+        let input = format!("workspace_announcements = [{entries}]");
+        assert!(
+            from_str::<ConfigRequirementsToml>(&input).is_err(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn exact_requirement_for_config_path_matches_overlapping_paths() {
     let managed_path = AbsolutePathBuf::try_from(std::env::temp_dir().join("managed"))
         .expect("managed path should be absolute");
@@ -94,6 +121,9 @@ fn exact_requirement_for_config_path_matches_overlapping_paths() {
 #[test_case::test_case(&["otel", "span_attributes"], Some("otel.span_attributes"); "span_attributes")]
 #[test_case::test_case(&["otel", "span_attributes", "service.name"], Some("otel.span_attributes"); "span_attributes_service_name")]
 #[test_case::test_case(&["otel", "span_attributes", "other"], None; "span_attributes_other")]
+#[test_case::test_case(&["otel", "resource_attributes"], Some("otel.resource_attributes"); "resource_attributes")]
+#[test_case::test_case(&["otel", "resource_attributes", "deployment.team.name"], Some("otel.resource_attributes"); "resource_attributes_managed")]
+#[test_case::test_case(&["otel", "resource_attributes", "other"], None; "resource_attributes_other")]
 #[test_case::test_case(&["otel", "tracestate"], Some("otel.tracestate"); "tracestate")]
 #[test_case::test_case(&["otel", "tracestate", "managed", "tenant"], Some("otel.tracestate"); "tracestate_managed_tenant")]
 #[test_case::test_case(&["otel", "tracestate", "managed"], Some("otel.tracestate"); "tracestate_managed")]
@@ -117,6 +147,7 @@ exporter = "none"
 trace_exporter = "none"
 metrics_exporter = "none"
 span_attributes = { "service.name" = "managed" }
+resource_attributes = { "deployment.team.name" = "platform" }
 tracestate = { managed = { tenant = "enterprise" }, empty = {} }
 "#,
     )?;
@@ -133,6 +164,7 @@ exporter = "statsig"
 trace_exporter = { otlp-grpc = { endpoint = "https://user.example" } }
 metrics_exporter = "statsig"
 span_attributes = { "service.name" = "user", other = "preserved" }
+resource_attributes = { "deployment.team.name" = "user", other = "preserved" }
 tracestate = { managed = { tenant = "user", region = "us" }, other = { keep = "yes" } }
 "#,
     )?;
@@ -153,6 +185,7 @@ exporter = "none"
 trace_exporter = "none"
 metrics_exporter = "none"
 span_attributes = { "service.name" = "managed", other = "preserved" }
+resource_attributes = { "deployment.team.name" = "platform", other = "preserved" }
 tracestate = { managed = { tenant = "enterprise", region = "us" }, other = { keep = "yes" } }
 "#
         )?
@@ -168,6 +201,7 @@ tracestate = { managed = { tenant = "enterprise", region = "us" }, other = { kee
     for empty in [
         "[otel]",
         "[otel.span_attributes]",
+        "[otel.resource_attributes]",
         "[otel.tracestate.empty]",
     ] {
         let requirements: ConfigRequirementsToml = from_str(empty)?;
@@ -272,20 +306,19 @@ fn deserialize_allow_appshots() -> Result<()> {
 
 #[test]
 fn filesystem_requirements_table_cannot_define_a_permission_profile() {
-    let err = from_str::<ConfigRequirementsToml>(
-        r#"
-                [permissions.filesystem]
-                extends = ":workspace"
-            "#,
-    )
-    .expect_err("filesystem requirements cannot define a permission profile");
+    for profile_field in ["extends = ':workspace'", "credentials = {}"] {
+        let err = from_str::<ConfigRequirementsToml>(&format!(
+            "[permissions.filesystem]\n{profile_field}"
+        ))
+        .expect_err("filesystem requirements cannot define a permission profile");
 
-    assert!(
+        assert!(
             err.to_string().contains(
                 "`permissions.filesystem` is reserved for requirements-level filesystem constraints and cannot define a profile"
             ),
-            "unexpected error: {err:#}"
+            "{profile_field}: unexpected error: {err:#}"
         );
+    }
 }
 
 #[test]
@@ -297,6 +330,7 @@ fn network_requirements_table_cannot_define_a_permission_profile() {
         "workspace_roots = {}",
         "filesystem = {}",
         "network = {}",
+        "credentials = {}",
     ] {
         let err =
             from_str::<ConfigRequirementsToml>(&format!("[permissions.network]\n{profile_field}"))
@@ -391,6 +425,7 @@ fn deserialize_browser_and_computer_use_requirements() -> Result<()> {
         Some(BrowserUseRequirementsToml {
             extension: None,
             allow_webmcp: None,
+            bypass_network_sandbox_policy: None,
             allow_history_access: Some(false),
             disable_auto_review: Some(true),
             allow_global_persistent_approval: Some(false),

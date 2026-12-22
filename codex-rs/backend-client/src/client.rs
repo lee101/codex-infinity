@@ -20,6 +20,8 @@ use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareRequestError;
 use codex_login::CodexAuth;
 use codex_login::default_client::get_codex_user_agent;
+use codex_login::token_data::IdTokenInfoError;
+use codex_login::token_data::parse_chatgpt_jwt_claims;
 use codex_model_provider::ClientAuth;
 use codex_protocol::account::PlanType as AccountPlanType;
 use codex_protocol::protocol::CreditsSnapshot;
@@ -45,6 +47,7 @@ use std::time::Duration;
 
 pub(crate) mod analytics;
 mod chatgpt_turn_cost;
+pub(crate) mod gateway_organization_messages;
 pub(crate) mod plan_history;
 pub(crate) mod profile;
 mod rate_limit_resets;
@@ -346,9 +349,20 @@ impl Client {
     }
 
     pub fn with_bearer_token(self, token: String) -> Result<Self> {
-        self.with_auth_provider(std::sync::Arc::new(
-            codex_model_provider::BearerAuthProvider::new(token),
-        ))
+        let mut auth = codex_model_provider::BearerAuthProvider::new(token);
+        // Custom config servers issue their own OAuth tokens.
+        if self.config_server_base_url.is_none()
+            && let Some(token) = &auth.token
+        {
+            match parse_chatgpt_jwt_claims(token) {
+                Ok(claims) => auth.is_fedramp_account |= claims.is_fedramp_account(),
+                Err(IdTokenInfoError::Json(err)) if err.is_data() => {
+                    anyhow::bail!("Invalid ChatGPT access token claims")
+                }
+                Err(_) => {} // Opaque bearer tokens have no routing claims.
+            }
+        }
+        self.with_auth_provider(Arc::new(auth))
     }
 
     pub fn with_user_agent(mut self, ua: impl Into<String>) -> Self {
@@ -599,6 +613,56 @@ impl Client {
         let status = response.status();
         anyhow::ensure!(status.is_success(), "HTTP {status}");
         Ok(response)
+    }
+
+    /// Send the report IDs to the same workspace as the model request.
+    pub async fn share_feedback(
+        request: codex_model_provider::ResolvedProviderRequest,
+        report_id: &str,
+        session_id: codex_protocol::SessionId,
+        thread_id: codex_protocol::ThreadId,
+        turn_ids: &[String],
+    ) -> Result<()> {
+        use codex_login::default_client::ClientRedirectPolicy;
+        use codex_login::default_client::RESIDENCY_HEADER_NAME;
+        use codex_model_provider::ACCOUNT_ROUTING_HEADER;
+
+        let model = url::Url::parse(request.api_provider.base_url.trim_end_matches('/'))?;
+        // For direct ChatGPT auth, Reject means the provider applied a workspace route.
+        // An independently configured regional endpoint can also pass the URL checks.
+        anyhow::ensure!(
+            request.redirect_policy == ClientRedirectPolicy::Reject
+                && codex_http_client::is_openai_api_url(model.as_str())
+                && model.path().ends_with("/backend-api/codex")
+                && model.query().is_none()
+                && model.fragment().is_none()
+        );
+        let url = model.join("wham/feedback/share")?;
+        let client =
+            Self::new_without_redirects(request.api_provider.base_url, request.http_client_factory)
+                .with_auth_provider(request.api_auth)?;
+        client
+            .auth
+            .validate_destination(&client.base_url, url.as_str())?;
+        let mut headers = HeaderMap::new();
+        for name in [ACCOUNT_ROUTING_HEADER, RESIDENCY_HEADER_NAME] {
+            if let Some(header) = request.api_provider.headers.get(name) {
+                headers.insert(name, header.clone());
+            }
+        }
+        let response = client
+            .request(Method::POST, url.as_str())
+            .headers(client.headers_with(headers).await?)
+            .json(&serde_json::json!({
+                "report_id": report_id,
+                "session_id": session_id,
+                "thread_id": thread_id,
+                "turn_ids": turn_ids,
+            }))
+            .send()
+            .await?;
+        anyhow::ensure!(response.status().is_success());
+        Ok(())
     }
 
     pub async fn get_accounts_check(

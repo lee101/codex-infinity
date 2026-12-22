@@ -7,12 +7,17 @@ use codex_app_server_protocol::ThreadReadStateChangedNotification;
 use codex_app_server_protocol::ThreadReadStateOperation;
 use codex_app_server_protocol::ThreadReadStateUpdateParams;
 use codex_app_server_protocol::ThreadReadStateUpdateResponse;
+use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadUnreadPosition;
 use codex_state::ReadStateOperation;
 use codex_state::ReadStateUpdate;
 
-// These scopes have product notification policy the local server cannot resolve.
-// Do not advertise read state for them until their policy reaches this publisher.
+// Agent-created chats follow ordinary turn visibility. Other features own their notification policy.
+fn eligible_source(source: Option<&ThreadSource>) -> bool {
+    matches!(source, None | Some(ThreadSource::User))
+        || matches!(source, Some(ThreadSource::Feature(name)) if name == "agent_created_thread")
+}
+
 fn eligible(thread: &Thread) -> bool {
     !thread.ephemeral
         && !matches!(
@@ -20,10 +25,7 @@ fn eligible(thread: &Thread) -> bool {
             codex_app_server_protocol::SessionSource::SubAgent(_)
                 | codex_app_server_protocol::SessionSource::Unknown
         )
-        && matches!(
-            thread.thread_source,
-            None | Some(codex_app_server_protocol::ThreadSource::User)
-        )
+        && eligible_source(thread.thread_source.as_ref())
 }
 
 fn to_api(state: codex_state::ThreadReadState) -> ThreadReadState {
@@ -102,10 +104,7 @@ pub(super) async fn publish(
                 | codex_protocol::protocol::SessionSource::Internal(_)
                 | codex_protocol::protocol::SessionSource::Unknown
         )
-        || !matches!(
-            config.thread_source,
-            None | Some(codex_protocol::protocol::ThreadSource::User)
-        )
+        || !eligible_source(config.thread_source.map(Into::into).as_ref())
     {
         return None;
     }
@@ -113,9 +112,9 @@ pub(super) async fn publish(
     let final_text = match summary
         .last_agent_message
         .as_ref()
-        .map(|message| &message.payload)
+        .map(|message| &message.item)
     {
-        Some(ThreadItemPayload::AgentMessage { text, .. }) => Some(text.as_str()),
+        Some(codex_protocol::items::TurnItem::AgentMessage(message)) => Some(message.source_text()),
         _ => None,
     };
     let visible = match &event.msg {

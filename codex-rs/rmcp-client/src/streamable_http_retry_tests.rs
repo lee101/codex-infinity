@@ -71,6 +71,7 @@ fn streamable_http_retry_classifies_transport_and_auth_errors() {
         StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpStatus {
             status: 502,
             retryable: true,
+            retry_after: None,
             body: "upstream failure".to_string(),
         }),
         StreamableHttpError::UnexpectedServerResponse("HTTP 400: bad request".into()),
@@ -244,6 +245,9 @@ async fn discovery_retries_remember_offers_across_transports() -> anyhow::Result
                 format!("{error:#}").contains("discovery failed"),
                 "{error:#}"
             );
+            assert_eq!(crate::startup_http_status(&error), Some(rejection_status));
+            let retryable = RmcpClient::is_transient_http_initialize_error(&error);
+            assert_eq!(retryable, rejection_status == 503);
         } else {
             result?;
         }

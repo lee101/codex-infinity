@@ -1,7 +1,6 @@
 //! Render file-change approval descriptions and cross-platform destinations.
 
 use super::approval_overlay::ApplyPatchApprovalRequest;
-use crate::diff_model::FileChange;
 use crate::render::renderable::Renderable;
 use crate::terminal_hyperlinks::HyperlinkText;
 use codex_utils_path_uri::LegacyAppPathString;
@@ -31,39 +30,33 @@ pub(super) fn build_header(request: &ApplyPatchApprovalRequest) -> Box<dyn Rende
         description.to_string().italic(),
     ]));
 
-    let mut destinations: Vec<_> = request
+    // The chat directory gives context for old relative paths. It may be on
+    // a different machine, so keep it separate from the actual destination.
+    let mut unqualified = request
         .changes
         .iter()
-        .flat_map(|(path, change)| {
-            let move_destination = match change {
-                FileChange::Update {
-                    move_path: Some(move_path),
-                    ..
-                } => Some(move_path),
-                FileChange::Add { .. }
-                | FileChange::Delete { .. }
-                | FileChange::Update {
-                    move_path: None, ..
-                } => None,
-            };
-            std::iter::once(path).chain(move_destination)
-        })
-        .map(|path| {
+        .filter(|change| change.path_uri.is_none() && change.move_path_uri().is_none())
+        .flat_map(|change| {
+            std::iter::once(std::path::Path::new(&change.path)).chain(change.move_path())
+        });
+    if let Some(cwd) = &request.cwd
+        && unqualified.any(|path| {
             LegacyAppPathString::from_path(path)
-                .to_inferred_path_uri()
-                .map(|path| path.inferred_native_path_string())
-                .unwrap_or_else(|| request.cwd.join(path).display().to_string())
+                .infer_absolute_path_convention()
+                .is_none()
         })
-        .collect();
-    destinations.sort();
-    destinations.dedup();
-    if destinations.is_empty() {
+    {
+        let cwd = cwd.to_string_lossy().replace(char::is_control, "�");
+        header.push(format!("Chat directory: {cwd}").into());
+    }
+    if request.changes.is_empty() {
         header.push(Line::from(vec![
             "Destination: ".into(),
             "unavailable".bold(),
         ]));
     }
-    for destination in destinations {
+    for change in &request.changes {
+        let destination = change.display_label(/*cwd*/ None);
         header.push(Line::from_iter([
             "Destination: ".into(),
             destination.bold(),

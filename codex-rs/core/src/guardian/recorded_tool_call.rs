@@ -140,7 +140,7 @@ pub(crate) async fn review_tool_call(
             .await?;
         let parsed_call = step
             .tool_router
-            .build_tool_call(tool_call.clone())
+            .build_tool_call(tool_call)
             .map_err(tool_error)?
             .ok_or_else(|| {
                 CodexErr::InvalidRequest(
@@ -169,7 +169,6 @@ pub(crate) async fn review_tool_call(
         let source = parsed_call.direct_source();
         let mut invocation = ToolInvocation {
             session: Arc::clone(session),
-            turn: Arc::clone(&step.turn),
             step_context: Arc::clone(&step),
             cancellation_token: cancellation.clone(),
             tracker: Default::default(),
@@ -395,6 +394,7 @@ async fn prepare_attached_reviewer(
     }
     let runtime = ReviewRuntime {
         attached_reviewer: Some(reviewer),
+        captured_actor_history: Some(input.history.conversation_history_snapshot()),
         session: input.session,
         history_reset,
         context: input.context,

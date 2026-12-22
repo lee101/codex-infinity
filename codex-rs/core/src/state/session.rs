@@ -37,11 +37,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 /// Runtime request effort, inherited from a parent or established by prewarm or sampling.
-/// Successful compaction allows a fresh baseline without an override.
 #[derive(Clone)]
 pub(crate) enum ReasoningEffortPin {
     Unset,
-    Compacted,
+    /// New threads, agent forks, and successful compactions can use the first request as their baseline.
+    UseFirstRequest,
     Active {
         model: String,
         effort: ReasoningEffort,
@@ -55,7 +55,7 @@ impl ReasoningEffortPin {
                 model: pinned_model,
                 effort,
             } if pinned_model == model => Some(effort.clone()),
-            Self::Unset | Self::Compacted | Self::Active { .. } => None,
+            Self::Unset | Self::UseFirstRequest | Self::Active { .. } => None,
         }
     }
 
@@ -83,11 +83,14 @@ pub(crate) struct SessionState {
     pub(crate) service_tier_acceptance: Option<ServiceTierAcceptance>,
     /// Catalog to carry across compaction, independent of an explicit resume override.
     pub(crate) persisted_dynamic_tools: Arc<[DynamicToolSpec]>,
+    /// A write may still reach history even if its flush failed.
+    pub(crate) dynamic_tools_write_pending: bool,
     /// Plugin selection of the last admitted task; settings updates take effect on the next task.
     pub(crate) active_disabled_plugin_ids: Vec<String>,
     /// Persisted origin of the session base instructions, when known.
     pub(crate) base_instructions_provenance: Option<BaseInstructionsProvenance>,
     pub(crate) history: ContextManager,
+    pub(crate) pending_reports: Arc<crate::turn_metadata::PendingReports>,
     /// Durable injected mail awaiting an ordinary mailbox wake; never re-enqueued as input.
     pub(crate) pending_recorded_mail_sequence: u64,
     /// Newly recorded files awaiting best-effort lookup after the input batch is durable.
@@ -114,8 +117,6 @@ pub(crate) struct SessionState {
     pub(crate) async_compaction: crate::session::async_compaction::AsyncCompactionState,
     /// Original request effort for the current model while configuration updates remain active.
     pub(crate) reasoning_effort_pin: ReasoningEffortPin,
-    /// Set under the state lock before shutdown takes the last warmup handle.
-    pub(crate) shutting_down: bool,
     /// Background model warmup scheduled at startup or while resuming an idle thread.
     pub(crate) startup_prewarm: Option<SessionStartupPrewarmHandle>,
     /// Retained after completion so later turns do not repeat speculative captures.
@@ -147,6 +148,7 @@ impl SessionState {
         Self {
             active_disabled_plugin_ids: Vec::new(),
             persisted_dynamic_tools: Arc::clone(&session_configuration.dynamic_tools),
+            dynamic_tools_write_pending: false,
             session_configuration,
             guardian_config_snapshots: Vec::new(),
             shared_service_tier_pending: false,
@@ -155,6 +157,7 @@ impl SessionState {
             history,
             pending_audio_duration_ids: BTreeSet::new(),
             pending_recorded_mail_sequence: 0,
+            pending_reports: Default::default(),
             history_reset: CancellationToken::new(),
             latest_rate_limits: None,
             latest_token_usage_record: None,
@@ -167,7 +170,6 @@ impl SessionState {
             auto_compact_window: AutoCompactWindow::new_with_ids(auto_compact_window_ids),
             async_compaction: crate::session::async_compaction::AsyncCompactionState::default(),
             reasoning_effort_pin: ReasoningEffortPin::Unset,
-            shutting_down: false,
             startup_prewarm: None,
             shell_snapshot_prewarm: None,
             current_time_reminder: CurrentTimeReminderState::default(),
@@ -233,6 +235,7 @@ impl SessionState {
         replacement: HistoryReplacement,
     ) {
         self.last_sampling_cot_removed = None;
+        Arc::make_mut(&mut self.pending_reports).retain(&items);
         let invalidate_reviews = match replacement {
             HistoryReplacement::Compaction {
                 reviewer_compaction_hash,
@@ -394,14 +397,6 @@ impl SessionState {
     pub(crate) fn advance_auto_compact_window(&mut self) -> (u64, AutoCompactWindowIds) {
         self.auto_compact_window
             .advance(self.history.context_ids().next_window())
-    }
-
-    pub(crate) fn request_new_context_window(&mut self) {
-        self.auto_compact_window.request_new_context_window();
-    }
-
-    pub(crate) fn take_new_context_window_request(&mut self) -> bool {
-        self.auto_compact_window.take_new_context_window_request()
     }
 
     pub(crate) fn start_new_context_window(&mut self) -> (u64, AutoCompactWindowIds) {

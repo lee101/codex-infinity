@@ -2,6 +2,7 @@ use super::thread_input::can_accept_direct_input;
 use super::thread_input::ensure_direct_input_allowed;
 use super::*;
 use chrono::Utc;
+use codex_app_server_protocol::FunctionCallOutputKind;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
 use codex_app_server_protocol::ThreadEnvironmentAttachParams;
 use codex_app_server_protocol::ThreadEnvironmentAttachResponse;
@@ -48,6 +49,24 @@ pub(super) fn validate_user_input_image_urls(
         return Err(invalid_request(REMOTE_IMAGE_URL_ERROR));
     }
     Ok(())
+}
+
+pub(super) fn parse_injected_items(
+    values: Vec<serde_json::Value>,
+) -> Result<Vec<InjectedResponseItem>, JSONRPCErrorError> {
+    let items = values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            serde_json::from_value::<InjectedResponseItem>(value)
+                .map_err(|err| format!("items[{index}] is not a valid response item: {err}"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid_request)?;
+    for item in &items {
+        validate_response_item_image_urls(std::slice::from_ref(&item.item))?;
+    }
+    Ok(items)
 }
 
 fn validate_response_item_image_urls(items: &[ResponseItem]) -> Result<(), JSONRPCErrorError> {
@@ -413,8 +432,10 @@ impl TurnRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ThreadRealtimeStartParams,
-        sideband_base_url: Option<String>,
+        origin: crate::transport::ConnectionOrigin,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (params, sideband_base_url) =
+            crate::voice_backend::observer_endpoint(origin, &self.config.chatgpt_base_url, params)?;
         self.thread_realtime_start_inner(request_id, params, sideband_base_url)
             .await
             .map(|response| response.map(Into::into))
@@ -487,7 +508,10 @@ impl TurnRequestProcessor {
         let turn_id = self
             .submit_core_op(request_id, thread.as_ref(), Op::Review { review_request })
             .await
-            .map_err(|err| internal_error(format!("failed to start review: {err}")))?;
+            .map_err(|err| match err.details() {
+                CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+                _ => internal_error(format!("failed to start review: {err}")),
+            })?;
         Ok(Some(
             ReviewStartResponse {
                 turn: Self::build_review_turn(turn_id, display_text),
@@ -681,6 +705,15 @@ impl TurnRequestProcessor {
             if tool_output.name.is_empty() {
                 return Err(invalid_request("`toolOutput.name` must not be empty"));
             }
+            if tool_output
+                .kind
+                .is_some_and(FunctionCallOutputKind::is_prompt)
+                && !matches!(tool_output.output, FunctionCallOutputBody::Text(_))
+            {
+                return Err(invalid_request(
+                    "`toolOutput.output` must be a string when `toolOutput.kind` is `delegation` or `automation`",
+                ));
+            }
         }
         let actual_chars = params
             .input
@@ -758,10 +791,13 @@ impl TurnRequestProcessor {
                 internal_chat_message_metadata_passthrough: None,
             };
             validate_response_item_image_urls(std::slice::from_ref(&item))?;
-            if tool_output.retain {
+            if tool_output.retain || tool_output.kind.is_some() {
                 TurnInput::AnnotatedResponseItem(AnnotatedResponseItem {
                     item,
-                    annotations: ResponseItemAnnotations { retain: true },
+                    annotations: ResponseItemAnnotations {
+                        retain: tool_output.retain,
+                        kind: tool_output.kind,
+                    },
                 })
             } else {
                 TurnInput::ResponseItem(item)
@@ -1237,16 +1273,7 @@ impl TurnRequestProcessor {
         params: ThreadInjectItemsParams,
     ) -> Result<ThreadInjectItemsResponse, JSONRPCErrorError> {
         let (_, thread) = self.load_thread(&params.thread_id).await?;
-        let items = params
-            .items
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                serde_json::from_value::<InjectedResponseItem>(value)
-                    .map_err(|err| format!("items[{index}] is not a valid response item: {err}"))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(invalid_request);
+        let items = parse_injected_items(params.items);
         // Only native children need the mailbox exception. Roots keep their existing
         // history injection path, which persists idle input before acknowledging it.
         let config_snapshot = thread.config_snapshot().await;
@@ -1271,9 +1298,6 @@ impl TurnRequestProcessor {
                 .await?;
         }
         let items = items?;
-        for item in &items {
-            validate_response_item_image_urls(std::slice::from_ref(&item.item))?;
-        }
 
         let result = if agent_mail {
             thread
@@ -1518,6 +1542,12 @@ impl TurnRequestProcessor {
                 .initial_items
                 .as_ref()
                 .is_some_and(|items| !items.is_empty())
+                // Live sends initialItems in the first session.history frame.
+                && !matches!(
+                    &params.transport,
+                    Some(ThreadRealtimeStartTransport::ExistingCall { call_id, .. })
+                        if sideband_base_url.is_some() && call_id.starts_with("live_")
+                )
             {
                 Some("initialItems")
             } else if params.model.is_some() {
@@ -1762,11 +1792,16 @@ impl TurnRequestProcessor {
             }
             let terminal_turn_id = interrupt_terminal_turn_id(&thread_state, &turn_id)
                 .ok_or_else(|| invalid_request("no active turn to interrupt"))?;
+            let awaiting_review_delegate = thread_state
+                .turn_summaries
+                .get(terminal_turn_id)
+                .is_some_and(|summary| summary.awaiting_review_delegate);
             let submit_interrupt = match thread.current_turn_id().await {
                 // Core reserves the ID before it announces the turn.
                 Some(id)
                     if id == terminal_turn_id
                         && (listener_turn_id.is_some()
+                            || awaiting_review_delegate
                             || matches!(thread.agent_status().await, AgentStatus::Running)) =>
                 {
                     true
@@ -1779,13 +1814,13 @@ impl TurnRequestProcessor {
                 {
                     false
                 }
-                // A listener-visible turn may already be aborting. Only a review
-                // announced before task registration still needs an interrupt here.
+                // Review entry can precede task registration. Other visible turns with
+                // no Core slot are already finishing and only need the terminal reply.
+                None if awaiting_review_delegate => true,
                 None if listener_turn_id.is_some()
                     && thread_state.turn_summaries.contains_key(terminal_turn_id) =>
                 {
-                    listener_turn_id == Some(terminal_turn_id)
-                        && thread_state.last_started_turn_id.as_deref() != Some(terminal_turn_id)
+                    false
                 }
                 Some(_) | None => return Err(invalid_request("no active turn to interrupt")),
             };

@@ -1,6 +1,7 @@
 use super::step_settings::ResolvedStepSettings;
 use super::*;
 use codex_protocol::openai_models::ModelOrigin;
+use codex_protocol::protocol::ReviewTarget;
 
 /// Spawn a review thread using the given prompt.
 pub(super) async fn spawn_review_thread(
@@ -34,7 +35,6 @@ pub(super) async fn spawn_review_thread(
     let _ = review_features.disable(Feature::Goals);
     let review_web_search_mode = WebSearchMode::Disabled;
 
-    let review_prompt = resolved.prompt.clone();
     let model_info = review_model_info.clone();
     let mut selected = parent_turn_context.initial_settings.selected().clone();
     let mut reasoning_effort = selected.collaboration_mode.reasoning_effort();
@@ -156,11 +156,14 @@ pub(super) async fn spawn_review_thread(
     );
 
     // Seed the child task with the review prompt as the initial user message.
-    let input = vec![TurnInput::UserInput {
-        metadata: Default::default(),
-        content: vec![ResolvedUserInput::text(review_prompt)],
-        client_id: None,
-    }];
+    let review_prompt = match &resolved.target {
+        ReviewTarget::Custom { .. } => ResolvedUserInput::text(resolved.prompt),
+        ReviewTarget::UncommittedChanges
+        | ReviewTarget::BaseBranch { .. }
+        | ReviewTarget::Commit { .. } => ResolvedUserInput::ReviewPrompt {
+            text: resolved.prompt,
+        },
+    };
     let tc = Arc::new(review_turn_context);
     if tc
         .initial_environments
@@ -185,6 +188,12 @@ pub(super) async fn spawn_review_thread(
     // TODO(ccunningham): Review turns currently rely on `spawn_task` for TurnComplete but do not
     // emit a parent TurnStarted. Consider giving review a full parent turn lifecycle
     // (TurnStarted + TurnComplete) for consistency with other standalone tasks.
-    sess.start_task(Arc::clone(&tc), input, ReviewTask::new())
-        .await;
+    sess.start_task(
+        tc,
+        Vec::new(),
+        ReviewTask {
+            prompt: review_prompt,
+        },
+    )
+    .await;
 }

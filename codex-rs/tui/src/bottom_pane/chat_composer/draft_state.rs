@@ -1,8 +1,10 @@
 //! Editable composer draft state and restoration of its bound mentions.
 
 use super::ends_plaintext_at_dollar_mention;
+use codex_protocol::user_input::TextElement;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use super::ChatComposer;
@@ -12,6 +14,7 @@ use crate::bottom_pane::textarea::TextArea;
 use crate::bottom_pane::textarea::TextAreaState;
 use crate::keymap::RuntimeKeymap;
 use crate::mention_codec;
+use crate::width::AmbiguousWidth;
 
 /// How to interpret command prefixes when importing an entire draft.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -40,6 +43,45 @@ impl CommandPrefixHandling {
 }
 
 impl ChatComposer {
+    pub(super) fn current_text_elements(&self) -> Vec<TextElement> {
+        let shift = if self.draft.is_bash_mode { 1 } else { 0 };
+        let elements = self.draft.textarea.text_element_snapshots();
+        let bindings = &self.draft.mention_bindings;
+        let plugin_tokens: HashSet<_> = elements
+            .iter()
+            .filter_map(|e| {
+                let binding = bindings.get(&e.id)?;
+                mention_codec::is_cloud_plugin_mention_path(&binding.path).then(|| e.text.clone())
+            })
+            .collect();
+        elements
+            .into_iter()
+            .filter(|e| bindings.contains_key(&e.id) || !plugin_tokens.contains(&e.text))
+            .map(|element| TextElement::new(element.range.into(), Some(element.text)))
+            .filter_map(|element| Self::shift_text_element(element, shift))
+            .collect()
+    }
+
+    pub(super) fn draft_text_elements(&self) -> Vec<TextElement> {
+        let shift = if self.draft.is_bash_mode { 1 } else { 0 };
+        self.draft
+            .textarea
+            .text_elements()
+            .into_iter()
+            .filter_map(|element| Self::shift_text_element(element, shift))
+            .collect()
+    }
+
+    pub(super) fn shift_text_element(element: TextElement, shift: isize) -> Option<TextElement> {
+        let start = element.byte_range.start.checked_add_signed(shift)?;
+        let end = element.byte_range.end.checked_add_signed(shift)?;
+        if start >= end {
+            return None;
+        }
+
+        Some(element.map_range(|_| (start..end).into()))
+    }
+
     /// Returns true if the composer currently contains no user-entered input.
     pub(crate) fn is_empty(&self) -> bool {
         self.draft.textarea.is_empty() && !self.draft.is_bash_mode && self.attachments.is_empty()
@@ -65,6 +107,7 @@ pub(super) struct DraftState {
     pub(super) textarea: TextArea,
     pub(super) textarea_state: RefCell<TextAreaState>,
     pub(super) is_bash_mode: bool,
+    pub(super) implicit_image_paste: Option<tokio_util::sync::CancellationToken>,
     pub(super) pending_pastes: Vec<(String, String)>,
     pub(super) input_enabled: bool,
     pub(super) input_disabled_placeholder: Option<String>,
@@ -85,18 +128,27 @@ impl DraftState {
 
         let text = self.textarea.text().to_string();
         let mut scan_from = 0usize;
+        let plugin_tokens: HashSet<_> = mention_bindings
+            .iter()
+            .filter(|binding| mention_codec::is_cloud_plugin_mention_path(&binding.path))
+            .map(|binding| format!("{}{}", binding.sigil, binding.mention))
+            .collect();
         let mut pending = mention_bindings.into_iter();
         while let Some(binding) = pending.next() {
             let token = format!("{}{}", binding.sigil, binding.mention);
             let task_mention = crate::task_mentions::valid_thread_path(&binding.path).is_some();
             let mut range = None;
-            if task_mention || crate::mention_codec::is_cloud_mention_path(&binding.path) {
+            if task_mention
+                || plugin_tokens.contains(&token)
+                || crate::mention_codec::is_cloud_mention_path(&binding.path)
+            {
                 let mut matching = self
                     .textarea
                     .text_element_snapshots()
                     .into_iter()
                     .filter(|element| element.range.start >= scan_from && element.text == token);
                 let candidate = matching.next();
+                // Older structured mentions may lack spans. Reserve later bound elements.
                 let later_spans = pending
                     .as_slice()
                     .iter()
@@ -139,12 +191,13 @@ impl DraftState {
         }
     }
 
-    pub(super) fn new(keymap: RuntimeKeymap) -> Self {
+    pub(super) fn new(keymap: RuntimeKeymap, ambiguous_width: AmbiguousWidth) -> Self {
         Self {
             preview_started: None,
-            textarea: TextArea::with_keymap(keymap),
+            textarea: TextArea::with_keymap(keymap, ambiguous_width),
             textarea_state: RefCell::new(TextAreaState::default()),
             is_bash_mode: false,
+            implicit_image_paste: None,
             pending_pastes: Vec::new(),
             input_enabled: true,
             input_disabled_placeholder: None,

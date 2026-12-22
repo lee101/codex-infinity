@@ -17,6 +17,7 @@ use codex_protocol::protocol::PatchApplyStatus;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
@@ -370,6 +371,46 @@ fn protocol_wrapper_records_selected_events_as_raw_payloads() -> anyhow::Result<
 }
 
 #[test]
+fn mcp_trace_omits_the_auth_challenge_but_preserves_the_live_result() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let trace = ThreadTraceContext::start_root_in_root_for_test(
+        temp.path(),
+        minimal_metadata(ThreadId::new()),
+    )?;
+    let challenge = json!([r#"Bearer error="invalid_token", error_description="private""#]);
+    let mut call = CallToolResult::from_error_text("Authentication required".into());
+    call.meta = Some(json!({"mcp/www_authenticate": challenge, "other": true}));
+    let result = Ok(call.clone());
+    trace.record_mcp_tool_result("turn-1", &"call".into(), &result);
+    trace.flush()?;
+
+    let bundle = single_bundle_dir(temp.path())?;
+    let log = fs::read_to_string(bundle.join("trace.jsonl"))?;
+    let payload = log
+        .lines()
+        .find_map(|line| {
+            let event: crate::RawTraceEvent = serde_json::from_str(line).expect("raw trace event");
+            match event.payload {
+                RawTraceEventPayload::ToolCallRuntimeEnded {
+                    runtime_payload, ..
+                } => Some(runtime_payload),
+                _ => None,
+            }
+        })
+        .expect("MCP tool result");
+    assert_eq!(
+        crate::PayloadReader::new(&bundle).read_json(&payload)?,
+        json!({"result":{"Ok":{
+            "content":[{"type":"text","text":"Authentication required"}],
+            "isError":true,
+            "_meta":{"other":true}
+        }}})
+    );
+    assert_eq!(result, Ok(call));
+    Ok(())
+}
+
+#[test]
 fn dropping_tool_dispatch_closes_the_execution_window() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
     let thread_id = ThreadId::new();
@@ -433,7 +474,7 @@ fn intercepted_exec_records_patch_without_a_terminal() -> anyhow::Result<()> {
     trace.flush()?;
     let before = replay_bundle(&bundle)?.tool_calls["patch-call"].clone();
     let changes = HashMap::from([(
-        PathBuf::from("hello.txt"),
+        "hello.txt".to_string(),
         FileChange::Add {
             content: "hello\n".to_string(),
         },
@@ -441,6 +482,7 @@ fn intercepted_exec_records_patch_without_a_terminal() -> anyhow::Result<()> {
     trace.record_tool_call_event(
         "turn-1",
         &EventMsg::PatchApplyBegin(PatchApplyBeginEvent {
+            environment_cwd: None,
             call_id: "patch-call".to_string(),
             turn_id: "turn-1".to_string(),
             auto_approved: true,
@@ -450,6 +492,7 @@ fn intercepted_exec_records_patch_without_a_terminal() -> anyhow::Result<()> {
     trace.record_tool_call_event(
         "turn-1",
         &EventMsg::PatchApplyEnd(PatchApplyEndEvent {
+            environment_cwd: None,
             call_id: "patch-call".to_string(),
             turn_id: "turn-1".to_string(),
             stdout: "Success".to_string(),

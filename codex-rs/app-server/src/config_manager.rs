@@ -22,10 +22,12 @@ use codex_core::GuardianPolicyLoader;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
-use codex_core::config::McpLaunchCwds;
+use codex_core::config::McpLaunchSettings;
+use codex_core::config::ProjectLayers;
 use codex_exec_server::LOCAL_FS;
 use codex_features::feature_for_key;
 use codex_login::AuthManager;
+use codex_login::WorkspaceRoutingSession;
 use codex_login::default_client::set_default_client_residency_requirement;
 use codex_model_provider::DEFAULT_CHATGPT_BASE_URL;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
@@ -74,7 +76,7 @@ pub(crate) struct ConfigManager {
     device_url: Arc<OnceLock<Option<String>>>,
     cloud_config_bundle: Arc<RwLock<CloudConfigBundleLoader>>,
     arg0_paths: Arg0DispatchPaths,
-    mcp_launch_cwds: Arc<McpLaunchCwds>,
+    mcp_launch_settings: Arc<McpLaunchSettings>,
     thread_config_loader: Arc<dyn ThreadConfigLoader>,
     network_policy: codex_http_client::NetworkPolicyController,
     local_network_policy: codex_http_client::NetworkPolicyController,
@@ -148,7 +150,7 @@ impl ConfigManager {
             device_url: Arc::default(),
             cloud_config_bundle: Arc::new(RwLock::new(cloud_config_bundle)),
             arg0_paths,
-            mcp_launch_cwds: Arc::default(),
+            mcp_launch_settings: Arc::default(),
             thread_config_loader,
             network_policy,
             local_network_policy: Default::default(),
@@ -171,8 +173,8 @@ impl ConfigManager {
         )
     }
 
-    pub(crate) fn with_mcp_launch_cwds(mut self, cwds: McpLaunchCwds) -> Self {
-        self.mcp_launch_cwds = Arc::new(cwds);
+    pub(crate) fn with_mcp_launch_settings(mut self, settings: McpLaunchSettings) -> Self {
+        self.mcp_launch_settings = Arc::new(settings);
         self
     }
 
@@ -224,6 +226,10 @@ impl ConfigManager {
 
     pub(crate) fn loader_overrides(&self) -> &LoaderOverrides {
         &self.loader_overrides
+    }
+
+    pub(crate) fn strict_config(&self) -> bool {
+        self.strict_config
     }
 
     pub(crate) fn current_cli_overrides(&self) -> Vec<(String, TomlValue)> {
@@ -439,6 +445,16 @@ impl ConfigManager {
         session_layers: &ConfigLayerStack,
         cwd: &Path,
     ) -> std::io::Result<Config> {
+        self.rebuild_session_config(session_layers, cwd, ProjectLayers::Refreshed)
+            .await
+    }
+
+    async fn rebuild_session_config(
+        &self,
+        session_layers: &ConfigLayerStack,
+        cwd: &Path,
+        project_layers: ProjectLayers,
+    ) -> std::io::Result<Config> {
         let generation = self.user_config_reload().generation;
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let codex_home = AbsolutePathBuf::from_absolute_path(&self.codex_home)?;
@@ -450,6 +466,7 @@ impl ConfigManager {
             cwd.to_path_buf(),
             &layers,
             codex_home,
+            project_layers,
         )
         .await?;
         self.apply_network_policy(&mut config);
@@ -461,34 +478,69 @@ impl ConfigManager {
         Ok(config)
     }
 
-    /// Refreshes global settings and managed requirements using already fetched session layers.
-    pub(crate) async fn load_retained_session_config(
+    /// Session flags and project layers stay local to this session. Recheck every other input
+    /// before using its validated provider and URLs, without inspecting project files.
+    pub(crate) async fn routing_layers_unchanged(
         &self,
-        session_layers: &ConfigLayerStack,
-        cwd: &Path,
-    ) -> std::io::Result<Config> {
-        let generation = self.user_config_reload().generation;
-        let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
+        snapshot: &WorkspaceRoutingSession,
+    ) -> std::io::Result<bool> {
+        let session = &snapshot.config_layer_stack;
+        // A fork can inherit refreshed MCP layers alongside the original backend URL.
+        // Check the resolved inputs even when the layers themselves still match.
+        let effective = session.effective_config();
+        let provider = session
+            .required_model_provider()
+            .or_else(|| effective.get("model_provider").and_then(TomlValue::as_str))
+            .unwrap_or(OPENAI_PROVIDER_ID);
+        let backend = session
+            .requirements_toml()
+            .chatgpt_base_url
+            .as_deref()
+            .or_else(|| {
+                effective
+                    .get("chatgpt_base_url")
+                    .and_then(TomlValue::as_str)
+            })
+            .unwrap_or(DEFAULT_CHATGPT_BASE_URL);
+        if snapshot.model_provider_id != provider || snapshot.chatgpt_base_url != backend {
+            return Ok(false);
+        }
         let mut manager = self.clone();
         manager.thread_config_loader = Arc::new(codex_config::NoopThreadConfigLoader);
-        let refreshed_layers = manager
-            .load_config_layers_for_cwd(AbsolutePathBuf::from_absolute_path(cwd)?)
-            .await?;
-        // Merge the retained provider definitions before resolving managed provider selection.
-        let mut config = Config::rebuild_with_session_layers(
-            session_layers,
-            cwd.to_path_buf(),
-            &refreshed_layers,
-            AbsolutePathBuf::from_absolute_path(&self.codex_home)?,
-        )
-        .await?;
-        self.apply_network_policy(&mut config);
-        self.apply_runtime_feature_enablement(&mut config);
-        self.apply_process_settings(&mut config, generation);
-        config.config_layer_stack = config
-            .config_layer_stack
-            .with_mcp_ema_cancellation(mcp_ema_cancellation);
-        Ok(config)
+        let current = manager.load_config_layers(/*cwd*/ None).await?;
+        let global = |layer: &&codex_config::ConfigLayerEntry| {
+            !matches!(
+                layer.name,
+                codex_config::ConfigLayerSource::SessionFlags
+                    | codex_config::ConfigLayerSource::Project { .. }
+            )
+        };
+        Ok(current.requirements() == session.requirements()
+            && current.requirements_toml() == session.requirements_toml()
+            && current.applied_config_server() == session.applied_config_server()
+            && current
+                .all_layers_low_to_high()
+                .filter(global)
+                .eq(session.all_layers_low_to_high().filter(global)))
+    }
+
+    /// Refresh global settings and requirements while retaining the session provider.
+    pub(crate) async fn load_workspace_routing_config(
+        &self,
+        session: Option<&WorkspaceRoutingSession>,
+        project_layers: ProjectLayers,
+    ) -> std::io::Result<Config> {
+        let Some(session) = session else {
+            return self.load_non_project_config().await;
+        };
+        let mut manager = self.clone();
+        manager.thread_config_loader = Arc::new(codex_config::NoopThreadConfigLoader);
+        if project_layers == ProjectLayers::FromSession {
+            manager.loader_overrides.ignore_project_config = true;
+        }
+        manager
+            .rebuild_session_config(&session.config_layer_stack, &session.cwd, project_layers)
+            .await
     }
 
     pub(crate) async fn load_managed_requirements(
@@ -952,6 +1004,15 @@ impl ConfigManager {
         &self,
         cwd: Option<AbsolutePathBuf>,
     ) -> std::io::Result<ConfigLayerStack> {
+        self.load_config_layers_with_overrides(cwd, self.loader_overrides().clone())
+            .await
+    }
+
+    pub(crate) async fn load_config_layers_with_overrides(
+        &self,
+        cwd: Option<AbsolutePathBuf>,
+        loader_overrides: LoaderOverrides,
+    ) -> std::io::Result<ConfigLayerStack> {
         let policy_load = self.refresh_application_network_policy().await?;
         let result = load_config_layers_state(
             LOCAL_FS.as_ref(),
@@ -959,7 +1020,7 @@ impl ConfigManager {
             cwd,
             &self.current_cli_overrides(),
             codex_config::ConfigLoadOptions {
-                loader_overrides: self.loader_overrides().clone(),
+                loader_overrides,
                 strict_config: self.strict_config,
                 cloud_config_bundle: policy_load.cloud_config.clone(),
             },
@@ -1002,7 +1063,7 @@ impl ConfigManager {
         config.config_layer_stack.user_config_generation = generation;
         config.codex_self_exe = self.arg0_paths.codex_self_exe.clone();
         config.codex_linux_sandbox_exe = self.arg0_paths.codex_linux_sandbox_exe.clone();
-        config.mcp_launch_cwds = Arc::clone(&self.mcp_launch_cwds);
+        config.mcp_launch_settings = Arc::clone(&self.mcp_launch_settings);
     }
 
     #[cfg(test)]

@@ -1,15 +1,22 @@
 use anyhow::Result;
+use codex_core::QueuedDaybreak;
 use codex_core::RecoverTurnRequest;
+use codex_core::RequiredCyberAccessPrograms;
 use codex_core::StartIfIdleSubmission;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_core::TurnStartOptions;
+use codex_core::context::ContextualUserFragment;
+use codex_core::context::InternalContextSource;
+use codex_core::context::InternalModelContextFragment;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::DaybreakAvailability;
 use codex_protocol::openai_models::ModelAccessPrograms;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
@@ -226,6 +233,176 @@ async fn recover_turn_restores_start_options_without_making_them_sticky(
     assert!(declares_calendar(
         &next_response.single_request().body_json()
     ));
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[test_case(json!({"cyber": ["standard"], "daybreak_availability": "unavailable_for_model"}), None, Some("standard"); "standard only")]
+#[test_case(json!({"cyber": ["standard"], "daybreak_availability": "enrollment_required"}), None, Some("standard"); "enrollment required")]
+#[test_case(json!({"cyber": ["standard"], "daybreak_availability": "default"}), None, None; "unconfirmed availability")]
+#[test_case(json!({"cyber": ["standard", "daybreak_blue"]}), None, None; "automatic model")]
+#[test_case(json!({"cyber": ["standard", "future_program"], "daybreak_availability": "available"}), None, None; "unknown daybreak tier")]
+#[test_case(json!({"cyber": ["standard", "future_program"]}), None, None; "unknown tier and missing availability")]
+#[test_case(json!({"cyber": ["standard", "future_program"], "daybreak_availability": "future_status"}), None, None; "unknown tier and availability")]
+#[test_case(json!({"cyber": ["standard", "future_program"], "daybreak_availability": "unavailable_for_model"}), None, None; "future program with daybreak unavailable")]
+#[test_case(json!({"cyber": ["standard", "future_program"], "daybreak_availability": "enrollment_required"}), None, None; "future program with enrollment required")]
+#[test_case(json!({"cyber": ["standard", "daybreak_blue"]}), Some(true), Some("daybreak_blue"); "saved on")]
+#[test_case(json!({"cyber": ["standard", "daybreak_blue"]}), Some(false), Some("standard"); "saved off")]
+#[test_case(json!({"cyber": ["daybreak_red"]}), None, Some("daybreak_red"); "required model")]
+#[test_case(json!({"cyber": []}), None, None; "empty catalog")]
+#[test_case(json!(null), Some(true), None; "missing catalog with saved on")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_program_uses_the_destination_catalog(
+    programs: serde_json::Value,
+    saved: Option<bool>,
+    expected: Option<&str>,
+) -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let requests = responses::mount_sse_once(&server, responses::sse_completed("goal")).await;
+    let programs = serde_json::from_value(programs)?;
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_model_info_override("gpt-5.4", move |model| {
+            model.available_access_programs = programs;
+            model.use_responses_lite = false;
+        })
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::DaybreakProgramPropagation)
+                .expect("enable saved goal choices");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    if let Some(enabled) = saved {
+        test.codex.ensure_rollout_materialized().await;
+        test.codex
+            .update_thread_metadata(
+                ThreadMetadataPatch {
+                    daybreak_enabled: Some(enabled),
+                    ..Default::default()
+                },
+                /*include_archived*/ false,
+            )
+            .await?;
+    }
+    let steering = ContextualUserFragment::into(InternalModelContextFragment::new(
+        InternalContextSource::from_static("goal"),
+        "Continue the goal.",
+    ));
+    let request =
+        TurnInputRequest::new(TurnInput::ResponseItem(steering)).on_start(TurnStartOptions {
+            turn_trigger: Some("goal".into()),
+            ..Default::default()
+        });
+    test.codex.start_goal_turn_if_idle(request).await?;
+    wait_for_successful_turn(&test.codex).await;
+    assert_eq!(
+        requests
+            .single_request()
+            .body_json()
+            .get("access_programs")
+            .cloned(),
+        expected.map(|program| json!({"cyber": program}))
+    );
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+fn standard_only(model: &mut ModelInfo) {
+    model.available_access_programs = Some(ModelAccessPrograms {
+        cyber: vec![CyberAccessProgram::Standard],
+        daybreak_availability: DaybreakAvailability::UnavailableForModel,
+        has_unknown_cyber_programs: false,
+    });
+    model.use_responses_lite = false;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_default_cannot_satisfy_a_required_explicit_choice() -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let requests = responses::mount_sse_once(&server, responses::sse_completed("root")).await;
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_model_info_override("gpt-5.4", standard_only)
+        .with_thread_extension(RequiredCyberAccessPrograms {
+            allowed: vec![CyberAccessProgram::Standard],
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let error = submit(&test, /*program*/ None)
+        .await
+        .expect_err("reject an omitted explicit choice");
+    assert!(
+        error
+            .to_string()
+            .contains("requires an allowed explicit access program"),
+        "{error}"
+    );
+    assert!(requests.requests().is_empty());
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[test_case("gpt-5.4", false, None; "forwarding disabled")]
+#[test_case("gpt-5.4", true, Some("standard"); "forwarding enabled")]
+#[test_case("gpt-5.4-custom", true, None; "prefix match only")]
+#[test_case("custom/gpt-5.4", true, None; "namespaced match only")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standard_default_respects_api_key_policy_on_queued_and_root_turns(
+    model: &str,
+    forwarding: bool,
+    expected: Option<&str>,
+) -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let requests = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse_completed("queue"),
+            responses::sse_completed("root"),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_auth(CodexAuth::from_api_key("test-api-key"))
+        .with_model_info_override("gpt-5.4", standard_only)
+        .with_model(model)
+        .with_config(move |config| {
+            config
+                .features
+                .set_enabled(Feature::ApiKeyCyberAccessPrograms, forwarding)
+                .expect("configure API-key forwarding");
+            config
+                .features
+                .disable(Feature::DaybreakProgramPropagation)
+                .expect("disable saved choice propagation");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let request = TurnInputRequest::user_input(vec![UserInput::Text {
+        text: "queued".into(),
+        text_elements: Vec::new(),
+    }]);
+    test.codex
+        .start_turn_if_idle(QueuedDaybreak::attach(request, /*choice*/ None))
+        .await?;
+    wait_for_successful_turn(&test.codex).await;
+    submit(&test, /*program*/ None).await?;
+    assert_eq!(
+        requests
+            .requests()
+            .iter()
+            .map(|request| {
+                let body = request.body_json();
+                assert_eq!(body["model"], model);
+                body.get("access_programs").cloned()
+            })
+            .collect::<Vec<_>>(),
+        vec![expected.map(|program| json!({"cyber": program})); 2]
+    );
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }
@@ -554,6 +731,143 @@ async fn cyber_access_program_is_inherited_by_child_turns() -> Result<()> {
     Ok(())
 }
 
+#[test_case("multi_agent_v1", "send_input", MultiAgentVersion::V1; "send input")]
+#[test_case("collaboration", "followup_task", MultiAgentVersion::V2; "followup task")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_daybreak_follows_the_worker_model_on_spawn_and_followup(
+    namespace: &'static str,
+    followup: &'static str,
+    version: MultiAgentVersion,
+) -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let parent_model = "gpt-5.6-sol";
+    let child_model = "gpt-5.6-cyber";
+    let mut builder = test_codex().with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    for (slug, program) in [
+        (parent_model, CyberAccessProgram::DaybreakBlue),
+        (child_model, CyberAccessProgram::DaybreakRed),
+    ] {
+        builder = builder.with_model_info_override(slug, move |model| {
+            model.available_access_programs = Some(ModelAccessPrograms {
+                cyber: vec![program],
+                daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
+            });
+            model.multi_agent_version = Some(version);
+            model.use_responses_lite = false;
+        });
+    }
+    let test = builder
+        .with_model(parent_model)
+        .with_config(move |config| {
+            config
+                .features
+                .enable(Feature::Collab)
+                .expect("enable agent tools");
+            config
+                .features
+                .set_enabled(Feature::MultiAgentV2, version == MultiAgentVersion::V2)
+                .expect("set multi-agent version");
+            config
+                .features
+                .enable(Feature::DaybreakProgramPropagation)
+                .expect("enable Daybreak propagation");
+            config.multi_agent_v2.expose_spawn_agent_model_overrides = true;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.codex.ensure_rollout_materialized().await;
+    test.codex
+        .update_thread_metadata(
+            ThreadMetadataPatch {
+                daybreak_enabled: Some(true),
+                ..Default::default()
+            },
+            /*include_archived*/ false,
+        )
+        .await?;
+    let choice = QueuedDaybreak::capture(&test.codex).await?;
+    let requests = responses::mount_response_handler(&server, |_| {
+        responses::sse_response(responses::sse(vec![
+            responses::ev_assistant_message("done", "Done."),
+            responses::ev_completed("done"),
+        ]))
+    })
+    .await;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    let mut spawn = json!({"message": "inspect", "model": child_model});
+    if version == MultiAgentVersion::V2 {
+        spawn["task_name"] = json!("worker");
+        spawn["fork_turns"] = json!("none");
+    }
+    let mut worker_id: Option<codex_protocol::ThreadId> = None;
+    for tool in ["spawn_agent", followup] {
+        let args = if let Some(id) = worker_id {
+            let target = if version == MultiAgentVersion::V2 {
+                "worker".to_owned()
+            } else {
+                id.to_string()
+            };
+            json!({"target": target, "message": "inspect again"})
+        } else {
+            spawn.clone()
+        };
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(header(
+                "thread-id",
+                test.session_configured.thread_id.to_string(),
+            ))
+            .respond_with(responses::sse_response(responses::sse(vec![
+                responses::ev_function_call_with_namespace(
+                    tool,
+                    namespace,
+                    tool,
+                    &args.to_string(),
+                ),
+                responses::ev_completed(tool),
+            ])))
+            .up_to_n_times(/*n*/ 1)
+            .with_priority(/*p*/ 1)
+            .mount(&server)
+            .await;
+        let request = TurnInputRequest::user_input(vec![UserInput::Text {
+            text: tool.to_owned(),
+            text_elements: Vec::new(),
+        }])
+        .on_start(TurnStartOptions {
+            turn_trigger: Some("queue".into()),
+            ..Default::default()
+        });
+        test.codex
+            .start_turn_if_idle(QueuedDaybreak::attach(request, choice.clone()))
+            .await?;
+        wait_for_successful_turn(&test.codex).await;
+        let id = match worker_id {
+            Some(id) => id,
+            None => {
+                tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 10), created.recv())
+                    .await??
+            }
+        };
+        let child = test.thread_manager.get_thread(id).await?;
+        wait_for_successful_turn(&child).await;
+        worker_id = Some(id);
+    }
+    let programs = |model: &str| {
+        requests
+            .requests()
+            .iter()
+            .map(responses::ResponsesRequest::body_json)
+            .filter(|body| body["model"] == model)
+            .map(|body| body["access_programs"]["cyber"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(programs(parent_model), vec![json!("daybreak_blue"); 2]);
+    assert_eq!(programs(child_model), vec![json!("daybreak_red"); 2]);
+    Ok(())
+}
+
 #[test_case(CodexAuth::create_dummy_chatgpt_auth_for_testing(), "openai"; "chatgpt")]
 #[test_case(CodexAuth::from_api_key("test-api-key"), "openai"; "api_key")]
 #[test_case(CodexAuth::create_dummy_chatgpt_auth_for_testing(), "proxy"; "custom_chatgpt")]
@@ -576,6 +890,7 @@ async fn cyber_access_program_changes_on_one_websocket_with_response_reuse(
     .await;
     let test = test_codex()
         .with_auth(auth)
+        .with_model_info_override("gpt-5.4", standard_only)
         .with_config(move |config| {
             config.model_provider_id = provider_id.to_owned();
             if provider_id == "proxy" {
@@ -620,7 +935,7 @@ async fn cyber_access_program_changes_on_one_websocket_with_response_reuse(
             Some(json!({"cyber": "daybreak_blue"})),
             Some(json!({"cyber": "daybreak_red"})),
             Some(json!({"cyber": "standard"})),
-            None,
+            (provider_id == "openai").then(|| json!({"cyber": "standard"})),
         ]
     );
     // Each choice is sent alongside the previous response id, not a full replay.
@@ -640,12 +955,15 @@ async fn cyber_access_program_changes_on_one_websocket_with_response_reuse(
     Ok(())
 }
 
-#[test_case(None; "account changed")]
-#[test_case(Some(CyberAccessProgram::DaybreakRed); "saved off without Standard")]
-#[test_case(Some(CyberAccessProgram::Standard); "saved on without Daybreak")]
+#[test_case(vec![CyberAccessProgram::DaybreakBlue, CyberAccessProgram::Standard], true, CyberAccessProgram::DaybreakBlue; "account changed")]
+#[test_case(vec![CyberAccessProgram::DaybreakRed], true, CyberAccessProgram::DaybreakRed; "saved off without Standard")]
+#[test_case(vec![CyberAccessProgram::Standard], true, CyberAccessProgram::Standard; "saved on with Standard only")]
+#[test_case(vec![], false, CyberAccessProgram::Standard; "saved off with empty metadata")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_daybreak_rejection_records_child_input(
-    only_program: Option<CyberAccessProgram>,
+    programs: Vec<CyberAccessProgram>,
+    enabled: bool,
+    expected: CyberAccessProgram,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
@@ -673,16 +991,9 @@ async fn saved_daybreak_rejection_records_child_input(
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_model_info_override("gpt-5.4", move |model| {
             model.available_access_programs = Some(ModelAccessPrograms {
-                cyber: only_program.map_or_else(
-                    || {
-                        vec![
-                            CyberAccessProgram::DaybreakBlue,
-                            CyberAccessProgram::Standard,
-                        ]
-                    },
-                    |program| vec![program],
-                ),
+                cyber: programs,
                 daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
             });
             model.use_responses_lite = false;
         })
@@ -704,7 +1015,7 @@ async fn saved_daybreak_rejection_records_child_input(
     test.codex
         .update_thread_metadata(
             ThreadMetadataPatch {
-                daybreak_enabled: Some(only_program != Some(CyberAccessProgram::Standard)),
+                daybreak_enabled: Some(enabled),
                 ..Default::default()
             },
             /*include_archived*/ false,
@@ -724,7 +1035,7 @@ async fn saved_daybreak_rejection_records_child_input(
             .filter(|request| request.header("x-openai-subagent").is_some())
             .map(|request| request.body_json()["access_programs"].clone())
             .collect::<Vec<_>>(),
-        vec![json!({"cyber": only_program.unwrap_or(CyberAccessProgram::DaybreakBlue)})]
+        vec![json!({"cyber": expected})]
     );
 
     let accepted_text = "First accepted follow-up.";
@@ -737,21 +1048,17 @@ async fn saved_daybreak_rejection_records_child_input(
     wait_for_successful_turn(&child).await;
     let requests_before_rejection = requests.requests().len();
 
-    let expected_error = if let Some(program) = only_program {
+    let expected_error = if expected == CyberAccessProgram::DaybreakRed {
         child
             .update_thread_metadata(
                 ThreadMetadataPatch {
-                    daybreak_enabled: Some(program == CyberAccessProgram::Standard),
+                    daybreak_enabled: Some(false),
                     ..Default::default()
                 },
                 /*include_archived*/ false,
             )
             .await?;
-        if program == CyberAccessProgram::Standard {
-            "does not advertise Daybreak"
-        } else {
-            "does not advertise Standard"
-        }
+        "does not advertise Standard"
     } else {
         let auth = test.thread_manager.auth_manager();
         let previous_owner = auth.auth_owner();
@@ -818,8 +1125,10 @@ async fn saved_daybreak_rejection_records_child_input(
     Ok(())
 }
 
+#[test_case(CodexAuth::create_dummy_chatgpt_auth_for_testing(); "chatgpt")]
+#[test_case(CodexAuth::from_api_key("test-api-key"); "api_key")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
+async fn saved_daybreak_uses_existing_websocket_requests(auth: CodexAuth) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_websocket_server(vec![
         vec![
@@ -853,7 +1162,7 @@ async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
     server.allow_skipping_warmup(/*connection_index*/ 1);
     let release_child = server.gate_response_event(&responses::ev_completed("child-first"));
     let test = test_codex()
-        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_auth(auth)
         .with_model_info_override("gpt-5.4", |model| {
             model.available_access_programs = Some(ModelAccessPrograms {
                 cyber: vec![
@@ -861,6 +1170,7 @@ async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
                     CyberAccessProgram::Standard,
                 ],
                 daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
             });
             model.use_responses_lite = false;
         })
@@ -1051,12 +1361,13 @@ async fn saved_daybreak_follows_the_child_model_and_automatic_compaction(
     } else {
         MultiAgentVersion::V1
     };
-    let test = test_codex()
+    let mut test = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_model_info_override(parent_model, move |model| {
             model.available_access_programs = Some(ModelAccessPrograms {
                 cyber: vec![parent_daybreak, CyberAccessProgram::Standard],
                 daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
             });
             model.comp_hash = Some("parent-window".to_owned());
             model.multi_agent_version = Some(version);
@@ -1073,6 +1384,7 @@ async fn saved_daybreak_follows_the_child_model_and_automatic_compaction(
                     vec![child_program]
                 },
                 daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
             });
             model.comp_hash = Some("child-window".to_owned());
             model.multi_agent_version = Some(version);
@@ -1148,6 +1460,25 @@ async fn saved_daybreak_follows_the_child_model_and_automatic_compaction(
                 /*include_archived*/ false,
             )
             .await?;
+        // Exercise the same model selection after a cold resume and on live threads.
+        if is_v2 {
+            let (id, history) =
+                super::agents_md::persisted_resume_history(&test.codex, test.thread_store.as_ref())
+                    .await?;
+            test.codex.shutdown_and_wait().await?;
+            test.thread_manager.remove_thread(&id).await;
+            test.codex = test
+                .thread_manager
+                .resume_thread_with_history(
+                    test.config.clone(),
+                    history,
+                    test.thread_manager.auth_manager(),
+                    /*parent_trace*/ None,
+                    Default::default(),
+                )
+                .await?
+                .thread;
+        }
     }
     let mut created_threads = test.thread_manager.subscribe_thread_created();
     submit(&test, Some(parent_program)).await?;

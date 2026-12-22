@@ -12,6 +12,8 @@ use ratatui::widgets::Wrap;
 
 use crate::app_event::AppEvent;
 use crate::app_event::FeedbackCategory;
+use crate::app_event::FeedbackConsent;
+use crate::app_event::FeedbackShareTarget;
 use crate::app_event_sender::AppEventSender;
 use crate::history_cell;
 
@@ -52,6 +54,7 @@ pub(crate) fn feedback_success_cell(
     category: FeedbackCategory,
     include_logs: bool,
     thread_id: &str,
+    cloud_feedback_id: Option<&str>,
     feedback_audience: FeedbackAudience,
 ) -> history_cell::WebHyperlinkHistoryCell {
     let prefix = if include_logs {
@@ -69,6 +72,7 @@ pub(crate) fn feedback_success_cell(
     })];
     match issue_url {
         Some(url) if feedback_audience == FeedbackAudience::OpenAiEmployee => {
+            let feedback_id = cloud_feedback_id.unwrap_or(thread_id);
             lines.extend([
                 "".into(),
                 Line::from(vec![
@@ -78,11 +82,11 @@ pub(crate) fn feedback_success_cell(
                 "".into(),
                 Line::from(vec![
                     "  Sentry Feedback ID: ".into(),
-                    thread_id.to_string().bold(),
+                    feedback_id.to_string().bold(),
                 ]),
                 Line::from(vec![
                     "  Sentry URL: ".into(),
-                    format!("https://go/codex-feedback/{thread_id}")
+                    format!("https://go/codex-feedback/{feedback_id}")
                         .fg(crate::style::accent_color())
                         .underlined(),
                 ]),
@@ -109,6 +113,15 @@ pub(crate) fn feedback_success_cell(
                 Line::from(vec!["  Thread ID: ".into(), thread_id.to_string().bold()]),
             ]);
         }
+    }
+    if let Some(id) = cloud_feedback_id
+        && (feedback_audience == FeedbackAudience::External
+            || category == FeedbackCategory::GoodResult)
+    {
+        lines.push(Line::from(vec![
+            "  Feedback ID: ".into(),
+            id.to_string().bold(),
+        ]));
     }
     history_cell::WebHyperlinkHistoryCell::new(lines)
 }
@@ -145,37 +158,37 @@ fn slack_feedback_url(_thread_id: &str) -> String {
 
 // Build the selection popup params for feedback categories.
 pub(crate) fn feedback_selection_params(
-    app_event_tx: AppEventSender,
+    share: Option<FeedbackShareTarget>,
 ) -> super::SelectionViewParams {
     super::SelectionViewParams {
         title: Some("How was this?".to_string()),
         items: vec![
             make_feedback_item(
-                app_event_tx.clone(),
+                share.clone(),
                 "bug",
                 "Crash, error message, hang, or broken UI/behavior",
                 FeedbackCategory::Bug,
             ),
             make_feedback_item(
-                app_event_tx.clone(),
+                share.clone(),
                 "bad result",
                 "Output was off-target, incorrect, incomplete, or unhelpful",
                 FeedbackCategory::BadResult,
             ),
             make_feedback_item(
-                app_event_tx.clone(),
+                share.clone(),
                 "good result",
                 "Helpful, correct, high‑quality, or delightful result worth celebrating",
                 FeedbackCategory::GoodResult,
             ),
             make_feedback_item(
-                app_event_tx.clone(),
+                share.clone(),
                 "safety check",
                 "Benign usage blocked due to safety checks or refusals",
                 FeedbackCategory::SafetyCheck,
             ),
             make_feedback_item(
-                app_event_tx,
+                share,
                 "other",
                 "Slowness, feature suggestion, UX feedback, or anything else",
                 FeedbackCategory::Other,
@@ -186,13 +199,16 @@ pub(crate) fn feedback_selection_params(
 }
 
 fn make_feedback_item(
-    app_event_tx: AppEventSender,
+    share: Option<FeedbackShareTarget>,
     name: &str,
     description: &str,
     category: FeedbackCategory,
 ) -> super::SelectionItem {
-    let action: super::SelectionAction = Box::new(move |_sender: &AppEventSender| {
-        app_event_tx.send(AppEvent::OpenFeedbackConsent { category });
+    let action: super::SelectionAction = Box::new(move |sender: &AppEventSender| {
+        sender.send(AppEvent::OpenFeedbackConsent {
+            category,
+            share: share.clone(),
+        });
     });
     super::SelectionItem {
         name: name.to_string(),
@@ -205,7 +221,7 @@ fn make_feedback_item(
 
 /// Choose optional attachments before saving or sending the report.
 pub(crate) fn feedback_consent_params(
-    app_event_tx: AppEventSender,
+    share: Option<FeedbackShareTarget>,
     category: FeedbackCategory,
     rollout_path: Option<std::path::PathBuf>,
     auto_review_rollout_filename: Option<String>,
@@ -213,27 +229,15 @@ pub(crate) fn feedback_consent_params(
     can_save: bool,
     feedback_diagnostics: &FeedbackDiagnostics,
 ) -> super::SelectionViewParams {
-    let yes_action: super::SelectionAction = Box::new({
-        let tx = app_event_tx.clone();
-        move |sender: &AppEventSender| {
-            let _ = sender;
-            tx.send(AppEvent::OpenFeedbackNote {
+    let action = |consent, share: Option<FeedbackShareTarget>| -> super::SelectionAction {
+        Box::new(move |sender| {
+            sender.send(AppEvent::OpenFeedbackNote {
                 category,
-                include_logs: true,
+                consent,
+                share: share.clone(),
             });
-        }
-    });
-
-    let no_action: super::SelectionAction = Box::new({
-        let tx = app_event_tx;
-        move |sender: &AppEventSender| {
-            let _ = sender;
-            tx.send(AppEvent::OpenFeedbackNote {
-                category,
-                include_logs: false,
-            });
-        }
-    });
+        })
+    };
 
     let disclosure = if can_save {
         "Saving a ZIP does not submit feedback to OpenAI.\nFiles may contain prompts, commands, and tool output:"
@@ -315,14 +319,14 @@ pub(crate) fn feedback_consent_params(
             super::SelectionItem {
                 name: "Yes".to_string(),
                 description: Some("Include session logs and diagnostics in the report".to_string()),
-                actions: vec![yes_action],
+                actions: vec![action(FeedbackConsent::SessionLogs, share)],
                 dismiss_on_select: true,
                 ..Default::default()
             },
             super::SelectionItem {
                 name: "No".to_string(),
                 description: Some("Keep only your note and report metadata".to_string()),
-                actions: vec![no_action],
+                actions: vec![action(FeedbackConsent::NoteOnly, /*share*/ None)],
                 dismiss_on_select: true,
                 ..Default::default()
             },
@@ -337,8 +341,6 @@ pub(crate) fn feedback_consent_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_event::AppEvent;
-    use crate::app_event_sender::AppEventSender;
     use crate::render::renderable::Renderable;
     use codex_feedback::FeedbackDiagnostic;
     use pretty_assertions::assert_eq;
@@ -395,10 +397,8 @@ mod tests {
 
     #[test]
     fn feedback_upload_consent_lists_doctor_report() {
-        let (tx_raw, _rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
-        let tx = AppEventSender::new(tx_raw);
         let params = feedback_consent_params(
-            tx,
+            /*share*/ None,
             FeedbackCategory::Bug,
             Some(std::path::PathBuf::from("rollout.jsonl")),
             Some("auto-review-rollout.jsonl".to_string()),
@@ -414,10 +414,8 @@ mod tests {
 
     #[test]
     fn feedback_upload_consent_lists_windows_sandbox_log_when_included() {
-        let (tx_raw, _rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
-        let tx = AppEventSender::new(tx_raw);
         let params = feedback_consent_params(
-            tx,
+            /*share*/ None,
             FeedbackCategory::Bug,
             Some(std::path::PathBuf::from("rollout.jsonl")),
             Some("auto-review-rollout.jsonl".to_string()),
@@ -511,6 +509,7 @@ mod tests {
                 FeedbackCategory::Bug,
                 /*include_logs*/ true,
                 "thread-1",
+                /*cloud_feedback_id*/ None,
                 FeedbackAudience::External,
             ),
             /*width*/ 120,
@@ -523,16 +522,22 @@ mod tests {
 
     #[test]
     fn feedback_success_cell_matches_employee_bug_copy() {
-        let rendered = render_cell(
-            &feedback_success_cell(
-                FeedbackCategory::Bug,
-                /*include_logs*/ true,
-                "thread-2",
-                FeedbackAudience::OpenAiEmployee,
-            ),
-            /*width*/ 120,
-        );
+        let render = |cloud_feedback_id| {
+            render_cell(
+                &feedback_success_cell(
+                    FeedbackCategory::Bug,
+                    /*include_logs*/ true,
+                    "thread-2",
+                    cloud_feedback_id,
+                    FeedbackAudience::OpenAiEmployee,
+                ),
+                /*width*/ 120,
+            )
+        };
+        let rendered = render(/*cloud_feedback_id*/ None);
         insta::assert_snapshot!("feedback_success_employee", rendered);
+        let rendered = render(Some("1234567890abcdef1234567890abcdef"));
+        insta::assert_snapshot!("feedback_success_employee_cloud", rendered);
     }
 
     #[test]
@@ -542,6 +547,7 @@ mod tests {
                 FeedbackCategory::GoodResult,
                 /*include_logs*/ false,
                 "thread-3",
+                /*cloud_feedback_id*/ None,
                 FeedbackAudience::External,
             ),
             /*width*/ 120,
@@ -564,6 +570,7 @@ mod tests {
                     category,
                     /*include_logs*/ false,
                     "thread-4",
+                    /*cloud_feedback_id*/ None,
                     FeedbackAudience::External,
                 ),
                 /*width*/ 120,

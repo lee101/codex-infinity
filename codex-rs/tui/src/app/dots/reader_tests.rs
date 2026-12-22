@@ -169,8 +169,11 @@ async fn dot_reader_searches_and_jumps_to_a_reply_outside_room_history() -> Resu
         &app.thread_views.current().transcript_cells,
         /*index*/ 0,
     );
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Enter.into()))
-        .await?;
+    app.handle_backtrack_overlay_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyCode::Enter.into()),
+    )?;
     let id = app.threads.dots.room.as_ref().unwrap().reply_histories[0].generation;
     let page = |items: &serde_json::Value, before: Option<&str>| {
         Event::Replies(
@@ -190,8 +193,7 @@ async fn dot_reader_searches_and_jumps_to_a_reply_outside_room_history() -> Resu
     reader.begin_search();
     reader.handle_event(&mut tui, TuiEvent::Paste("not-loaded".into()))?;
     for _ in 0..5 {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)?;
         if state(&app) == TranscriptHistoryState::LoadingOlder {
             break;
         }
@@ -203,11 +205,13 @@ async fn dot_reader_searches_and_jumps_to_a_reply_outside_room_history() -> Resu
     assert!(matches!(&app.overlay, Some(Overlay::Transcript(o)) if !o.is_dot_exchange()));
 
     // Jump while the first page refreshes. A room history response must not complete the jump.
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Enter.into()))
-        .await?;
+    app.handle_backtrack_overlay_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyCode::Enter.into()),
+    )?;
     let key = |c| TuiEvent::Key(KeyCode::Char(c).into());
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, key('g'))
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut server, key('g'))?;
     let history = serde_json::from_value(json!({"items":[{
         "id":"other","role":"user","account_user_id":"viewer","created_at":"2026-10-23T00:00:00Z",
         "content":{"text":"Another exchange"}
@@ -224,8 +228,7 @@ async fn dot_reader_searches_and_jumps_to_a_reply_outside_room_history() -> Resu
     let room = app.threads.dots.room.as_ref().unwrap();
     let tasks = room.linked_messages().flat_map(|m| m.content.thread_ids());
     assert_eq!(tasks.collect::<Vec<_>>(), [task]);
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, key('r'))
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut server, key('r'))?;
     assert_eq!(
         app.chat_widget.dot_reply.as_ref().unwrap().message_id,
         "older"
@@ -329,8 +332,7 @@ async fn dot_reply_read_login_change_forgets_visible_and_parked_rooms() -> Resul
             &mut tui,
             &mut server,
             TuiEvent::Key(KeyCode::Enter.into()),
-        )
-        .await?;
+        )?;
         let generation = app.threads.dots.room.as_ref().unwrap().reply_histories[0].generation;
         let event = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -457,8 +459,7 @@ async fn dot_reply_history_404_rechecks_room_access_before_revoking() -> Result<
             &mut tui,
             &mut server,
             TuiEvent::Key(KeyCode::Enter.into()),
-        )
-        .await?;
+        )?;
         let mut rechecked = false;
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(event) = events.recv().await {
@@ -857,19 +858,13 @@ async fn pending_dot_open_respects_escape_and_account_changes() -> Result<()> {
     let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
-    app.request_dot(
-        &server, /*target*/ None, /*return_to_on_failure*/ None,
-    );
+    app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
     assert!(app.chat_widget.opening_dot.is_none());
     app.config.features.enable(Feature::TuiDots)?;
-    app.request_dot(
-        &server, /*target*/ None, /*return_to_on_failure*/ None,
-    );
+    app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
     let generation = |app: &App| app.chat_widget.opening_dot.as_ref().unwrap().generation;
     let first = generation(&app);
-    app.request_dot(
-        &server, /*target*/ None, /*return_to_on_failure*/ None,
-    );
+    app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
     assert_eq!(generation(&app), first);
     let screen = render_bottom_popup(&app.chat_widget, /*width*/ 64);
     let composer = screen
@@ -889,9 +884,7 @@ async fn pending_dot_open_respects_escape_and_account_changes() -> Result<()> {
         app.chat_widget.composer_text_with_pending(),
         "unfinished draft"
     );
-    app.request_dot(
-        &server, /*target*/ None, /*return_to_on_failure*/ None,
-    );
+    app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
     let second = generation(&app);
     Box::pin(app.handle_dot(&mut tui, &mut server, Event::Loaded(first, Ok(None)))).await?;
     assert_eq!(generation(&app), second);
@@ -1061,14 +1054,12 @@ pub(super) fn seed_dot_membership(app: &App, account: &str, membership: Option<&
     token
 }
 
-async fn open_dot_for_history_test(
+pub(super) async fn finish_dot_open(
     app: &mut App,
     tui: &mut tui::Tui,
     server: &mut AppServerSession,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
-    target: Option<String>,
 ) -> Result<()> {
-    Box::pin(app.handle_dot(tui, server, Event::Open(target))).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = events.recv().await {
             match event {
@@ -1318,14 +1309,8 @@ async fn deleted_dot_message_on_an_older_page_does_not_survive_reopening() -> Re
         .mount(&http)
         .await;
 
-    open_dot_for_history_test(
-        &mut app,
-        &mut tui,
-        &mut server,
-        &mut events,
-        /*target*/ None,
-    )
-    .await?;
+    app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
+    finish_dot_open(&mut app, &mut tui, &mut server, &mut events).await?;
 
     let cached_ids: Vec<_> = app
         .threads
@@ -1406,14 +1391,8 @@ async fn deleted_dot_message_on_an_older_page_does_not_survive_reopening() -> Re
                     .observed
                     .is_none()
             );
-            open_dot_for_history_test(
-                &mut app,
-                &mut tui,
-                &mut server,
-                &mut events,
-                /*target*/ None,
-            )
-            .await?;
+            app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
+            finish_dot_open(&mut app, &mut tui, &mut server, &mut events).await?;
             finish_dot_refresh(&mut app, &mut tui, &mut server, &mut events).await?;
             assert_eq!(
                 app.threads.dots.room.as_ref().unwrap().generation,
@@ -1600,7 +1579,8 @@ async fn deleted_dot_message_on_an_older_page_does_not_survive_reopening() -> Re
             );
             assert_eq!(app.chat_widget.composer_text_with_pending(), "Shared draft");
         }
-        open_dot_for_history_test(&mut app, &mut tui, &mut server, &mut events, target).await?;
+        app.request_dot(&server, target, OpenOrigin::Conversation);
+        finish_dot_open(&mut app, &mut tui, &mut server, &mut events).await?;
         let room = app.threads.dots.room.as_ref().unwrap();
         assert_eq!(room.profile.display_name, header);
         if header == "Juniper" {
@@ -1694,7 +1674,7 @@ async fn dot_open_drains_coding_output_and_pages_into_pager_selection() -> Resul
         source: app.active_thread_id(),
         displayed: None,
         display_name: None,
-        return_to_on_failure: None,
+        origin: OpenOrigin::Conversation,
         started_at: Instant::now(),
         _task: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
     });
@@ -2263,7 +2243,7 @@ async fn submitted_dot_text_survives_switching_before_dispatch_and_failed_retry(
         target: None,
         displayed: None,
         display_name: None,
-        return_to_on_failure: None,
+        origin: OpenOrigin::Conversation,
         started_at: Instant::now(),
         _task: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
     });
@@ -2730,9 +2710,22 @@ async fn dot_status_stays_by_the_draft_and_background_updates_stay_out_of_histor
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     app.app_event_tx = crate::app_event_sender::AppEventSender::new(tx);
+    let id = server.start_thread(&app.config).await?.session.thread_id;
+    app.bind_task_root(id);
+    let archive = crate::app_event::AgentsOverviewAction::Archive;
+    Box::pin(app.run_agents_overview_action(&mut tui, &mut server, id, archive)).await?;
     install_fixture_dot(&mut app, &mut tui, client);
     app.chat_widget.local_settings.tui.animations = false;
     app.chat_widget.apply_external_edit("Dot draft".into());
+    app.threads.dots.origin = Some(id);
+    let view = app.chat_widget.view_id().clone();
+    let input = app.chat_widget.capture_thread_input_state();
+    app.drain_archives(&mut tui, &mut server).await?;
+    assert_eq!(app.chat_widget.view_id(), &view);
+    assert_eq!(app.chat_widget.capture_thread_input_state(), input);
+    assert_eq!(app.root_thread_id(), None);
+    assert_eq!(app.threads.dots.origin, None);
+    assert_eq!(app.reconnect_thread_id(), None);
     let generation = app.threads.dots.room.as_ref().unwrap().generation;
 
     let batch = Batch {

@@ -586,11 +586,13 @@ async fn exec_resume_accepts_global_flags_after_subcommand() -> anyhow::Result<(
 
     let test = test_codex_exec();
     let server = responses::start_sse_server().await;
-    let _response_mock = mount_exec_responses(&server, /*count*/ 2).await;
+    let response_mock = mount_exec_responses(&server, /*count*/ 2).await;
 
     // Seed a session.
     test.cmd_with_server(&server)
         .arg("--skip-git-repo-check")
+        .args(["--model", "gpt-5.5"])
+        .args(["--service-tier", "flex"])
         .arg("echo seed-resume-session")
         .assert()
         .success();
@@ -605,15 +607,24 @@ async fn exec_resume_accepts_global_flags_after_subcommand() -> anyhow::Result<(
         .arg(base_config)
         .arg("--json")
         .arg("--model")
-        .arg("gpt-5.2-codex")
-        .arg("--config")
-        .arg("model_reasoning_effort=xhigh")
+        .arg("gpt-5.5")
+        .args(["--effort", "high"])
+        .args(["--verbosity", "high"])
+        .args(["--reasoning-summary", "detailed"])
         .arg("--dangerously-bypass-approvals-and-sandbox")
         .arg("--skip-git-repo-check")
         .arg("echo resume-with-global-flags-after-subcommand")
         .assert()
         .success();
 
+    assert_eq!(
+        response_mock.requests()[0].body_json()["service_tier"],
+        "flex"
+    );
+    let resumed = response_mock.requests()[1].body_json();
+    assert_eq!(resumed["reasoning"]["effort"], "high");
+    assert_eq!(resumed["text"]["verbosity"], "high");
+    assert_eq!(resumed["reasoning"]["summary"], "detailed");
     Ok(())
 }
 
@@ -670,6 +681,56 @@ async fn exec_resume_includes_output_schema_in_request() -> anyhow::Result<()> {
         })
     );
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_resume_and_fork_append_piped_stdin_to_prompt() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let test = test_codex_exec();
+    let server = responses::start_sse_server().await;
+    let responses = mount_exec_responses(&server, /*count*/ 4).await;
+    test.cmd_with_server(&server)
+        .args(["--skip-git-repo-check", "seed thread"])
+        .assert()
+        .success();
+    let path =
+        find_session_file_containing_marker(&test.home_path().join("sessions"), "seed thread")
+            .context("missing seed thread")?;
+    let id = extract_conversation_id(&path);
+
+    for (command, prompt, stdin, expected) in [
+        (
+            "resume",
+            "continue",
+            "details",
+            "continue\n\n<stdin>\ndetails\n</stdin>",
+        ),
+        (
+            "fork",
+            "branch",
+            "context\n",
+            "branch\n\n<stdin>\ncontext\n</stdin>",
+        ),
+        ("resume", "-", "stdin only", "stdin only"),
+    ] {
+        test.cmd_with_server(&server)
+            .args(["--skip-git-repo-check", command, &id, prompt])
+            .write_stdin(stdin)
+            .assert()
+            .success();
+        let requests = responses.requests();
+        let request = requests.last().context("missing turn request")?;
+        assert_eq!(
+            request
+                .message_input_texts("user")
+                .last()
+                .map(String::as_str),
+            Some(expected),
+            "{command} {prompt}"
+        );
+    }
     Ok(())
 }
 
@@ -1129,7 +1190,9 @@ async fn exec_resume_preserves_cli_configuration_overrides() -> anyhow::Result<(
     let marker = format!("resume-config-{}", Uuid::new_v4());
     let prompt = format!("echo {marker}");
 
+    let hint = "-c/--config for agents.enabled is deprecated. Use --subagents or --no-subagents.";
     test.cmd_with_server(&server)
+        .args(["-c", "agents.enabled=true", "--config=agents.enabled=true"])
         .arg("--skip-git-repo-check")
         .arg("--sandbox")
         .arg("workspace-write")
@@ -1137,6 +1200,7 @@ async fn exec_resume_preserves_cli_configuration_overrides() -> anyhow::Result<(
         .arg("gpt-5.1")
         .arg(&prompt)
         .assert()
+        .stderr(predicates::str::contains(hint).count(1))
         .success();
 
     let sessions_dir = test.home_path().join("sessions");
@@ -1155,6 +1219,7 @@ async fn exec_resume_preserves_cli_configuration_overrides() -> anyhow::Result<(
         .arg("gpt-5.1-high")
         .arg(&prompt2)
         .arg("resume")
+        .args(["-c", "agents.enabled=true"])
         .arg("--last")
         .output()
         .context("resume run should succeed")?;
@@ -1162,6 +1227,7 @@ async fn exec_resume_preserves_cli_configuration_overrides() -> anyhow::Result<(
     assert!(output.status.success(), "resume run failed: {output:?}");
 
     let stderr = String::from_utf8(output.stderr)?;
+    assert!(!stderr.contains(hint), "{stderr}");
     assert!(
         stderr.contains("model: gpt-5.1-high"),
         "stderr missing model override: {stderr}"
@@ -1255,6 +1321,14 @@ async fn exec_fork_rejects_turn_options_without_a_prompt() -> anyhow::Result<()>
         (
             vec!["--image", "unused.png"],
             "Forking with images requires a prompt",
+        ),
+        (
+            vec!["--web-search", "disabled"],
+            "--web-search <MODE> requires a prompt when forking",
+        ),
+        (
+            vec!["--verbosity", "low"],
+            "--verbosity <VALUE> requires a prompt when forking",
         ),
         (
             vec!["--output-schema", "unused.json"],

@@ -7,7 +7,7 @@ use crate::agent::api::SpawnRequest;
 use crate::agent::child_config::SpawnConfigOptions;
 use crate::agent::child_config::SpawnConfigVersion;
 use crate::agent::child_config::prepare_agent_spawn_config;
-use crate::agent::helper_daybreak::turn::explicit_program_for_spawn;
+use crate::agent::helper_daybreak::turn::explicit_program_for_agent;
 use crate::agent::next_thread_spawn_depth;
 use crate::agent::types::AgentMessage;
 use crate::agent::types::LiveAgent;
@@ -17,10 +17,9 @@ use crate::agent::types::SpawnAgentOptions;
 use crate::agent::types::SpawnProgramSource;
 use crate::codex_thread::ThreadConfigSnapshot;
 use crate::config::Config;
-use crate::session::multi_agents::resolve_usage_hints;
+use crate::session::multi_agents::session_usage_hints;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
-use codex_features::Feature;
 use codex_prompts::ResolvedMultiAgentMessages;
 use codex_protocol::AgentPath;
 use codex_protocol::error::CodexErr;
@@ -123,6 +122,7 @@ pub(crate) async fn spawn(
         input: AgentInput::Message {
             message,
             mode: MessageDeliveryMode::TriggerTurn,
+            source_response_id: step_context.source_response_id.get().cloned(),
             source_tool_call_id: session
                 .services
                 .rollout_thread_trace
@@ -213,15 +213,12 @@ pub(crate) async fn prepare(
             turn.multi_agent_version,
             Some(child_model_info.as_ref().unwrap_or(turn.model_info())),
         );
-        Some(resolve_usage_hints(
+        Some(session_usage_hints(
+            session,
             &config.multi_agent_v2,
             child_multi_agent_messages,
             !config.update_plan_enabled && config.model_catalog.is_none(),
-            session
-                .services
-                .local_agent_runtime
-                .subagent_limit_override(),
-            config.features.enabled(Feature::ConfigTools),
+            /*config_tools_enabled*/ false,
         ))
     } else {
         None
@@ -243,7 +240,7 @@ pub(crate) async fn prepare(
                 environments: Some(step_context.inherited_environments.clone()),
                 disabled_plugin_ids: Some(turn.disabled_plugin_ids.clone()),
                 multi_agent_v2_usage_hints,
-                cyber_access_program: explicit_program_for_spawn(turn),
+                cyber_access_program: explicit_program_for_agent(turn),
                 cyber_access_program_source: SpawnProgramSource::ParentTurn,
             },
         },

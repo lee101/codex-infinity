@@ -2462,6 +2462,30 @@
             },
             "method": {
               "enum": [
+                "account/organizationMessages/dismiss"
+              ],
+              "title": "Account/organizationMessages/dismissRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/DismissOrganizationMessageParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Account/organizationMessages/dismissRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
                 "account/sendAddCreditsNudgeEmail"
               ],
               "title": "Account/sendAddCreditsNudgeEmailRequestMethod",
@@ -2970,7 +2994,7 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "approvalId": {
-          "description": "Unique identifier for this specific approval callback.\n\nFor regular shell/unified_exec approvals, this is null.\n\nFor zsh-exec-bridge subcommand approvals, multiple callbacks can belong to one parent `itemId`, so `approvalId` is a distinct opaque callback id (a UUID) used to disambiguate routing. Stdin approvals also use a distinct callback id; inspect `kind` to distinguish them.",
+          "description": "Unique identifier for this specific approval callback.\n\nA regular initial command approval uses null. A sandbox retry keeps the same `itemId` and gets its own opaque `approvalId`.\n\nFor zsh-exec-bridge subcommand approvals, multiple callbacks can belong to one parent `itemId`, so `approvalId` is a distinct opaque callback id (a UUID) used to disambiguate routing. Stdin approvals also use a distinct callback id; inspect `kind` to distinguish them.",
           "type": [
             "string",
             "null"
@@ -9237,6 +9261,12 @@
               "null"
             ]
           },
+          "bypassNetworkSandboxPolicy": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "defaultOriginPolicy": {
             "anyOf": [
               {
@@ -10882,6 +10912,13 @@
               "null"
             ]
           },
+          "excludeOrigins": {
+            "description": "Return an empty `origins` map when only the configuration values are needed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "includeLayers": {
             "type": "boolean"
           }
@@ -11173,6 +11210,16 @@
           "sqliteHome": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "workspaceAnnouncements": {
+            "description": "Managed workspace announcements in display order.",
+            "items": {
+              "$ref": "#/definitions/v2/WorkspaceAnnouncement"
+            },
+            "type": [
+              "array",
               "null"
             ]
           }
@@ -11894,6 +11941,28 @@
         ],
         "type": "string"
       },
+      "DismissOrganizationMessageParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "messageId": {
+            "type": "string"
+          },
+          "scopeId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "messageId",
+          "scopeId"
+        ],
+        "title": "DismissOrganizationMessageParams",
+        "type": "object"
+      },
+      "DismissOrganizationMessageResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "DismissOrganizationMessageResponse",
+        "type": "object"
+      },
       "DynamicToolCallOutputContentItem": {
         "oneOf": [
           {
@@ -12086,6 +12155,10 @@
         "title": "EnvironmentConnectionNotification",
         "type": "object"
       },
+      "EnvironmentPathUri": {
+        "description": "A registered environment and absolute file path, serialized as `env://<registered-id>/<path>`. The host is the full, lowercase ID. A second leading slash in the path introduces a UNC server and share. Chat aliases are not stable enough to store here.",
+        "type": "string"
+      },
       "EnvironmentSkillsParams": {
         "properties": {
           "required": {
@@ -12215,6 +12288,13 @@
       "ExperimentalFeatureListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
+          "compact": {
+            "description": "Return this page in `states` instead of `data`, keeping any display text.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "cursor": {
             "description": "Opaque pagination cursor returned by a previous call.",
             "type": [
@@ -12231,6 +12311,17 @@
               "null"
             ]
           },
+          "names": {
+            "description": "Restrict the catalog to these names before pagination. Unknown names are ignored.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ],
+            "uniqueItems": true
+          },
           "threadId": {
             "description": "Optional loaded thread id. Pass this when showing feature state for an existing thread so enablement is computed from that thread's refreshed config, including project-local config for the thread's cwd.",
             "type": [
@@ -12246,6 +12337,7 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "data": {
+            "description": "Full feature records, empty in compact mode.",
             "items": {
               "$ref": "#/definitions/v2/ExperimentalFeature"
             },
@@ -12257,6 +12349,13 @@
               "string",
               "null"
             ]
+          },
+          "states": {
+            "description": "Compact rows in catalog order. Omitted for a regular or empty page.",
+            "items": {
+              "$ref": "#/definitions/v2/ExperimentalFeatureState"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -12303,6 +12402,33 @@
             "type": "string"
           }
         ]
+      },
+      "ExperimentalFeatureState": {
+        "anyOf": [
+          {
+            "items": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/definitions/v2/ExperimentalFeatureStage"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "boolean"
+              }
+            ],
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          {
+            "$ref": "#/definitions/v2/ExperimentalFeature"
+          }
+        ],
+        "description": "`[name, stage, enabled, defaultEnabled]` when all display fields are null, otherwise the complete feature record."
       },
       "ExternalAgentConfigDetectParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -13258,6 +13384,17 @@
           },
           "path": {
             "type": "string"
+          },
+          "pathUri": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/EnvironmentPathUri"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Older servers omit this field."
           }
         },
         "required": [
@@ -13826,6 +13963,15 @@
           }
         ]
       },
+      "FunctionCallOutputKind": {
+        "description": "How the sender classifies a tool output for display. This grants no authority.",
+        "enum": [
+          "toolResult",
+          "delegation",
+          "automation"
+        ],
+        "type": "string"
+      },
       "GatewayAuth": {
         "oneOf": [
           {
@@ -14080,6 +14226,23 @@
           }
         ]
       },
+      "GatewayOrganizationMessageState": {
+        "properties": {
+          "dismissedMessageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scopeId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scopeId"
+        ],
+        "type": "object"
+      },
       "GcpProviderId": {
         "enum": [
           "gcp"
@@ -14274,6 +14437,18 @@
           "featureEnabled": {
             "description": "Whether the workspace-message backend route is available for this client.",
             "type": "boolean"
+          },
+          "gateway": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/GatewayOrganizationMessageState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Present only for enrolled gateway delivery; dismissal is local to CODEX_HOME."
           },
           "messages": {
             "description": "Active workspace messages returned by the backend.",
@@ -15187,6 +15362,16 @@
         "properties": {
           "path": {
             "$ref": "#/definitions/v2/LegacyAppPathString"
+          },
+          "pathUri": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/EnvironmentPathUri"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "sha256": {
             "description": "Lowercase SHA-256 of the file bytes read before image normalization.",
@@ -16916,6 +17101,38 @@
         ],
         "type": "string"
       },
+      "MessageFileEnvironment": {
+        "description": "Environment selected for resolving file links when an assistant message was written. These paths describe the originating computer and confer no access to its files.",
+        "properties": {
+          "cwd": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LegacyAppPathString"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Working directory of the originating step, used to resolve relative links. Earlier messages may contain only workspace roots."
+          },
+          "environmentId": {
+            "type": "string"
+          },
+          "workspaceRoots": {
+            "description": "Absolute workspace roots in the originating computer's native path format.",
+            "items": {
+              "$ref": "#/definitions/v2/LegacyAppPathString"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "environmentId",
+          "workspaceRoots"
+        ],
+        "type": "object"
+      },
       "MessagePhase": {
         "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and keep compatibility behavior for legacy models.",
         "oneOf": [
@@ -18106,6 +18323,15 @@
               }
             ]
           },
+          "resource_attributes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "span_attributes": {
             "additionalProperties": {
               "type": "string"
@@ -18248,6 +18474,16 @@
           },
           {
             "properties": {
+              "movePathUri": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/EnvironmentPathUri"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "move_path": {
                 "type": [
                   "string",
@@ -24693,6 +24929,51 @@
       "ThreadId": {
         "type": "string"
       },
+      "ThreadImageRef": {
+        "properties": {
+          "height": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "index": {
+            "description": "Position in the full user content array, or zero for a generated image.",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "itemId": {
+            "type": "string"
+          },
+          "sourceKey": {
+            "description": "Client message ID and zero-based image attachment position, if available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turnId": {
+            "type": "string"
+          },
+          "width": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "itemId",
+          "turnId"
+        ],
+        "type": "object"
+      },
       "ThreadInjectItemsParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -24793,6 +25074,18 @@
                 ],
                 "default": null
               },
+              "fileEnvironment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/MessageFileEnvironment"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "File location captured with this message. Older history may lack this information."
+              },
               "id": {
                 "type": "string"
               },
@@ -24862,6 +25155,21 @@
             "properties": {
               "id": {
                 "type": "string"
+              },
+              "isSteer": {
+                "description": "A delivery to an active turn can be a prompt, but cannot open its summary.",
+                "type": "boolean"
+              },
+              "kind": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/FunctionCallOutputKind"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Sender-provided classification. Absent or null for unclassified outputs."
               },
               "name": {
                 "type": "string"
@@ -25436,6 +25744,16 @@
               "path": {
                 "$ref": "#/definitions/v2/LegacyAppPathString"
               },
+              "pathUri": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/EnvironmentPathUri"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "type": {
                 "enum": [
                   "imageView"
@@ -25552,6 +25870,24 @@
                 "anyOf": [
                   {
                     "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absolute spelling on the producing machine, which can run another OS."
+              },
+              "savedPathDisplay": {
+                "description": "Original spelling for display only when the file's machine is unknown and the legacy savedPath field cannot represent the path on this OS.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "savedPathUri": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/EnvironmentPathUri"
                   },
                   {
                     "type": "null"
@@ -26983,6 +27319,10 @@
                 ],
                 "title": "ExistingCallThreadRealtimeStartTransportType",
                 "type": "string"
+              },
+              "useVoiceBackendObserver": {
+                "description": "Use Voice Backend for the observer connection (requires realtime v3). Defaults to false.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -28890,7 +29230,7 @@
             "type": "object"
           },
           {
-            "description": "Read the original steering input at this index for preview bytes.",
+            "description": "Older records require reading the original steering input at this index.",
             "properties": {
               "clientId": {
                 "description": "Original message ID supplied by the client, only at content index zero.",
@@ -28903,6 +29243,26 @@
                 "format": "uint32",
                 "minimum": 0.0,
                 "type": "integer"
+              },
+              "detail": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ImageDetail"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "imageRef": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ThreadImageRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "type": {
                 "enum": [
@@ -28957,16 +29317,43 @@
                   "null"
                 ]
               },
+              "generationId": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "hasPanoramaPrompt": {
                 "type": [
                   "boolean",
                   "null"
                 ]
               },
+              "imageRef": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ThreadImageRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "savedPath": {
                 "anyOf": [
                   {
                     "$ref": "#/definitions/v2/LegacyAppPathString"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "savedPathUri": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/EnvironmentPathUri"
                   },
                   {
                     "type": "null"
@@ -30624,6 +31011,17 @@
       },
       "TurnToolOutput": {
         "properties": {
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/FunctionCallOutputKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Delegation and automation prompts require string output. Only an opening prompt can appear in a turn summary. Omit or pass null for legacy detection."
+          },
           "name": {
             "type": "string"
           },
@@ -31268,6 +31666,33 @@
           "samplePaths"
         ],
         "title": "WindowsWorldWritableWarningNotification",
+        "type": "object"
+      },
+      "WorkspaceAnnouncement": {
+        "properties": {
+          "buttonLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "message"
+        ],
         "type": "object"
       },
       "WorkspaceMessage": {

@@ -70,6 +70,7 @@ use crate::state::ConfigLoadOptions;
 use crate::state::LoaderOverrides;
 use crate::state::validate_enabled_config_layers;
 use crate::strict_config::config_error_from_ignored_toml_value_fields;
+use crate::strict_config::config_error_from_ignored_toml_value_fields_for_source_name;
 use crate::strict_config::ignored_config_warning;
 use crate::strict_config::ignored_toml_value_fields;
 use crate::strict_config::status_line_provider_warning;
@@ -77,8 +78,9 @@ use crate::strict_config::unknown_feature_toml_value_field;
 use crate::strict_config::unknown_tui_toml_value_path;
 use crate::thread_config::ThreadConfigContext;
 use crate::thread_config::ThreadConfigLoader;
+use codex_features::FeaturePolicy;
 use codex_file_system::ExecutorFileSystem;
-use codex_git_utils::resolve_root_git_project_for_trust;
+use codex_git_utils::discover_git_checkout;
 use codex_network_proxy::is_credential_broker_provider_env_key;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::SandboxMode;
@@ -88,6 +90,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use codex_utils_path_uri::PathUri;
 use dunce::canonicalize as normalize_path;
+use futures::StreamExt;
 use serde::Deserialize;
 use std::io;
 use std::path::Path;
@@ -102,6 +105,35 @@ pub use local::load_local_config_layers;
 pub use managed_requirements::load_guardian_policy_snapshot;
 pub use managed_requirements::load_managed_requirements_state;
 pub use managed_requirements::load_managed_requirements_with_layers;
+
+// Keep file validation and path resolution on the same host policy as the merged config.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LayerOptions {
+    pub(crate) strict_config: bool,
+    pub(crate) feature_policy: FeaturePolicy,
+}
+
+impl LayerOptions {
+    pub(crate) fn named_source_error(
+        self,
+        source_name: &str,
+        raw_toml: &str,
+        value: &TomlValue,
+        base_dir: &Path,
+    ) -> Option<crate::ConfigError> {
+        if !self.strict_config {
+            return None;
+        }
+        let _guard = AbsolutePathBufGuard::new(base_dir);
+        let mut input = value.clone();
+        crate::filter_feature_settings(&mut input, self.feature_policy);
+        config_error_from_ignored_toml_value_fields_for_source_name::<ConfigToml>(
+            source_name,
+            raw_toml,
+            input,
+        )
+    }
+}
 
 /// Refreshes local managed preferences before enforcing policy in a long-lived process.
 pub async fn refresh_managed_preferences(overrides: &LoaderOverrides) -> std::io::Result<()> {
@@ -196,12 +228,16 @@ pub async fn load_config_layers_state(
         strict_config,
         cloud_config_bundle,
     } = options.into();
+    let layer_options = LayerOptions {
+        strict_config,
+        feature_policy: overrides.feature_policy,
+    };
     let packaged_defaults_layer = if let Some(file) = &overrides.packaged_defaults_path {
         let config = layer_io::read_config_from_path(
             fs,
             file,
             /*log_missing_as_info*/ false,
-            strict_config,
+            layer_options,
         )
         .await?
         .ok_or_else(|| {
@@ -221,7 +257,7 @@ pub async fn load_config_layers_state(
         })?;
         ConfigLayerEntry::new(
             ConfigLayerSource::PackagedDefaults { file: file.clone() },
-            resolve_relative_paths_in_config_toml(config, base_dir)?,
+            resolve_layer_paths(config, base_dir, overrides.feature_policy)?,
         )
     } else {
         let file = AbsolutePathBuf::from_absolute_path(std::env::current_exe()?)?;
@@ -255,11 +291,11 @@ pub async fn load_config_layers_state(
         applied_config_server = snapshot.config_server;
         if let Some(bundle) = snapshot.bundle.map_err(io::Error::other)? {
             let cloud_config_base_dir = AbsolutePathBuf::from_absolute_path(codex_home)?;
-            let bundle_layers = if strict_config {
-                CloudConfigBundleLayers::from_bundle_strict_config(bundle, &cloud_config_base_dir)?
-            } else {
-                CloudConfigBundleLayers::from_bundle(bundle, &cloud_config_base_dir)?
-            };
+            let bundle_layers = CloudConfigBundleLayers::from_bundle_with_options(
+                bundle,
+                &cloud_config_base_dir,
+                layer_options,
+            )?;
             let CloudConfigBundleLayers {
                 enterprise_managed_config,
                 enterprise_managed_requirements,
@@ -302,11 +338,16 @@ pub async fn load_config_layers_state(
             .map(AbsolutePathBuf::as_path)
             .unwrap_or(codex_home);
         if strict_config {
-            validate_cli_overrides_strictly(&cli_overrides_layer, base_dir)?;
+            validate_cli_overrides_strictly(
+                &cli_overrides_layer,
+                base_dir,
+                overrides.feature_policy,
+            )?;
         }
-        Some(resolve_relative_paths_in_config_toml(
+        Some(resolve_layer_paths(
             cli_overrides_layer,
             base_dir,
+            overrides.feature_policy,
         )?)
     };
 
@@ -316,7 +357,7 @@ pub async fn load_config_layers_state(
     let system_layer = load_config_toml_for_required_layer(
         fs,
         &system_config_toml_file,
-        strict_config,
+        layer_options,
         |config_toml| {
             ConfigLayerEntry::new(
                 ConfigLayerSource::System {
@@ -340,7 +381,7 @@ pub async fn load_config_layers_state(
         &base_user_file,
         /*profile*/ None,
         ignore_user_config,
-        strict_config,
+        layer_options,
     )
     .await?;
     if let Some(active_user_profile) = active_user_profile.as_ref()
@@ -374,7 +415,7 @@ pub async fn load_config_layers_state(
                 &active_user_file,
                 active_user_profile.as_ref(),
                 ignore_user_config,
-                strict_config,
+                layer_options,
             )
             .await?,
         );
@@ -455,7 +496,7 @@ pub async fn load_config_layers_state(
             &project_trust_context.project_root,
             &project_trust_context,
             codex_home,
-            strict_config,
+            layer_options,
         )
         .await?;
         is_projectless = !project_trust_context.has_project_root_marker
@@ -514,8 +555,11 @@ pub async fn load_config_layers_state(
                 ),
             )
         })?;
-        let managed_config =
-            resolve_relative_paths_in_config_toml(config.managed_config, managed_parent)?;
+        let managed_config = resolve_layer_paths(
+            config.managed_config,
+            managed_parent,
+            overrides.feature_policy,
+        )?;
         layers.push(ConfigLayerEntry::new(
             ConfigLayerSource::LegacyManagedConfigTomlFromFile { file: config.file },
             managed_config,
@@ -524,14 +568,15 @@ pub async fn load_config_layers_state(
     if let Some(config) = managed_config_from_mdm {
         // As a general rule, config from MDM should _not_ include relative
         // paths, starting with `./`, but a path starting with `~/` _is_ a
-        // supported use case. Because resolve_relative_paths_in_config_toml()
+        // supported use case. Because resolve_layer_paths()
         // relies on AbsolutePathBufGuard to resolve `~/`, we must supply a
         // value for base_dir. Preserve that same base on the layer so later
         // raw-TOML diagnostics parse with the same path semantics.
         let raw_toml_base_dir = AbsolutePathBuf::from_absolute_path(codex_home)?;
-        let managed_config = resolve_relative_paths_in_config_toml(
+        let managed_config = resolve_layer_paths(
             config.managed_config,
             raw_toml_base_dir.as_path(),
+            overrides.feature_policy,
         )?;
         layers.push(ConfigLayerEntry::new_with_raw_toml(
             ConfigLayerSource::LegacyManagedConfigTomlFromMdm,
@@ -552,17 +597,28 @@ pub async fn load_config_layers_state(
         return Err(err);
     }
 
-    let mut config_layer_stack =
-        ConfigLayerStack::new(layers, requirements, config_requirements_toml.into_toml())?
-            .with_cloud_config_binding(cloud_config_binding)
-            .with_applied_config_server(
-                applied_config_server.map(|server| server.configured().clone()),
-            )
-            .with_user_and_project_exec_policy_rules_ignored(
-                ignore_user_and_project_exec_policy_rules,
-            );
+    let mut config_layer_stack = ConfigLayerStack::new_with_policy(
+        layers,
+        requirements,
+        config_requirements_toml.into_toml(),
+        overrides.feature_policy,
+    )?
+    .with_cloud_config_binding(cloud_config_binding)
+    .with_applied_config_server(applied_config_server.map(|server| server.configured().clone()))
+    .with_user_and_project_exec_policy_rules_ignored(ignore_user_and_project_exec_policy_rules);
+    if let Some(use_memories) = overrides.use_memories {
+        config_layer_stack = config_layer_stack.with_memory_preference(use_memories)?;
+    }
     config_layer_stack.is_projectless = is_projectless;
     config_layer_stack.project_trust = project_trust;
+    if strict_config {
+        crate::feature_policy::validate_requests(
+            &config_layer_stack,
+            config_layer_stack
+                .get_active_user_layer()
+                .filter(|_| overrides.editing_user_config),
+        )?;
+    }
     startup_warnings.extend(status_line_provider_warning(
         &config_layer_stack,
         strict_config,
@@ -594,7 +650,7 @@ async fn load_user_config_layer(
     user_file: &AbsolutePathBuf,
     profile: Option<&ProfileV2Name>,
     ignore_user_config: bool,
-    strict_config: bool,
+    options: LayerOptions,
 ) -> io::Result<ConfigLayerEntry> {
     let profile = profile.map(ToString::to_string);
     if ignore_user_config {
@@ -607,7 +663,7 @@ async fn load_user_config_layer(
         ));
     }
 
-    load_config_toml_for_required_layer(fs, user_file, strict_config, |config_toml| {
+    load_config_toml_for_required_layer(fs, user_file, options, |config_toml| {
         ConfigLayerEntry::new(
             ConfigLayerSource::User {
                 file: user_file.clone(),
@@ -639,11 +695,15 @@ fn insert_layer_by_precedence(layers: &mut Vec<ConfigLayerEntry>, layer: ConfigL
 async fn load_config_toml_for_required_layer(
     fs: &dyn ExecutorFileSystem,
     toml_file: &AbsolutePathBuf,
-    strict_config: bool,
+    options: LayerOptions,
     create_entry: impl FnOnce(TomlValue) -> ConfigLayerEntry,
 ) -> io::Result<ConfigLayerEntry> {
-    let loaded = load_config_toml_for_required_layer_raw(fs, toml_file, strict_config).await?;
-    let toml_value = resolve_relative_paths_in_config_toml(loaded.toml, loaded.base_dir.as_path())?;
+    let loaded = load_config_toml_for_required_layer_raw(fs, toml_file, options).await?;
+    let toml_value = resolve_layer_paths(
+        loaded.toml,
+        loaded.base_dir.as_path(),
+        options.feature_policy,
+    )?;
 
     Ok(create_entry(toml_value))
 }
@@ -657,7 +717,7 @@ struct LoadedTomlFile {
 async fn load_config_toml_for_required_layer_raw(
     fs: &dyn ExecutorFileSystem,
     toml_file: &AbsolutePathBuf,
-    strict_config: bool,
+    options: LayerOptions,
 ) -> io::Result<LoadedTomlFile> {
     let config_parent = toml_file.as_path().parent().ok_or_else(|| {
         io::Error::new(
@@ -680,12 +740,13 @@ async fn load_config_toml_for_required_layer_raw(
                     config_error_from_toml(toml_file.as_path(), &contents, err.clone());
                 io_error_from_config_error(io::ErrorKind::InvalidData, config_error, Some(err))
             })?;
-            if strict_config {
+            if options.strict_config {
                 validate_config_toml_strictly(
                     toml_file.as_path(),
                     &contents,
                     &config,
                     config_parent,
+                    options.feature_policy,
                 )?;
             }
             Ok(config)
@@ -716,13 +777,15 @@ fn validate_config_toml_strictly(
     contents: &str,
     value: &TomlValue,
     base_dir: &Path,
+    policy: FeaturePolicy,
 ) -> io::Result<()> {
     let _guard = AbsolutePathBufGuard::new(base_dir);
-    if let Some(config_error) = config_error_from_ignored_toml_value_fields::<ConfigToml>(
-        toml_file,
-        contents,
-        value.clone(),
-    ) {
+    // The stack reports denied requests by key. Avoid a misleading type error first.
+    let mut input = value.clone();
+    crate::filter_feature_settings(&mut input, policy);
+    if let Some(config_error) =
+        config_error_from_ignored_toml_value_fields::<ConfigToml>(toml_file, contents, input)
+    {
         Err(io_error_from_config_error(
             io::ErrorKind::InvalidData,
             config_error,
@@ -736,9 +799,12 @@ fn validate_config_toml_strictly(
 fn validate_cli_overrides_strictly(
     cli_overrides_layer: &TomlValue,
     base_dir: &Path,
+    policy: FeaturePolicy,
 ) -> io::Result<()> {
     let _guard = AbsolutePathBufGuard::new(base_dir);
-    let ignored_path = ignored_toml_value_fields::<ConfigToml>(cli_overrides_layer.clone())
+    let mut input = cli_overrides_layer.clone();
+    crate::filter_feature_settings(&mut input, policy);
+    let ignored_path = ignored_toml_value_fields::<ConfigToml>(input)
         .unwrap_or_default()
         .into_iter()
         .chain(unknown_tui_toml_value_path(cli_overrides_layer))
@@ -1275,12 +1341,10 @@ fn self_contained_project_strip_policy(mitm: &TomlValue) -> bool {
     })
 }
 
-// A trusted repository can configure its sandbox, but cannot bind host credentials to a
-// new destination. Compare the actual layer merge with the same inputs minus project layers.
-pub(crate) fn validate_project_mitm_profiles<'a>(
+// Compare the same permission layers with and without the repository's overrides.
+pub(crate) fn project_permission_views<'a>(
     layers: impl Iterator<Item = (&'a ConfigLayerSource, &'a TomlValue)>,
-    managed: impl Iterator<Item = (String, Option<String>, bool)>,
-) -> io::Result<()> {
+) -> Option<(TomlValue, TomlValue)> {
     let layers: Vec<_> = layers
         .filter_map(|(source, config)| Some((source, config.get("permissions")?)))
         .collect();
@@ -1288,7 +1352,7 @@ pub(crate) fn validate_project_mitm_profiles<'a>(
         .iter()
         .any(|(source, _)| matches!(source, ConfigLayerSource::Project { .. }))
     {
-        return Ok(());
+        return None;
     }
 
     let mut trusted = TomlValue::Table(Default::default());
@@ -1303,7 +1367,18 @@ pub(crate) fn validate_project_mitm_profiles<'a>(
         }
         merge_toml_values(&mut effective, &overlay);
     }
+    Some((trusted, effective))
+}
 
+// A trusted repository can configure its sandbox, but cannot bind host credentials to a
+// new destination.
+pub(crate) fn validate_project_mitm_profiles<'a>(
+    layers: impl Iterator<Item = (&'a ConfigLayerSource, &'a TomlValue)>,
+    managed: impl Iterator<Item = (String, Option<String>, bool)>,
+) -> io::Result<()> {
+    let Some((trusted, effective)) = project_permission_views(layers) else {
+        return Ok(());
+    };
     let trusted = trusted.get("permissions").and_then(TomlValue::as_table);
     let effective = effective.get("permissions").and_then(TomlValue::as_table);
     let managed = managed.collect::<Vec<_>>();
@@ -1421,6 +1496,7 @@ fn sanitize_project_config(
                 "max_instruction_tokens",
                 "shadow_board_limit_mib",
                 "shadow_enabled",
+                "shadow_variant_split",
             ] {
                 if guardian.remove(key).is_some() {
                     ignored_keys.push(format!("features.guardianv3.{key}"));
@@ -1560,7 +1636,15 @@ async fn project_trust_context(
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?
     };
 
-    let discovered_root = discover_project_root(fs, cwd, project_root_markers).await?;
+    let (cwd_is_dir, checkout) = find_git_checkout(fs, cwd).await.unwrap_or_default();
+    let checkout_root = checkout.as_ref().map(|checkout| checkout.root.clone());
+    let repo_root = checkout.and_then(|checkout| checkout.trust_root);
+    // Custom markers and non-directory inputs can start a different project search.
+    let discovered_root = if project_root_markers == [".git"] && cwd_is_dir {
+        checkout_root.clone()
+    } else {
+        discover_project_root(fs, cwd, project_root_markers).await?
+    };
     let has_project_root_marker = discovered_root.is_some();
     let project_root = discovered_root.unwrap_or_else(|| cwd.clone());
     let projects = project_trust_config.projects.unwrap_or_default();
@@ -1570,8 +1654,6 @@ async fn project_trust_context(
         .first()
         .cloned()
         .unwrap_or_else(|| project_trust_key(project_root.as_path()));
-    let checkout_root = find_git_checkout_root(fs, cwd).await;
-    let repo_root = resolve_root_git_project_for_trust(fs, cwd).await;
     let repo_root_lookup_keys = repo_root
         .as_ref()
         .map(|root| normalized_project_trust_keys(root.as_path()));
@@ -1720,8 +1802,16 @@ fn project_trust_for_lookup_key(
 /// even if they were loaded from different directories.
 #[doc(hidden)]
 pub fn resolve_relative_paths_in_config_toml(
+    value_from_config_toml: TomlValue,
+    base_dir: &Path,
+) -> io::Result<TomlValue> {
+    resolve_layer_paths(value_from_config_toml, base_dir, FeaturePolicy::default())
+}
+
+pub(crate) fn resolve_layer_paths(
     mut value_from_config_toml: TomlValue,
     base_dir: &Path,
+    policy: FeaturePolicy,
 ) -> io::Result<TomlValue> {
     if value_from_config_toml
         .as_table()
@@ -1733,9 +1823,11 @@ pub fn resolve_relative_paths_in_config_toml(
     let _guard = AbsolutePathBufGuard::new(base_dir);
     // Provider identities contain no paths. An ignored malformed identity must not
     // prevent an unrelated path in this layer from being resolved against its directory.
-    let path_input =
-        crate::config_layer_source::without_status_line_provider(&value_from_config_toml);
-    let Ok(resolved) = ConfigToml::try_from(path_input.into_owned()) else {
+    let mut path_input =
+        crate::config_layer_source::without_status_line_provider(&value_from_config_toml)
+            .into_owned();
+    crate::filter_feature_settings(&mut path_input, policy);
+    let Ok(resolved) = ConfigToml::try_from(path_input) else {
         return Ok(value_from_config_toml);
     };
     drop(_guard);
@@ -1822,10 +1914,11 @@ pub async fn discover_project_root(
     Ok(None)
 }
 
-async fn find_git_checkout_root(
+/// A search from cwd also answers the default project lookup, even on a miss.
+async fn find_git_checkout(
     fs: &dyn ExecutorFileSystem,
     cwd: &AbsolutePathBuf,
-) -> Option<AbsolutePathBuf> {
+) -> Option<(bool, Option<codex_git_utils::GitCheckout>)> {
     let cwd_uri = PathUri::from_abs_path(cwd);
     let base = match fs
         .get_metadata(&cwd_uri, Default::default(), /*sandbox*/ None)
@@ -1834,31 +1927,7 @@ async fn find_git_checkout_root(
         Ok(metadata) if metadata.is_directory => cwd.clone(),
         _ => cwd.parent()?,
     };
-
-    for dir in base.ancestors() {
-        let dot_git = dir.join(".git");
-        let dot_git_uri = PathUri::from_abs_path(&dot_git);
-        let Ok(metadata) = fs
-            .get_metadata(&dot_git_uri, Default::default(), /*sandbox*/ None)
-            .await
-        else {
-            continue;
-        };
-        if metadata.is_directory
-            && fs
-                .get_metadata(
-                    &PathUri::from_abs_path(&dot_git.join("HEAD")),
-                    Default::default(),
-                    /*sandbox*/ None,
-                )
-                .await
-                .is_err()
-        {
-            continue;
-        }
-        return Some(dir);
-    }
-    None
+    Some((&base == cwd, discover_git_checkout(fs, &base).await))
 }
 
 struct LoadedProjectLayers {
@@ -1892,21 +1961,17 @@ async fn load_project_layers(
     project_root: &AbsolutePathBuf,
     trust_context: &ProjectTrustContext,
     codex_home: &Path,
-    strict_config: bool,
+    options: LayerOptions,
 ) -> io::Result<LoadedProjectLayers> {
-    let discovered = discover_project_layers(
-        fs,
-        cwd,
-        project_root,
-        trust_context,
-        codex_home,
-        strict_config,
-    )
-    .await?;
+    let discovered =
+        discover_project_layers(fs, cwd, project_root, trust_context, codex_home, options).await?;
     let mut layers = Vec::with_capacity(discovered.layers.len());
     for layer in discovered.layers {
-        let config =
-            resolve_relative_paths_in_config_toml(layer.config, layer.dot_codex_folder.as_path())?;
+        let config = resolve_layer_paths(
+            layer.config,
+            layer.dot_codex_folder.as_path(),
+            options.feature_policy,
+        )?;
         let config = if layer.load_root_checkout_hooks {
             merge_root_checkout_project_hooks(
                 fs,
@@ -1938,7 +2003,7 @@ async fn discover_project_layers(
     project_root: &AbsolutePathBuf,
     trust_context: &ProjectTrustContext,
     codex_home: &Path,
-    strict_config: bool,
+    options: LayerOptions,
 ) -> io::Result<DiscoveredProjectLayers> {
     let codex_home_abs = AbsolutePathBuf::from_absolute_path(codex_home)?;
     let codex_home_normalized =
@@ -1957,20 +2022,21 @@ async fn discover_project_layers(
         })
         .collect::<Vec<_>>();
     dirs.reverse();
+    let mut dirs = futures::stream::iter(dirs)
+        .map(|dir| async move {
+            let path = PathUri::from_abs_path(&dir.join(".codex"));
+            let entry = fs
+                .get_metadata(&path, Default::default(), /*sandbox*/ None)
+                .await;
+            entry.is_ok_and(|m| m.is_directory).then_some(dir)
+        })
+        .buffered(/*n*/ 256)
+        .filter_map(futures::future::ready);
 
     let mut layers = Vec::new();
     let mut startup_warnings = Vec::new();
-    for dir in dirs {
+    while let Some(dir) = dirs.next().await {
         let dot_codex_abs = dir.join(".codex");
-        let dot_codex_uri = PathUri::from_abs_path(&dot_codex_abs);
-        if !fs
-            .get_metadata(&dot_codex_uri, Default::default(), /*sandbox*/ None)
-            .await
-            .map(|metadata| metadata.is_directory)
-            .unwrap_or(false)
-        {
-            continue;
-        }
 
         let decision = trust_context.decision_for_dir(&dir);
         let disabled_reason = trust_context.disabled_reason_for_decision(&decision);
@@ -2010,12 +2076,13 @@ async fn discover_project_layers(
                     }
                 };
                 let mut config = config;
-                if disabled_reason.is_none() && strict_config {
+                if disabled_reason.is_none() && options.strict_config {
                     validate_config_toml_strictly(
                         config_file.as_path(),
                         &contents,
                         &config,
                         dot_codex_abs.as_path(),
+                        options.feature_policy,
                     )?;
                 }
                 let ignored_project_config_keys = sanitize_project_config(

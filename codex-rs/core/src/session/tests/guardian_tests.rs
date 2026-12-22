@@ -17,7 +17,6 @@ use crate::tools::sandboxing::Approvable;
 use crate::tools::sandboxing::ApprovalAction;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::SandboxAttempt;
-use crate::tools::sandboxing::Sandboxable;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
@@ -295,7 +294,7 @@ async fn request_permissions_routes_to_guardian_when_reviewer_is_enabled() {
         .get_or_init(crate::context::NodeReplReviewEvidence::default);
     let image = UserInput::Image {
         image: ImageReference::Inline {
-            image_url: image_url.to_string(),
+            image_url: Arc::from(image_url),
         },
         detail: None,
     };
@@ -631,11 +630,7 @@ async fn guardian_allows_exec_command_additional_permissions_requests_past_polic
         .permissions
         .set_permission_profile(codex_protocol::models::PermissionProfile::Disabled)
         .expect("test setup should allow disabling the permission profile");
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context_raw.initial_environments.environments[0]
-    else {
-        panic!("default environment should be ready");
-    };
+    let environment = turn_context_raw.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().permission_profile =
         config.permissions.permission_profile_state().snapshot();
     config.codex_linux_sandbox_exe = codex_linux_sandbox_exe_or_skip!();
@@ -668,7 +663,6 @@ async fn guardian_allows_exec_command_additional_permissions_requests_past_polic
     let resp = handler
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
@@ -752,11 +746,7 @@ async fn strict_auto_review_turn_grant_forces_guardian_for_exec_command_policy_s
             network: NetworkSandboxPolicy::Restricted,
         })
         .expect("test setup should allow external sandbox permissions");
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context_raw.initial_environments.environments[0]
-    else {
-        panic!("default environment should be ready");
-    };
+    let environment = turn_context_raw.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().permission_profile =
         config.permissions.permission_profile_state().snapshot();
     config.approvals_reviewer = ApprovalsReviewer::User;
@@ -794,7 +784,6 @@ async fn strict_auto_review_turn_grant_forces_guardian_for_exec_command_policy_s
     let resp = handler
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
@@ -858,8 +847,7 @@ async fn network_approval_uses_published_task_authority_within_same_turn(
         let task = active
             .as_ref()
             .expect("active turn")
-            .task
-            .as_ref()
+            .task()
             .expect("active task");
         let mut settings = task.turn_context.next_step_settings.load_full();
         update_selected_settings_for_test(Arc::make_mut(&mut settings), |selected| {
@@ -948,7 +936,6 @@ async fn delayed_exec_command_uses_its_captured_authority_after_next_turn_starts
     let handler = crate::tools::handlers::ExecCommandHandler::default();
     let invocation = handler.handle(ToolInvocation {
         session: Arc::clone(&session),
-        turn: Arc::clone(&action_turn),
         step_context,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
@@ -1017,12 +1004,6 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
                 tty: false,
                 proposed_execpolicy_amendment: None,
             })
-        }
-    }
-
-    impl Sandboxable for DeniedOnceRuntime {
-        fn sandbox_preference(&self) -> codex_sandboxing::SandboxablePreference {
-            codex_sandboxing::SandboxablePreference::Auto
         }
     }
 
@@ -1104,7 +1085,7 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
         );
         session
             .resolve_exec_approval(
-                approval.call_id.clone(),
+                approval.effective_approval_id(),
                 Some(current_turn.sub_id.clone()),
                 ReviewDecision::Abort,
                 /*submissions*/ None,
@@ -1112,7 +1093,7 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
             .await;
         session
             .resolve_exec_approval(
-                approval.call_id,
+                approval.effective_approval_id(),
                 Some(approval.turn_id),
                 ReviewDecision::Approved,
                 /*submissions*/ None,
@@ -1158,7 +1139,6 @@ async fn guardian_allows_unified_exec_additional_permissions_requests_past_polic
     let resp = handler
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::clone(&tracker),
@@ -1215,7 +1195,7 @@ async fn compaction_initial_context_preserves_separate_guardian_developer_messag
             .await
             .expect("world state should build"),
     );
-    let (refreshed, _) = crate::compact::build_compaction_replacement_history(
+    let (refreshed, _, _) = crate::compact::build_compaction_replacement_history(
         &session,
         &step_context,
         &world_state,
@@ -1284,7 +1264,6 @@ async fn exec_command_allows_sticky_turn_permissions_without_inline_request_perm
     let resp = handler
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
@@ -1464,4 +1443,80 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
         }
     );
     drop(io);
+}
+
+#[tokio::test]
+async fn failed_private_guardian_review_flushes_without_requesting_a_checkpoint() {
+    let (mut session, turn, events) = make_session_and_context_with_rx().await;
+    let reviewer = Arc::get_mut(&mut session).expect("unshared session");
+    reviewer
+        .state
+        .get_mut()
+        .session_configuration
+        .trusted_guardian_reviewer = true;
+    let store = attach_in_memory_thread_store(reviewer).await;
+    *turn.terminal_error.lock().await = Some(codex_protocol::protocol::ErrorEvent {
+        message: "review failed".into(),
+        codex_error_info: Some(CodexErrorInfo::InternalServerError),
+        misalignment: None,
+    });
+
+    session.spawn_task(turn, Vec::new(), CompletingTask).await;
+    let event = recv_terminal_event(&events, TerminalEventKind::TurnComplete).await;
+    assert!(matches!(
+        event.msg,
+        EventMsg::TurnComplete(TurnCompleteEvent { error: Some(_), .. })
+    ));
+    let calls = store.calls().await;
+    assert_eq!((calls.flush_thread, calls.persist_thread), (1, 0));
+}
+
+#[tokio::test]
+async fn guardian_completion_flushes_deferred_nfs_metadata_before_shutdown() -> anyhow::Result<()> {
+    let (mut session, turn, events) = make_session_and_context_with_rx().await;
+    let reviewer = Arc::get_mut(&mut session).expect("unshared session");
+    let config = &mut reviewer.state.get_mut().session_configuration;
+    config.trusted_guardian_reviewer = true;
+    config.history_mode = ThreadHistoryMode::Paginated;
+
+    let home = tempdir()?;
+    let store = codex_thread_store::LocalThreadStoreConfig {
+        codex_home: home.path().to_path_buf(),
+        sqlite: codex_state::SqliteConfig::new_for_testing_on_nfs(home.path().abs()),
+        default_model_provider_id: turn.config.model_provider_id.clone(),
+    };
+    let db = codex_state::StateRuntime::init(
+        store.sqlite.clone(),
+        store.default_model_provider_id.clone(),
+    )
+    .await?;
+    reviewer.services.thread_store = Arc::new(LocalThreadStore::new(store, Some(db.clone())));
+    attach_thread_persistence(reviewer).await;
+
+    let mut context = turn.to_turn_context_item();
+    context.model = "review-model".to_string();
+    let thread = session.live_thread().expect("reviewer persistence");
+    thread
+        .append_items(&[RolloutItem::TurnContext(context)])
+        .await?;
+    // Read SQLite directly before another flush or shutdown can apply the pending update.
+    let read_model = async || {
+        db.get_thread(session.thread_id)
+            .await
+            .expect("read SQLite")
+            .expect("reviewer row")
+            .model
+    };
+    assert_eq!(read_model().await, None);
+
+    session.spawn_task(turn, Vec::new(), CompletingTask).await;
+    let event = recv_terminal_event(&events, TerminalEventKind::TurnComplete).await;
+    assert!(matches!(
+        event.msg,
+        EventMsg::TurnComplete(TurnCompleteEvent { error: None, .. })
+    ));
+    assert_eq!(read_model().await.as_deref(), Some("review-model"));
+    thread.shutdown().await?;
+    db.close().await;
+    Ok(())
 }

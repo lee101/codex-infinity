@@ -2,6 +2,8 @@
 //! Keep identity heuristics and probe interpretation private. Callers request capabilities
 //! independently so rendering never starts an input probe or freezes live session settings.
 
+#[cfg(windows)]
+mod ambiguous_width;
 pub(crate) mod images;
 pub(crate) mod keyboard_modes;
 mod resize_reflow_cap;
@@ -22,6 +24,7 @@ use codex_terminal_detection::terminal_info;
 use std::io::IsTerminal;
 
 pub use codex_terminal_detection::StdoutColorLevel;
+pub(crate) use codex_terminal_detection::is_ssh_session;
 pub use codex_terminal_detection::stdout_color_level;
 pub(crate) use codex_terminal_detection::terminal_color_level;
 pub(crate) use codex_terminal_detection::user_agent;
@@ -47,8 +50,73 @@ pub(crate) fn needs_image_paste_worker() -> bool {
     is_wsl_session()
 }
 
-pub(crate) fn is_ssh_session() -> bool {
-    std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some()
+/// A forwarded terminal can be controlling a different desktop from the one running Codex.
+pub(crate) fn can_use_local_desktop() -> bool {
+    #[cfg(target_os = "linux")]
+    if is_wsl_session()
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|v| v.is_empty()))
+    {
+        return false;
+    }
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
+        && std::io::stdin().is_terminal()
+        && direct_stdout()
+        && local_desktop_session()
+}
+
+fn local_desktop_session() -> bool {
+    let terminal = terminal_info();
+    let identified = terminal.name != TerminalName::Unknown;
+    #[cfg(windows)]
+    let identified = identified || {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        // A real console can have no TERM metadata. Pseudoconsoles have a hidden window.
+        // SAFETY: both calls query the current console and transfer no ownership.
+        unsafe { IsWindowVisible(GetConsoleWindow()) != 0 }
+    };
+    // Use this pane's launch environment. A local Rex server may also have
+    // unrelated remote connections, and clients can attach after startup.
+    let remote_rex = std::env::var("REX_SERVER").is_ok_and(|server| {
+        server.contains(':') && !server.starts_with("unix://") && !server.starts_with('/')
+    });
+    identified
+        && terminal.name != TerminalName::Dumb
+        && !remote_rex
+        && direct_file_session(&terminal)
+}
+
+/// Only probe an identified local desktop. A shared terminal can paste from another client.
+pub(crate) fn direct_clipboard_session() -> bool {
+    let terminal = terminal_info();
+    let term = std::env::var("TERM");
+    local_desktop_session()
+        && !screen_active()
+        && !matches!(terminal.name, TerminalName::Rex | TerminalName::WezTerm)
+        && !matches!(term.as_deref(), Ok("xterm-rex" | "wezterm" | "wezterm-mux"))
+        && std::env::var("REMOTE_CONTAINERS").as_deref() != Ok("true")
+        && !has_wezterm_environment()
+        && ["REX_SERVER", "REX_BLOCK"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|value| value.is_empty()))
+}
+
+fn direct_file_session(terminal: &TerminalInfo) -> bool {
+    !terminal.is_vscode_dev_container()
+        && !is_ssh_session()
+        && std::env::var_os("SSH_CLIENT").is_none()
+        && std::env::var_os("MOSH_IP").is_none()
+        && !attachable_session()
+        && !is_tmux_session()
+        && !zellij_session()
+        && is_direct_terminal(terminal, std::env::var("TERM").ok().as_deref())
+}
+
+fn attachable_session() -> bool {
+    std::env::var("HERDR_ENV").is_ok_and(|value| value == "1")
+        || std::env::var_os("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
 }
 
 fn is_tmux_session() -> bool {
@@ -110,6 +178,79 @@ fn direct_terminal_name() -> Option<TerminalName> {
         .then_some(terminal.name)
 }
 
+/// Native Rex resolves files on the pane host. Other Unix links identify
+/// the file's host explicitly, including when forwarded through SSH.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FileLinkHost {
+    Pane,
+    Named(String),
+}
+
+pub(crate) fn terminal_file_link_host() -> Option<FileLinkHost> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    file_link_host()
+}
+
+fn has_wezterm_environment() -> bool {
+    ["WEZTERM_VERSION", "WEZTERM_EXECUTABLE", "WEZTERM_PANE"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
+fn needs_macos_file_link_fallback(terminal: &TerminalInfo) -> bool {
+    // WezTerm's default open-uri handler hands file URLs to /usr/bin/open
+    // without checking what a transcript label points to.
+    if terminal.name == TerminalName::WezTerm {
+        return true;
+    }
+    // A multiplexer can hide the terminal name. An explicitly identified
+    // client (such as Rex) takes precedence over inherited environment markers.
+    if terminal.name == TerminalName::Unknown {
+        return has_wezterm_environment();
+    }
+    // macOS Ghostty 1.4 checks untrusted OSC 8 targets before opening them.
+    // Keep sidebar clicks available if we cannot establish that protection.
+    // https://github.com/ghostty-org/ghostty/security/advisories/GHSA-cw69-wm67-5pv8
+    const SAFE_FILE_OPENER: semver::Version = semver::Version::new(1, 4, 0);
+    terminal.name == TerminalName::Ghostty && !reports_at_least(terminal, SAFE_FILE_OPENER)
+}
+
+fn file_link_host() -> Option<FileLinkHost> {
+    let terminal = terminal_info();
+    // An SSH client may run macOS even when the host runs Linux.
+    if (cfg!(target_os = "macos") || is_ssh_session() || std::env::var_os("SSH_CLIENT").is_some())
+        && needs_macos_file_link_fallback(&terminal)
+    {
+        return None;
+    }
+    let term = std::env::var("TERM").ok();
+    if terminal.name == TerminalName::Dumb
+        || term.as_deref() == Some("dumb")
+        || terminal.is_vscode_dev_container()
+        || std::env::var_os("MOSH_IP").is_some()
+        // A multiplexer or shell can replace VS Code's TERM_PROGRAM.
+        || std::env::var("REMOTE_CONTAINERS").as_deref() == Ok("true")
+        || std::env::var_os("WSL_INTEROP").is_some()
+        || std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || (terminal.name == TerminalName::Rex
+            && std::env::var_os("REX_BLOCK").is_none_or(|block| block.is_empty()))
+    {
+        return None;
+    }
+    // Never turn a local Windows drive into a UNC network share.
+    if (cfg!(windows) || terminal.name == TerminalName::Rex)
+        && !screen_active()
+        && direct_file_session(&terminal)
+    {
+        return Some(FileLinkHost::Pane);
+    }
+    codex_config::os_host_name()
+        .filter(|name| cfg!(unix) && name != "localhost")
+        .map(FileLinkHost::Named)
+}
+
 /// Only a local foreground terminal can associate a resume report with this PID.
 pub(crate) fn can_report_program_resume() -> bool {
     std::io::stdin().is_terminal()
@@ -126,22 +267,66 @@ fn is_direct_local_terminal(terminal: &TerminalInfo, term: Option<&str>, ssh: bo
 }
 
 #[cfg(unix)]
-pub(crate) fn supports_live_palette() -> bool {
-    direct_stdout()
-        && live_palette_supported(
-            &terminal_info(),
-            std::env::var("TERM").ok().as_deref(),
-            is_ssh_session(),
-        )
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LivePalette {
+    Notifications,
+    FocusOnly,
 }
 
 #[cfg(unix)]
-fn live_palette_supported(terminal: &TerminalInfo, term: Option<&str>, ssh: bool) -> bool {
-    is_direct_local_terminal(terminal, term, ssh)
-        && matches!(
-            terminal.name,
-            TerminalName::Kitty | TerminalName::Ghostty | TerminalName::Rex
-        )
+pub(crate) fn live_palette() -> Option<LivePalette> {
+    if !direct_stdout() {
+        return None;
+    }
+    live_palette_for(
+        &terminal_info(),
+        std::env::var("TERM").ok().as_deref(),
+        is_ssh_session(),
+    )
+}
+
+#[cfg(unix)]
+fn live_palette_for(terminal: &TerminalInfo, term: Option<&str>, ssh: bool) -> Option<LivePalette> {
+    if !is_direct_local_terminal(terminal, term, ssh) {
+        return None;
+    }
+    match terminal.name {
+        TerminalName::Kitty | TerminalName::Ghostty | TerminalName::Rex | TerminalName::Iterm2 => {
+            Some(LivePalette::Notifications)
+        }
+        _ if is_herdr_pane(terminal) => Some(LivePalette::Notifications),
+        // Orca reports focus and OSC 10/11 colors, but mode 2031 is unrecognized.
+        TerminalName::Orca => Some(LivePalette::FocusOnly),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn is_herdr_pane(terminal: &TerminalInfo) -> bool {
+    terminal.term_program.as_deref() == Some("herdr")
+}
+
+/// Measure the console only for a local terminal that shares its width policy with ConPTY.
+/// Probe once before entering the alternate screen. Creating even an inactive console buffer
+/// while it is active can leave Windows Terminal displaying the alternate screen after exit.
+pub(crate) fn ambiguous_width() -> crate::width::AmbiguousWidth {
+    #[cfg(windows)]
+    if !is_ssh_session() {
+        return measured_ambiguous_width(direct_terminal_name(), ambiguous_width::cursor_advance);
+    }
+    crate::width::AmbiguousWidth::Narrow
+}
+
+#[cfg(any(windows, test))]
+fn measured_ambiguous_width(
+    terminal: Option<TerminalName>,
+    measure: impl FnOnce() -> Option<i16>,
+) -> crate::width::AmbiguousWidth {
+    if terminal == Some(TerminalName::WindowsTerminal) && measure() == Some(3) {
+        crate::width::AmbiguousWidth::Wide
+    } else {
+        crate::width::AmbiguousWidth::Narrow
+    }
 }
 
 /// A terminal's explicit bidi mode overrides assumptions about its renderer.
@@ -167,7 +352,7 @@ pub(crate) fn should_probe_inline_screen() -> bool {
 #[cfg(unix)]
 pub(crate) fn should_probe_kitty_graphics() -> bool {
     let info = terminal_info();
-    info.multiplexer.is_none() && info.term_program.as_deref() == Some("herdr")
+    info.multiplexer.is_none() && is_herdr_pane(&info)
 }
 
 pub(crate) fn needs_session_polling(info: &TerminalInfo) -> bool {
@@ -241,10 +426,7 @@ impl ClipboardCapabilities {
                 }
             } else if tmux {
                 ClipboardCopyMode::ClientBuffer
-            } else if ssh
-                || std::env::var("HERDR_ENV").is_ok_and(|value| value == "1")
-                || std::env::var_os("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
-            {
+            } else if ssh || attachable_session() {
                 // An hc viewer can attach after local startup, so forward copies from the start.
                 ClipboardCopyMode::Osc52
             } else {
@@ -279,21 +461,20 @@ pub(crate) fn forwards_copy_shortcut() -> bool {
     forwards_copy_shortcut_for(&terminal_info())
 }
 
+fn reports_at_least(terminal: &TerminalInfo, minimum: semver::Version) -> bool {
+    terminal
+        .version
+        .as_deref()
+        .and_then(|version| semver::Version::parse(version).ok())
+        .is_some_and(|version| version >= minimum)
+}
+
 pub(crate) fn forwards_copy_shortcut_for(terminal: &TerminalInfo) -> bool {
     terminal.multiplexer.is_none()
         && match terminal.name {
             // Since 1.2, both Ghostty's Cmd-C and Ctrl-Shift-C bindings are
             // "performable": they forward the key if Ghostty has no selection.
-            TerminalName::Ghostty => terminal
-                .version
-                .as_deref()
-                .and_then(|version| semver::Version::parse(version).ok())
-                .is_some_and(|version| {
-                    version
-                        >= semver::Version::new(
-                            /*major*/ 1, /*minor*/ 2, /*patch*/ 0,
-                        )
-                }),
+            TerminalName::Ghostty => reports_at_least(terminal, semver::Version::new(1, 2, 0)),
             // Kitty's Cmd-C uses copy_or_noop. Its Ctrl-Shift-C consumes the key.
             TerminalName::Kitty => cfg!(target_os = "macos"),
             // Windows Terminal's Copy action forwards its key when unselected,

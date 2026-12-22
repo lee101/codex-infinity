@@ -80,11 +80,12 @@ impl ToolExecutor<ToolInvocation> for SleepHandler {
         Box::pin(async move {
             let ToolInvocation {
                 session,
-                turn,
+                step_context,
                 call_id,
                 payload,
                 ..
             } = invocation;
+            let turn = step_context.turn.clone();
             let ToolPayload::Function { arguments } = payload else {
                 return Err(FunctionCallError::RespondToModel(format!(
                     "{TOOL_NAME} handler received unsupported payload"
@@ -103,13 +104,8 @@ impl ToolExecutor<ToolInvocation> for SleepHandler {
                 duration_ms: args.duration_ms,
             }));
             session.emit_turn_item_started(turn.as_ref(), &item).await;
-            let turn_state = session
-                .input_queue
-                .turn_state_for_sub_id(&session.active_turn, &turn.sub_id)
-                .await;
             let (mut activity_rx, pending_activity) = session
-                .input_queue
-                .subscribe_activity(turn_state.as_deref())
+                .subscribe_input_activity(|current| current.same_execution(&turn))
                 .await;
             let sleep_result = if pending_activity.is_some() {
                 Ok(true)

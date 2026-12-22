@@ -6,7 +6,13 @@
 //! together with the replay behavior that consumes them.
 
 use super::*;
+use crate::backend_id::BackendId;
+use codex_app_server_protocol::McpToolCallProgressNotification;
+use codex_app_server_protocol::McpToolCallStatus;
+use codex_app_server_protocol::ThreadSettings;
+use codex_utils_path_uri::PathUri;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone)]
@@ -26,6 +32,19 @@ pub(super) enum ThreadBufferedEvent {
     HistoryEntryResponse(HistoryLookupResponse),
     FeedbackSubmission(FeedbackThreadEvent),
     InterruptFailure(Arc<ThreadInterruptFailure>),
+}
+
+impl ThreadBufferedEvent {
+    pub(super) fn turn(&self) -> Option<&Turn> {
+        let Self::Notification(notification) = self else {
+            return None;
+        };
+        match notification.as_ref() {
+            ServerNotification::TurnStarted(n) => Some(&n.turn),
+            ServerNotification::TurnCompleted(n) => Some(&n.turn),
+            _ => None,
+        }
+    }
 }
 
 /// A snapshot can display this warning before the app loop receives its live copy.
@@ -121,21 +140,30 @@ pub(super) enum ThreadEventAttachment {
 #[derive(Debug)]
 pub(super) struct ThreadEventStore {
     pub(super) session: Option<ThreadSessionState>,
+    pub(super) cloud_reads: super::cloud_task_reads::CloudTaskReads,
     pub(super) turns: Vec<Turn>,
     pub(super) buffer: VecDeque<ThreadBufferedEvent>,
     pub(super) attachment_prefix: Option<usize>,
     pub(super) pending_interactive_replay: PendingInteractiveReplayState,
     pub(super) active_turn_id: Option<String>,
+    // One replaceable status per open item, outside the bounded event log so
+    // polls cannot evict the lifecycle events that put the row on screen.
+    mcp_progress: BTreeMap<String, Option<McpToolCallProgressNotification>>,
     // A continuous attachment still owes this turn's saved reply after navigation.
     pub(super) parked_cloud_probe: Option<String>,
     pub(super) pending_cloud_turn: Option<tokio::sync::oneshot::Receiver<String>>,
     // Replay still needs the current turn's start after it falls out of the event buffer.
     pub(super) evicted_active_turn: Option<Box<Turn>>,
+    /// Ignore delayed starts and deltas for superseded replies, but accept real completions.
+    pub(super) discarded_fragments: HashMap<String, String>,
+    /// This snapshot was read after opening the live stream.
+    pub(super) preloaded: bool,
     pub(super) buffer_truncated: bool,
     // Retain the active item even if its start falls out of the bounded replay buffer.
     pub(super) active_reasoning_item: Option<codex_app_server_protocol::ItemStartedNotification>,
     // Lifecycle identity must survive bounded replay-buffer eviction.
     pub(super) latest_turn_id: Option<String>,
+    feedback_turn_stale: bool,
     pub(super) pending_interrupt_turn_id: Option<String>,
     pub(super) input_state: Option<ThreadInputState>,
     pub(super) capacity: usize,
@@ -179,17 +207,22 @@ impl ThreadEventStore {
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             session: None,
+            cloud_reads: Default::default(),
             turns: Vec::new(),
             buffer: VecDeque::new(),
             attachment_prefix: None,
             pending_interactive_replay: PendingInteractiveReplayState::default(),
             active_turn_id: None,
+            mcp_progress: BTreeMap::new(),
             parked_cloud_probe: None,
             pending_cloud_turn: None,
             evicted_active_turn: None,
+            discarded_fragments: HashMap::new(),
+            preloaded: false,
             buffer_truncated: false,
             active_reasoning_item: None,
             latest_turn_id: None,
+            feedback_turn_stale: false,
             pending_interrupt_turn_id: None,
             input_state: None,
             capacity,
@@ -210,6 +243,52 @@ impl ThreadEventStore {
         store.session = Some(session);
         store.set_turns(turns);
         store
+    }
+
+    pub(super) fn replays_discarded_fragment(&self, event: &ServerNotification) -> bool {
+        let stale = |id: &str, turn| self.discarded_fragments.get(id) == Some(turn);
+        match event {
+            ServerNotification::AgentMessageDelta(n) => stale(&n.item_id, &n.turn_id),
+            ServerNotification::ItemStarted(n) => stale(n.item.id(), &n.turn_id),
+            _ => false,
+        }
+    }
+
+    /// Ignore overlapping lifecycle events and don't reopen questions from completed turns.
+    pub(super) fn repeats_cloud_history(&self, notification: &mut ServerNotification) -> bool {
+        let saved = |id: &str| self.turns.iter().rev().find(|turn| turn.id == id);
+        // Rollout can truncate results. Only a terminal item for the same call
+        // supersedes both the queued start and the live completion.
+        let settled_mcp = |turn: &Turn, item_id: &str| {
+            turn.item_payloads().any(|item| {
+                matches!(item, ThreadItemPayload::McpToolCall { id, status, .. }
+                    if id == item_id && *status != McpToolCallStatus::InProgress)
+            })
+        };
+        match notification {
+            ServerNotification::TurnStarted(n) => saved(&n.turn.id).is_some(),
+            ServerNotification::TurnCompleted(n) => saved(&n.turn.id).is_some_and(|turn| {
+                turn.status != TurnStatus::InProgress && turn.status == n.turn.status
+            }),
+            ServerNotification::ItemStarted(n)
+                if matches!(n.item.payload, ThreadItemPayload::McpToolCall { .. }) =>
+            {
+                saved(&n.turn_id).is_some_and(|turn| settled_mcp(turn, n.item.id()))
+            }
+            ServerNotification::ItemCompleted(n) => saved(&n.turn_id).is_some_and(|turn| {
+                if let ThreadItemPayload::AgentMessage { questions, .. } = &mut n.item.payload
+                    && turn.status != TurnStatus::InProgress
+                {
+                    *questions = None;
+                }
+                if matches!(n.item.payload, ThreadItemPayload::McpToolCall { .. }) {
+                    return settled_mcp(turn, n.item.id());
+                }
+                matches!(n.item.payload, ThreadItemPayload::UserMessage { .. })
+                    && turn.items.iter().any(|item| item.id() == n.item.id())
+            }),
+            _ => false,
+        }
     }
 
     pub(super) fn set_session(&mut self, session: ThreadSessionState, turns: Vec<Turn>) {
@@ -239,6 +318,9 @@ impl ThreadEventStore {
             let latest = tail.iter().rposition(is_status);
             for (index, event) in tail.into_iter().enumerate() {
                 if Some(index) == latest || !is_status(&event) {
+                    if let ThreadBufferedEvent::Notification(n) = &event {
+                        self.cloud_reads.observe(n);
+                    }
                     self.push_buffered_event(event);
                 }
             }
@@ -246,6 +328,17 @@ impl ThreadEventStore {
     }
 
     pub(super) fn set_turns(&mut self, turns: Vec<Turn>) {
+        // A truncated attachment may have lost a revert newer than this snapshot.
+        if self.attachment_prefix.is_some() && self.buffer_truncated {
+            self.cloud_reads = Default::default();
+        } else {
+            self.cloud_reads.refresh(&turns);
+        }
+        self.discarded_fragments.retain(|id, owner| {
+            turns
+                .iter()
+                .any(|turn| &turn.id == owner && !turn.items.iter().any(|row| row.id() == id))
+        });
         self.parked_cloud_probe = None;
         self.evicted_active_turn = None;
         if self.active_reasoning_item.as_ref().is_some_and(|started| {
@@ -258,16 +351,74 @@ impl ThreadEventStore {
         }
         self.recap_progress
             .merge(recap::RecapProgress::from_turns(&turns));
-        self.active_turn_id = turns
+        let active = turns
             .iter()
             .rev()
-            .find(|turn| matches!(turn.status, TurnStatus::InProgress))
-            .map(|turn| turn.id.clone());
+            .find(|turn| matches!(turn.status, TurnStatus::InProgress));
+        let mut open_calls = BTreeMap::new();
+        if let Some(turn) = active {
+            for item in turn.item_payloads() {
+                if let ThreadItemPayload::McpToolCall {
+                    id,
+                    status: codex_app_server_protocol::McpToolCallStatus::InProgress,
+                    ..
+                } = item
+                {
+                    open_calls.insert(id.as_str(), turn.id.as_str());
+                }
+            }
+        }
+        // The subscription can start or finish a call while the snapshot is in flight.
+        // Apply that same replay tail before discarding progress absent from the snapshot.
+        if let Some(prefix) = self.attachment_prefix {
+            for event in self.buffer.iter().skip(prefix) {
+                let ThreadBufferedEvent::Notification(notification) = event else {
+                    continue;
+                };
+                match notification.as_ref() {
+                    ServerNotification::ItemStarted(n)
+                        if matches!(n.item.payload, ThreadItemPayload::McpToolCall { .. }) =>
+                    {
+                        open_calls.insert(n.item.id(), n.turn_id.as_str());
+                    }
+                    ServerNotification::ItemCompleted(n) => {
+                        open_calls.remove(n.item.id());
+                    }
+                    ServerNotification::TurnStarted(n) => {
+                        open_calls.retain(|_, turn| *turn == n.turn.id);
+                    }
+                    ServerNotification::TurnCompleted(n) => {
+                        open_calls.retain(|_, turn| *turn != n.turn.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut previous = std::mem::take(&mut self.mcp_progress);
+        for (id, turn_id) in open_calls {
+            let progress = previous
+                .remove(id)
+                .flatten()
+                .filter(|p| p.turn_id == turn_id);
+            self.mcp_progress.insert(id.to_owned(), progress);
+        }
+        self.active_turn_id = active.map(|turn| turn.id.clone());
+        self.feedback_turn_stale = false;
         self.latest_turn_id = turns.last().map(|turn| turn.id.clone());
         self.turns = turns;
     }
 
+    pub(super) fn feedback_turn_id(&self, live: Option<&str>) -> Option<&str> {
+        let latest = self.latest_turn_id.as_deref()?;
+        // An idle resumed chat may have only a snapshot.
+        let displayed = live.or_else(|| self.turns.last().map(|turn| turn.id.as_str()));
+        (!self.feedback_turn_stale && displayed == Some(latest)).then_some(latest)
+    }
+
     pub(super) fn set_active_turn_id(&mut self, turn_id: String) {
+        if self.active_turn_id() != Some(turn_id.as_str()) {
+            self.mcp_progress.clear();
+        }
         self.pending_cloud_turn = None;
         self.latest_turn_id = Some(turn_id.clone());
         self.active_turn_id = Some(turn_id);
@@ -310,6 +461,7 @@ impl ThreadEventStore {
     }
 
     fn push_notification_inner(&mut self, notification: Cow<'_, ServerNotification>) {
+        self.cloud_reads.observe(&notification);
         let user_item = match notification.as_ref() {
             ServerNotification::ItemStarted(n) => Some((&n.turn_id, &n.item.payload)),
             ServerNotification::ItemCompleted(n) => Some((&n.turn_id, &n.item.payload)),
@@ -325,7 +477,48 @@ impl ThreadEventStore {
         self.pending_interactive_replay
             .note_server_notification(notification.as_ref());
         match notification.as_ref() {
+            // A revert does not tell subscribers which turns remain.
+            ServerNotification::ThreadReverted(_) => self.feedback_turn_stale = true,
+            // Inline review can appear before the delegate emits TurnStarted.
+            ServerNotification::ItemStarted(n)
+                if matches!(n.item.payload, ThreadItemPayload::EnteredReviewMode { .. })
+                    && self.latest_turn_id.as_ref() != Some(&n.turn_id) =>
+            {
+                self.feedback_turn_stale = true;
+            }
+            ServerNotification::ItemStarted(started)
+                if (self.attachment_prefix.is_some()
+                    || self.active_turn_id() == Some(started.turn_id.as_str()))
+                    && matches!(started.item.payload, ThreadItemPayload::McpToolCall { .. }) =>
+            {
+                self.mcp_progress
+                    .entry(started.item.id().to_owned())
+                    .or_default();
+            }
+            ServerNotification::McpToolCallProgress(progress) => {
+                if self.attachment_prefix.is_some() {
+                    // The matching start may be in the snapshot we have yet to install.
+                    self.mcp_progress
+                        .insert(progress.item_id.clone(), Some(progress.clone()));
+                } else if self.active_turn_id() == Some(progress.turn_id.as_str())
+                    && let Some(latest) = self.mcp_progress.get_mut(&progress.item_id)
+                {
+                    *latest = Some(progress.clone());
+                }
+                return;
+            }
+            ServerNotification::ItemCompleted(completed)
+                if (self.attachment_prefix.is_some()
+                    || self.active_turn_id() == Some(completed.turn_id.as_str()))
+                    && matches!(
+                        completed.item.payload,
+                        ThreadItemPayload::McpToolCall { .. }
+                    ) =>
+            {
+                self.mcp_progress.remove(completed.item.id());
+            }
             ServerNotification::TurnStarted(turn) => {
+                self.feedback_turn_stale = false;
                 self.set_active_turn_id(turn.turn.id.clone());
                 if self
                     .active_reasoning_item
@@ -336,6 +529,26 @@ impl ThreadEventStore {
                 }
             }
             ServerNotification::TurnCompleted(turn) => {
+                if self.preloaded && turn.turn.status != TurnStatus::InProgress {
+                    let retire_questions = |item: &mut ThreadItemPayload| {
+                        if let ThreadItemPayload::AgentMessage { questions, .. } = item {
+                            *questions = None;
+                        }
+                    };
+                    if let Some(saved) = self.turns.iter_mut().find(|t| t.id == turn.turn.id) {
+                        for item in &mut saved.items {
+                            retire_questions(&mut item.payload);
+                        }
+                    }
+                    for event in &mut self.buffer {
+                        if let ThreadBufferedEvent::Notification(n) = event
+                            && let ServerNotification::ItemCompleted(n) = n.as_mut()
+                            && n.turn_id == turn.turn.id
+                        {
+                            retire_questions(&mut n.item.payload);
+                        }
+                    }
+                }
                 if self
                     .active_reasoning_item
                     .as_ref()
@@ -406,7 +619,6 @@ impl ThreadEventStore {
                 | ServerNotification::TurnDiffUpdated(_)
                 | ServerNotification::FileChangePatchUpdated(_)
                 | ServerNotification::ServerRequestResolved(_)
-                | ServerNotification::McpToolCallProgress(_)
                 | ServerNotification::ThreadAttachmentUpdated(_)
                 | ServerNotification::ThreadRealtimeItemAdded(_)
                 | ServerNotification::ThreadRealtimeOutputAudioDelta(_)
@@ -538,6 +750,11 @@ impl ThreadEventStore {
                     | ThreadBufferedEvent::FeedbackSubmission(_) => true,
                 })
                 .cloned()
+                .chain(self.mcp_progress.values().flatten().map(|progress| {
+                    ThreadBufferedEvent::Notification(Box::new(
+                        ServerNotification::McpToolCallProgress(progress.clone()),
+                    ))
+                }))
                 .collect(),
             active_reasoning_item: self.active_reasoning_item.clone(),
             input_state: self.input_state.clone(),
@@ -564,6 +781,14 @@ impl ThreadEventStore {
             .chain(self.delegated_turns.iter().cloned())
             .collect::<std::collections::HashSet<_>>();
         for turn in &mut snapshot.turns {
+            // Keep the failure in the store for the page that owns its notice.
+            if self.preloaded
+                && turn.status == TurnStatus::Failed
+                && turn.items_view == codex_app_server_protocol::TurnItemsView::NotLoaded
+                && turn.items.is_empty()
+            {
+                turn.error = None;
+            }
             hide_private_items_after_voice_handoff(&mut turn.items, delegated.contains(&turn.id));
         }
         let buffered_markers = snapshot
@@ -704,6 +929,7 @@ impl ThreadEventStore {
     }
 
     pub(super) fn clear_active_turn_id(&mut self) {
+        self.mcp_progress.clear();
         self.active_turn_id = None;
         self.evicted_active_turn = None;
     }
@@ -758,12 +984,14 @@ fn file_change_item_changes(
 #[derive(Debug)]
 pub(super) struct ThreadEventChannel {
     /// Set on backend handoff so a retained channel is detached through its owning session.
-    pub(super) backend_id: Option<crate::backend_id::BackendId>,
+    pub(super) backend_id: Option<BackendId>,
     /// Pending work for the foreground app loop, independent of bounded replay.
     pub(super) pending_events: VecDeque<ThreadBufferedEvent>,
     pub(super) store: Arc<Mutex<ThreadEventStore>>,
     /// Live Attach restored delivery without reading the history from the gap.
     pub(super) history_may_be_incomplete: bool,
+    /// Live settings can reconfirm the workspace without recovering skipped history.
+    pub(super) local_workspace_after_gap: Option<PathUri>,
     pub(super) recovered_cloud_history: bool,
     /// A probe or replacement stream observed this turn end, but its items have not been reconciled yet.
     pub(super) confirmed_cloud_turn: Option<String>,
@@ -782,10 +1010,31 @@ impl ThreadEventChannel {
             store,
             backend_id: None,
             history_may_be_incomplete: false,
+            local_workspace_after_gap: None,
             recovered_cloud_history: false,
             confirmed_cloud_turn: None,
             attachment: ThreadEventAttachment::Live,
             archived: false,
+        }
+    }
+
+    pub(super) fn mark_history_gap(&mut self) {
+        self.history_may_be_incomplete = true;
+        self.local_workspace_after_gap = None;
+    }
+
+    pub(super) fn observe_live_workspace(&mut self, owner: BackendId, settings: &ThreadSettings) {
+        if !self.history_may_be_incomplete || self.backend_id.is_some_and(|id| id != owner) {
+            return;
+        }
+        if let Some(environments) = &settings.environments {
+            self.local_workspace_after_gap =
+                crate::session_state::default_environment_cwd(environments)
+                    .filter(|env| env.is_server_local)
+                    .and_then(|env| env.path.to_inferred_path_uri());
+        }
+        if self.local_workspace_after_gap != settings.cwd.to_inferred_path_uri() {
+            self.local_workspace_after_gap = None;
         }
     }
 
@@ -840,7 +1089,6 @@ mod tests {
     use codex_app_server_protocol::HookStartedNotification;
     use codex_app_server_protocol::ItemCompletedNotification;
     use codex_app_server_protocol::ItemStartedNotification;
-    use codex_app_server_protocol::McpToolCallProgressNotification;
     use codex_app_server_protocol::ReasoningSummaryTextDeltaNotification;
     use codex_app_server_protocol::RequestId as AppServerRequestId;
     use codex_app_server_protocol::ThreadAttachmentOperation;
@@ -1068,6 +1316,29 @@ mod tests {
     }
 
     #[test]
+    fn revert_invalidates_feedback_until_a_fresh_turn_or_snapshot() {
+        let thread_id = ThreadId::new();
+        let mut store = ThreadEventStore::new(/*capacity*/ 8);
+        store.set_turns(vec![test_turn("b", TurnStatus::Completed, vec![])]);
+        let revert = ServerNotification::ThreadReverted(
+            codex_app_server_protocol::ThreadRevertedNotification {
+                thread_id: thread_id.to_string(),
+            },
+        );
+        store.push_notification_ref(&revert);
+        assert_eq!(store.feedback_turn_id(Some("b")), None);
+        assert_eq!(store.feedback_turn_id(/*live*/ None), None);
+
+        store.push_notification(turn_started_notification(thread_id, "c"));
+        assert_eq!(store.feedback_turn_id(Some("b")), None);
+        assert_eq!(store.feedback_turn_id(Some("c")), Some("c"));
+
+        store.push_notification(revert);
+        store.set_turns(vec![test_turn("a", TurnStatus::Completed, vec![])]);
+        assert_eq!(store.feedback_turn_id(/*live*/ None), Some("a"));
+    }
+
+    #[test]
     fn thread_event_store_restores_active_turn_from_snapshot_turns() {
         let thread_id = ThreadId::new();
         let session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
@@ -1126,6 +1397,92 @@ mod tests {
         store.clear_active_turn_id();
 
         assert_eq!(store.active_turn_id(), None);
+    }
+
+    #[test]
+    fn mcp_tool_call_progress_replays_only_the_last_live_update_after_a_thread_switch() {
+        let thread = ThreadId::new();
+        let mut store = ThreadEventStore::new(/*capacity*/ 4);
+        let item = |status: &str, result: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+                "type": "mcpToolCall", "id": "query", "server": "warehouse", "tool": "query",
+                "status": status, "arguments": {},
+                "result": result.map(|text| serde_json::json!({"content": [{"type": "text", "text": text}]}))
+            }))
+            .expect("MCP query")
+        };
+        let progress = |message: &str| {
+            ServerNotification::McpToolCallProgress(McpToolCallProgressNotification {
+                thread_id: thread.to_string(),
+                turn_id: "turn".into(),
+                item_id: "query".into(),
+                message: message.into(),
+            })
+        };
+        let messages = |store: &ThreadEventStore| {
+            store
+                .snapshot()
+                .events
+                .into_iter()
+                .filter_map(|event| match event {
+                    ThreadBufferedEvent::Notification(notification) => match *notification {
+                        ServerNotification::McpToolCallProgress(p) => Some(p.message),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        store.push_notification(turn_started_notification(thread, "turn"));
+        store.attachment_prefix = Some(store.buffer.len());
+        let mut start = ServerNotification::ItemStarted(ItemStartedNotification::new(
+            thread.to_string(),
+            "turn".into(),
+            item("inProgress", /*result*/ None),
+            /*started_at_ms*/ 1,
+        ));
+        store.push_notification(start.clone());
+        for status in ["Queued", "Scanning", "Aggregating", "Finishing"] {
+            store.push_notification(progress(status));
+        }
+        assert_eq!(messages(&store), ["Finishing"]);
+        assert!(!store.buffer_truncated);
+        // A snapshot taken before ItemStarted must keep both the buffered start
+        // and its latest status. Future updates must still reach this row.
+        store.set_turns(vec![test_turn("turn", TurnStatus::InProgress, vec![])]);
+        store.rebase_buffer_after_session_refresh();
+        assert_eq!(messages(&store), ["Finishing"]);
+        store.push_notification(progress("Saving"));
+        assert_eq!(messages(&store), ["Saving"]);
+        store.set_turns(vec![test_turn(
+            "turn",
+            TurnStatus::InProgress,
+            vec![item("inProgress", /*result*/ None)],
+        )]);
+        store.rebase_buffer_after_session_refresh();
+        assert_eq!(messages(&store), ["Saving"]);
+        store.attachment_prefix = Some(store.buffer.len());
+        let mut completion = ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            thread.to_string(),
+            "turn".into(),
+            item("completed", Some("full result")),
+            Some(1),
+            /*completed_at_ms*/ 2,
+        ));
+        assert!(!store.repeats_cloud_history(&mut start));
+        assert!(!store.repeats_cloud_history(&mut completion));
+        store.push_notification(completion.clone());
+        store.set_turns(store.turns.clone());
+        store.rebase_buffer_after_session_refresh();
+        store.push_notification(progress("Too late"));
+        assert!(messages(&store).is_empty());
+        store.set_turns(vec![test_turn(
+            "turn",
+            TurnStatus::Completed,
+            vec![item("completed", Some("truncated"))],
+        )]);
+        assert!(store.repeats_cloud_history(&mut start));
+        assert!(store.repeats_cloud_history(&mut completion));
     }
 
     #[test]
@@ -1213,6 +1570,24 @@ mod tests {
     }
 
     #[test]
+    fn preloaded_failure_waits_for_its_history_page() {
+        use codex_app_server_protocol::TurnItemsView;
+
+        let mut store = ThreadEventStore::new(/*capacity*/ 8);
+        let mut failure = test_turn("failed", TurnStatus::Failed, vec![]);
+        failure.error =
+            Some(serde_json::from_value(serde_json::json!({"message":"failure"})).unwrap());
+        failure.items_view = TurnItemsView::NotLoaded;
+        store.set_turns(vec![failure.clone()]);
+        assert_eq!(store.snapshot().turns, [failure.clone()]);
+        store.preloaded = true;
+        assert!(store.snapshot().turns[0].error.is_none());
+        store.turns[0].items_view = TurnItemsView::Summary;
+        failure.items_view = TurnItemsView::Summary;
+        assert_eq!(store.snapshot().turns, [failure]);
+    }
+
+    #[test]
     fn refresh_retains_live_questions_without_replaying_their_text() {
         let mut expected = serde_json::json!({
             "method": "item/completed", "params": {
@@ -1227,14 +1602,27 @@ mod tests {
             }
         });
         let mut store = ThreadEventStore::new(/*capacity*/ 8);
+        let item = serde_json::from_value(expected["params"]["item"].clone()).unwrap();
+        store.set_turns(vec![test_turn("turn", TurnStatus::InProgress, vec![item])]);
         store.push_notification(serde_json::from_value(expected.clone()).unwrap());
         store.rebase_buffer_after_session_refresh();
         expected["params"]["item"]["text"] = serde_json::json!("");
         expected["params"]["item"]["moderation"] = serde_json::Value::Null;
+        expected["params"]["item"]["fileEnvironment"] = serde_json::Value::Null;
         let ThreadBufferedEvent::Notification(actual) = &store.snapshot().events[0] else {
             panic!("missing live question");
         };
         assert_eq!(serde_json::to_value(actual).unwrap(), expected);
+        store.preloaded = true;
+        let done = turn_completed_notification(ThreadId::new(), "turn", TurnStatus::Completed);
+        store.push_notification(done);
+        let ThreadBufferedEvent::Notification(actual) = &store.snapshot().events[0] else {
+            panic!("missing completed item");
+        };
+        assert!(serde_json::to_value(actual).unwrap()["params"]["item"]["questions"].is_null());
+        let saved = serde_json::to_value(&store.turns[0].items[0]).unwrap();
+        assert!(saved["questions"].is_null());
+        assert_eq!(saved["text"], "already in the snapshot");
     }
 
     #[test]

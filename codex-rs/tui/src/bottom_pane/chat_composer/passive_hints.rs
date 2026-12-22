@@ -74,6 +74,7 @@ impl Label {
 #[derive(Default)]
 pub(super) struct Hints {
     labels: Vec<Label>,
+    has_persistent_timer: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -203,6 +204,14 @@ impl Hints {
         }
         let two = area.height > 1;
         let rows = self.fit(usize::from(area.width), two);
+        // Page Down returns here. Keep separators on the timer row one cell
+        // wide so the next tick updates the same columns as the full paint.
+        let timer_row = (self.has_persistent_timer
+            && self
+                .labels
+                .iter()
+                .any(|label| label.kind == Goal && label.selected.is_some()))
+        .then_some(Goal.row(two));
         self.labels.sort_by_key(|label| label.kind);
         let mut cursors = rows.map(|row| [area.x, area.right() - row.right as u16]);
         let mut warning = None;
@@ -229,7 +238,12 @@ impl Hints {
                 area.right()
             };
             if *x < end {
-                buf.set_string(*x, y, " · ", secondary_text_style());
+                let separator = if timer_row == Some(row) {
+                    " | "
+                } else {
+                    " · "
+                };
+                buf.set_string(*x, y, separator, secondary_text_style());
                 *x += 3;
             }
         }
@@ -252,7 +266,9 @@ pub(super) fn hint_area(area: Rect) -> Rect {
 impl ChatComposer {
     pub(super) fn passive_hints(&self, options: ComposerRenderOptions<'_>) -> Option<Hints> {
         let mut hints = Hints::default();
-        if self.image_paste_is_current() && !options.footer.is_some_and(|f| f.is_interactive) {
+        if self.image_paste_is_current()
+            && !options.footer.is_some_and(TranscriptFooter::is_interactive)
+        {
             let reminder = self
                 .footer
                 .image_submit_blocked
@@ -287,6 +303,7 @@ impl ChatComposer {
                 .flatten(),
             );
         } else {
+            hints.has_persistent_timer = self.footer.has_persistent_timer();
             hints.add(
                 Goal,
                 goal_status_indicator_line(self.footer.goal_status_indicator.as_ref()),
@@ -312,7 +329,7 @@ impl ChatComposer {
                 ],
             );
         }
-        if let Some(label) = &self.footer.side_conversation_context_label {
+        if let Some(label) = self.visible_side_conversation_context_label() {
             let kind = if self.side_conversation_active {
                 Side
             } else {
@@ -337,19 +354,12 @@ impl ChatComposer {
         }
         if can_navigate && !self.is_in_paste_burst() {
             let empty = mode == FooterMode::ComposerEmpty;
-            if empty && self.agents_navigation_available() {
-                hints.add(
-                    Agents,
-                    [shortcut(
-                        key_hint::plain(KeyCode::Left).into(),
-                        " for agents",
-                    )],
-                );
+            if empty && let Some(key) = self.agents_navigation_hint() {
+                hints.add(Agents, [shortcut(key.into(), " for agents")]);
             }
             let escape = KeyEvent::from(KeyCode::Esc);
             if let Some(key) = options.stream_interrupt_key
-                && !(matches!(key, key_hint::ShortcutHint::Single(binding) if binding.parts().0 == KeyCode::Esc)
-                    && self.is_agent_command())
+                && self.can_show_interrupt_hint(key)
             {
                 let label = if key.is_press(escape) && self.should_handle_vim_insert_escape(escape)
                 {

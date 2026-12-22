@@ -147,6 +147,7 @@ mod request_processors;
 mod request_serialization;
 mod server_request_error;
 mod skills_watcher;
+mod startup_error;
 mod startup_warnings;
 mod thread_image_references;
 mod thread_sample;
@@ -158,6 +159,8 @@ mod turn_cost_worker;
 mod turn_metadata;
 mod user_verification;
 mod user_verification_response;
+mod voice_backend;
+pub use voice_backend::cli_voice_gateway;
 
 pub use crate::code_mode_host::AppServerCodeModeHostArgs;
 pub use crate::code_mode_host::CodeModeHostTransport;
@@ -485,6 +488,8 @@ pub enum PluginStartupTasks {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppServerRuntimeOptions {
+    pub log_dir_requested: bool,
+    pub legacy_option_warnings: Vec<String>,
     /// Optional host-owned frozen cloud skill catalog and resources, loaded once at startup.
     pub cloud_skills_snapshot: Option<std::path::PathBuf>,
     pub code_mode_host_transport: CodeModeHostTransport,
@@ -498,6 +503,8 @@ pub struct AppServerRuntimeOptions {
 impl Default for AppServerRuntimeOptions {
     fn default() -> Self {
         Self {
+            log_dir_requested: false,
+            legacy_option_warnings: Vec::new(),
             cloud_skills_snapshot: None,
             code_mode_host_transport: CodeModeHostTransport::Local,
             plugin_startup_tasks: PluginStartupTasks::Start,
@@ -573,7 +580,7 @@ pub async fn run_main_with_transport_options(
         arg0_paths.clone(),
         Arc::new(NoopThreadConfigLoader),
     )
-    .with_mcp_launch_cwds(runtime_options.plugin_mcp_launch.into_cwds()?);
+    .with_mcp_launch_settings(runtime_options.plugin_mcp_launch.into_settings()?);
     let startup = config_manager
         .load_managed_startup_config(startup_cwd.clone(), /*previous*/ None)
         .await?;
@@ -695,12 +702,7 @@ pub async fn run_main_with_transport_options(
     };
     let state_db = state_db_init.state_db;
     if let Some(recovery_notice) = state_db_init.recovery_notice {
-        config_warnings.push(ConfigWarningNotification {
-            summary: SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY.to_string(),
-            details: Some(recovery_notice.details),
-            path: None,
-            range: None,
-        });
+        config_warnings.push(recovery_notice.config_warning());
     }
 
     if let Ok(Some(err)) = check_execpolicy_for_warnings(&config.config_layer_stack).await {
@@ -751,17 +753,24 @@ pub async fn run_main_with_transport_options(
     // SQLx enters the caller's span for each command. Skip enter/exit records
     // that can block its worker on stderr while holding a write transaction.
     // Preserve span boundaries, busy/idle timings, and explicit events.
+    let stderr_filter = if std::env::var_os("RUST_LOG").is_some_and(|filter| !filter.is_empty()) {
+        EnvFilter::from_default_env()
+    } else if runtime_options.log_dir_requested {
+        EnvFilter::new("error,codex_app_server::legacy_cli=warn,codex_app_server::log_dir=warn")
+    } else {
+        EnvFilter::new("error,codex_app_server::legacy_cli=warn")
+    };
     let stderr_fmt: StderrLogLayer = match log_format_from_env() {
         LogFormat::Json => tracing_subscriber::fmt::layer()
             .json()
             .with_writer(codex_app_server_daemon::stderr_writer)
             .with_span_events(stderr_span_events())
-            .with_filter(EnvFilter::from_default_env())
+            .with_filter(stderr_filter)
             .boxed(),
         LogFormat::Default => tracing_subscriber::fmt::layer()
             .with_writer(codex_app_server_daemon::stderr_writer)
             .with_span_events(stderr_span_events())
-            .with_filter(EnvFilter::from_default_env())
+            .with_filter(stderr_filter)
             .boxed(),
     };
 
@@ -772,12 +781,8 @@ pub async fn run_main_with_transport_options(
     );
     let feedback_layer = feedback.logger_layer();
     let feedback_metadata_layer = feedback.metadata_layer();
-    let log_db = state_db
-        .clone()
-        .map(|state_db| log_db::start(state_db, log_write_warning.clone()));
-    let log_db_layer = log_db
-        .clone()
-        .map(|layer| layer.with_filter(log_db::default_filter()));
+    let log_db = log_db::start(state_db.clone(), log_write_warning.clone());
+    let log_db_layer = log_db.clone().with_filter(log_db::default_filter());
     let (otel_layers, otel_logger_reload_handle) = otel_reloader::layers(otel.as_ref());
     let _ = tracing_subscriber::registry()
         .with(stderr_fmt)
@@ -786,10 +791,10 @@ pub async fn run_main_with_transport_options(
         .with(log_db_layer)
         .with(otel_layers)
         .try_init();
-    if let Some(error) = state_db.as_ref().and_then(|db| db.diagnostic_logs_error()) {
+    if let Some(error) = state_db.diagnostic_logs_error() {
         tracing::warn!(
-            event.name = "diagnostic_database_unavailable",
-            error,
+            target: "codex_app_server::log_dir",
+            { event.name = "diagnostic_database_unavailable", error },
             "diagnostic database unavailable"
         );
     }
@@ -797,6 +802,9 @@ pub async fn run_main_with_transport_options(
     #[cfg(unix)]
     if let Some(Err(err)) = nofile_limit_result {
         warn!(%err, "failed to raise managed app-server file descriptor limit");
+    }
+    for warning in runtime_options.legacy_option_warnings {
+        warn!(target: "codex_app_server::legacy_cli", "{warning}");
     }
     for warning in &config_warnings {
         match &warning.details {
@@ -901,11 +909,7 @@ pub async fn run_main_with_transport_options(
     drop(unix_socket_startup_lock);
 
     let remote_control_enabled = remote_control_policy == RemoteControlPolicy::Allowed
-        && remote_control_explicitly_requested
-        && state_db.is_some();
-    if remote_control_explicitly_requested && state_db.is_none() {
-        error!("remote control disabled because sqlite state db is unavailable");
-    }
+        && remote_control_explicitly_requested;
     let no_local_transport = transport_accept_handles.is_empty();
     if no_local_transport
         && remote_control_startup_mode != RemoteControlStartupMode::ResolvePersisted
@@ -915,8 +919,6 @@ pub async fn run_main_with_transport_options(
             ErrorKind::InvalidInput,
             if remote_control_policy == RemoteControlPolicy::DisabledByRequirements {
                 "no transport configured; remote control disabled by managed requirements"
-            } else if remote_control_explicitly_requested && state_db.is_none() {
-                "no transport configured; remote control disabled because sqlite state db is unavailable"
             } else {
                 "no transport configured; use --listen or enable remote control"
             },
@@ -932,7 +934,7 @@ pub async fn run_main_with_transport_options(
             installation_id: installation_id.clone(),
             policy: remote_control_policy,
         },
-        state_db.clone(),
+        Some(state_db.clone()),
         auth_manager.clone(),
         transport_event_tx.clone(),
         remote_control_shutdown_token.clone(),
@@ -987,6 +989,9 @@ pub async fn run_main_with_transport_options(
     } else {
         None
     };
+    // Keep exporting while the processor drains after the transports stop.
+    let otel_shutdown_token = CancellationToken::new();
+    let otel_shutdown = otel_shutdown_token.clone().drop_guard();
     let otel_reloader_handle = otel_reloader::spawn(
         otel,
         otel_logger_reload_handle,
@@ -994,7 +999,7 @@ pub async fn run_main_with_transport_options(
         config_manager.clone(),
         Arc::clone(&auth_manager),
         default_analytics_enabled,
-        transport_shutdown_token.clone(),
+        otel_shutdown_token,
     );
 
     let outbound_handle = tokio::spawn(async move {
@@ -1058,8 +1063,8 @@ pub async fn run_main_with_transport_options(
             config_manager,
             environment_manager,
             feedback: feedback.clone(),
-            log_db,
-            state_db: state_db.clone(),
+            log_db: Some(log_db),
+            state_db: Some(state_db),
             config_warnings,
             startup_warnings_tx,
             session_source,
@@ -1139,6 +1144,11 @@ pub async fn run_main_with_transport_options(
                     }
                     let finished = snapshot_finished || shutdown_state.forced();
                     if finished {
+                        codex_rmcp_client::trace_mcp_oauth_shutdown(if shutdown_state.forced() {
+                            "forced_shutdown_requested"
+                        } else {
+                            "shutdown_requested"
+                        });
                         transport_shutdown_token.cancel();
                     }
                     if managed_daemon && shutdown_state.forced() {
@@ -1342,6 +1352,9 @@ pub async fn run_main_with_transport_options(
                 }
             };
 
+            if !transport_shutdown_token.is_cancelled() {
+                codex_rmcp_client::trace_mcp_oauth_shutdown(exit_reason);
+            }
             if let Some(task) = recovery_task {
                 task.abort();
             }
@@ -1380,6 +1393,7 @@ pub async fn run_main_with_transport_options(
     let _ = outbound_handle.await;
 
     transport_shutdown_token.cancel();
+    drop(otel_shutdown);
     let _ = otel_reloader_handle.await;
     for handle in transport_accept_handles {
         let _ = handle.await;
@@ -1393,13 +1407,24 @@ struct SqliteRecoveryNotice {
     details: String,
 }
 
+impl SqliteRecoveryNotice {
+    fn config_warning(&self) -> ConfigWarningNotification {
+        ConfigWarningNotification {
+            summary: SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY.to_string(),
+            details: Some(self.details.clone()),
+            path: None,
+            range: None,
+        }
+    }
+}
+
 struct RecoveredSqliteDatabase {
     database_path: String,
     backup_folder: String,
 }
 
 struct StateDbInitResult {
-    state_db: Option<rollout_state_db::StateDbHandle>,
+    state_db: rollout_state_db::StateDbHandle,
     recovery_notice: Option<SqliteRecoveryNotice>,
 }
 
@@ -1410,7 +1435,7 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
         let mut attempted_backups = HashSet::new();
         loop {
             let err = match rollout_state_db::try_init(config).await {
-                Ok(state_db) => return Ok(Some(state_db)),
+                Ok(state_db) => return Ok(state_db),
                 Err(err) => err,
             };
             let database_path = codex_state::runtime_db_path_for_corruption_error(&err)
@@ -1418,24 +1443,15 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
             if !codex_state::is_sqlite_corruption_error(&err)
                 && !sqlite_home_is_blocking_file(database_path.as_path())
             {
-                if codex_state::is_sqlite_lock_error(&err) || codex_state::is_sqlite_full_error(&err) {
-                    emit_state_db_backup_warning(&format!(
-                        "Codex local database at {} is temporarily unavailable. Continuing without sqlite-backed local state for this process.",
-                        database_path.display()
-                    ));
-                    emit_state_db_backup_warning(&format!("SQLite startup error: {err:#}"));
-                    return Ok(None);
-                }
                 return Err(err);
             }
 
             if !attempted_backups.insert(database_path.clone()) {
-                return Err(anyhow::anyhow!(
-                    "failed to initialize sqlite state runtime after moving damaged database file into a backup folder: {err}"
+                return Err(err.context(
+                    "failed to initialize sqlite state runtime after moving damaged database file into a backup folder"
                 ));
             }
 
-            let original_error = err.to_string();
             emit_state_db_backup_warning(&format!(
                 "Codex local database at {} appears damaged. Moving it into a backup folder so the app server can rebuild it from saved data.",
                 database_path.display()
@@ -1443,9 +1459,9 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
             let backups = codex_state::backup_runtime_db_for_fresh_start(database_path.as_path())
                 .await
                 .map_err(|backup_err| {
-                    anyhow::anyhow!(
-                        "failed to move damaged sqlite state database files into a backup folder: {backup_err}; original error: {original_error}"
-                    )
+                    err.context(format!(
+                        "failed to move damaged sqlite state database files into a backup folder: {backup_err}"
+                    ))
                 })?;
             for backup in &backups {
                 emit_state_db_backup_warning(&format!(
@@ -1457,22 +1473,13 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
         }
     })
     .await;
-    let state_db = match result {
-        Ok(state_db) => state_db,
-        Err(err)
-            if codex_state::is_sqlite_lock_error(&err)
-                || codex_state::is_sqlite_full_error(&err) =>
-        {
-            emit_state_db_backup_warning(&format!(
-                "Codex local database is temporarily unavailable. Continuing without sqlite-backed local state for this process. SQLite startup error: {err:#}"
-            ));
-            return Ok(StateDbInitResult {
-                state_db: None,
-                recovery_notice: None,
-            });
-        }
-        Err(err) => return Err(err),
-    };
+    // A later database can fail after a successful backup. Keep its location
+    // in the error even when the host cannot display a recovery notice.
+    let state_db = result.map_err(|err| {
+        backups.iter().fold(err, |err, backup| {
+            err.context(format!("Backed up {}", backup.backup_path.display()))
+        })
+    })?;
     let mut recovered_databases = Vec::new();
     let mut backup_folders = HashSet::new();
     for backup in backups {

@@ -4,14 +4,12 @@ use crate::agent::api::AgentControl;
 use crate::config::ConstraintResult;
 use crate::context::ContextualUserFragment;
 use crate::context::GuardianReviewEvidence;
-use crate::cyber_access_program::ContinuationCyberAccessProgram;
 use crate::elicitation::ElicitationRegistration;
 use crate::session::SessionIo;
 use crate::session::SessionSettingsUpdate;
 use crate::session::Submission;
 use crate::session::emit_subagent_session_started;
 use crate::session::inject::plaintext_agent_messages;
-use crate::session::inject::validate_injected_response_item;
 use crate::session::new_submission_id;
 use crate::session::session::AppServerClientMetadata;
 use crate::session::session::Session;
@@ -25,6 +23,8 @@ use codex_diagnostics::Gauge;
 use codex_diagnostics::GaugeGuard;
 use codex_exec_server::SelectedCapabilityRootsStatus;
 use codex_extension_api::ConversationHistorySnapshot;
+use codex_extension_api::ExtensionDataInit;
+use codex_extension_api::SessionIsolation;
 use codex_extension_api::ThreadIdleCause;
 use codex_features::Feature;
 use codex_history::HistoryInitialization;
@@ -229,6 +229,16 @@ pub struct CodexThreadSettingsOverrides {
     pub disabled_plugin_ids: Option<Vec<String>>,
 }
 
+/// Controls how cloud catalog refresh shares time with catalog lock contention.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CloudCatalogRefreshPolicy {
+    /// The caller sets any deadline for the entire refresh.
+    Standard,
+    /// Keep the original budget after early input admission, but while idle
+    /// allow a full lookup budget once the catalog lock is acquired.
+    ExtendWhileIdle { budget: std::time::Duration },
+}
+
 /// Result of publishing a loaded configuration snapshot for a thread.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
@@ -424,6 +434,12 @@ impl CodexThread {
     /// still extends this history and its request settings match. Uses the same handoff as `prewarm`.
     /// Also awaits the thread reattach lifecycle hook, independently of the model connection.
     pub async fn prewarm_with_history(&self) {
+        self.prewarm_with_history_and_reattach_data(&ExtensionDataInit::new())
+            .await;
+    }
+
+    /// Prewarm with history and pass the host's per-call data to the reattach hook.
+    pub async fn prewarm_with_history_and_reattach_data(&self, reattach_data: &ExtensionDataInit) {
         let PrewarmEligibility::Eligible = self
             .session
             .schedule_startup_prewarm(PrewarmInput::History)
@@ -442,6 +458,7 @@ impl CodexThread {
                 .on_thread_reattach(codex_extension_api::ThreadReattachInput {
                     session_store: &self.session.services.session_extension_data,
                     thread_store: &self.session.services.thread_extension_data,
+                    reattach_data,
                 })
                 .await;
         }
@@ -475,13 +492,15 @@ impl CodexThread {
         crate::agent::host::create(self, invocation, request, reservation).await
     }
 
-    /// Reads the parent settings for this live tool invocation, including the dynamic tools
-    /// currently inheritable by a fresh child. The host chooses the child's name, role, and history.
+    /// Captures inherited settings and resolves model overrides for this live invocation.
+    /// The host chooses the child's name, role, and history.
     pub async fn prepare_child(
         &self,
         invocation: &crate::ToolInvocationContext,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<crate::PreparedChildContext, crate::ThreadSpawnError> {
-        crate::agent::host::prepare(self, invocation).await
+        crate::agent::host::prepare(self, invocation, model, reasoning_effort).await
     }
 
     /// The tool allowlist captured at startup, for hosts starting a child thread.
@@ -517,7 +536,7 @@ impl CodexThread {
         T: Any + Send + Sync,
     {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         if task.turn_context.sub_id != expected_turn_id || task.cancellation_token.is_cancelled() {
             return None;
         }
@@ -528,11 +547,16 @@ impl CodexThread {
     /// Returns `None` if that turn is no longer running.
     pub async fn current_turn_model(&self, expected_turn_id: &str) -> Option<String> {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         if task.turn_context.sub_id != expected_turn_id || task.cancellation_token.is_cancelled() {
             return None;
         }
         Some(task.turn_context.capture_current_model_info().slug.clone())
+    }
+
+    /// The isolation and tool restrictions actually captured at startup.
+    pub fn session_isolation(&self) -> SessionIsolation {
+        self.session.isolation
     }
 
     pub fn tool_policy(&self) -> &codex_extension_api::ToolPolicy {
@@ -650,7 +674,10 @@ impl CodexThread {
         op: Op,
         trace: Option<W3cTraceContext>,
     ) -> CodexResult<String> {
-        if self.tool_policy().dynamic_tools_only && matches!(op, Op::Review { .. }) {
+        if (self.session_isolation() == SessionIsolation::Explicit
+            || self.tool_policy().dynamic_tools_only)
+            && matches!(op, Op::Review { .. })
+        {
             return Err(CodexErr::InvalidRequest(
                 "This session policy does not support delegated reviews. Use turn/start.".into(),
             ));
@@ -739,46 +766,20 @@ impl CodexThread {
         }
     }
 
-    /// Starts an automatic goal turn with its live, account-bound preference.
+    /// Resolve the thread’s current Daybreak choice for this automatic goal turn.
     pub async fn start_goal_turn_if_idle(
         &self,
         request: TurnInputRequest,
-        snapshot: Option<crate::GoalDaybreakSnapshot>,
     ) -> CodexResult<StartIfIdleSubmission> {
-        let Some(snapshot) = snapshot.filter(|_| self.daybreak_program_propagation_enrolled())
+        let Some(admission) =
+            crate::agent::helper_daybreak::turn::DaybreakTurnAdmission::for_goal(&self.session)
         else {
             return self.start_turn_if_idle(request).await;
         };
         let mut data = codex_extension_api::ExtensionDataInit::new();
-        data.insert(crate::agent::helper_daybreak::goal::GoalDaybreakAdmission(
-            snapshot,
-        ));
+        data.insert(admission);
         self.start_turn_if_idle(WithTurnExtensionData::new(request, data))
             .await
-    }
-
-    /// Captures the current saved preference for a newly accepted external goal.
-    pub async fn capture_saved_goal_daybreak(&self) -> Option<crate::GoalDaybreakSnapshot> {
-        if !self.daybreak_program_propagation_enrolled() {
-            return None;
-        }
-        crate::GoalDaybreakSnapshot::capture_saved(&self.session).await
-    }
-
-    /// Captures the exact turn's saved preference, never a later foreground turn's.
-    pub async fn capture_originating_saved_goal_daybreak(
-        &self,
-        expected_turn_id: &str,
-    ) -> Option<crate::GoalDaybreakSnapshot> {
-        if !self.daybreak_program_propagation_enrolled() {
-            return None;
-        }
-        let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
-        if task.turn_context.sub_id != expected_turn_id || task.cancellation_token.is_cancelled() {
-            return None;
-        }
-        crate::GoalDaybreakSnapshot::from_turn(&task.turn_context)
     }
 
     /// Starts a new internal continuation turn when idle, including in Plan mode.
@@ -980,7 +981,7 @@ impl CodexThread {
     ) -> Result<(), Vec<ResponseItem>> {
         if items
             .iter()
-            .try_for_each(validate_injected_response_item)
+            .try_for_each(|item| self.session.validate_injected_response_item(item))
             .is_err()
         {
             return Err(items);
@@ -1002,7 +1003,7 @@ impl CodexThread {
         &self,
     ) -> Option<Vec<TurnEnvironmentSelection>> {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         Some(task.turn_context.initial_environments.all_selections())
     }
 
@@ -1013,7 +1014,7 @@ impl CodexThread {
         expected_turn_id: &str,
     ) -> Option<Vec<TurnEnvironmentSelection>> {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         if task.turn_context.sub_id != expected_turn_id || task.cancellation_token.is_cancelled() {
             return None;
         }
@@ -1037,49 +1038,27 @@ impl CodexThread {
         let active = self.session.active_turn.lock().await;
         match active.as_ref() {
             None => TurnAdmissionState::Idle,
-            Some(turn) => match &turn.turn_id {
-                Some(turn_id) if turn.admitted => TurnAdmissionState::Admitted {
-                    turn_id: turn_id.clone(),
-                },
-                turn_id => TurnAdmissionState::Pending {
-                    turn_id: turn_id.clone(),
-                },
-            },
+            Some(turn) => turn.admission(),
         }
     }
 
     /// Returns the current turn ID, including while its stop hook runs.
     pub async fn current_turn_id(&self) -> Option<String> {
-        self.session
-            .active_turn
-            .lock()
-            .await
-            .as_ref()?
-            .turn_id
-            .clone()
+        match self.turn_admission_state().await {
+            TurnAdmissionState::Idle => None,
+            TurnAdmissionState::Pending { turn_id } => turn_id,
+            TurnAdmissionState::Admitted { turn_id } => Some(turn_id),
+        }
     }
 
     /// Returns the trusted root when the expected turn is currently active.
     pub async fn active_turn_root(&self, expected_turn_id: &str) -> Option<String> {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         if task.turn_context.sub_id != expected_turn_id {
             return None;
         }
         task.turn_context.turn_metadata_state.root_turn_id()
-    }
-
-    /// Returns the explicit program captured for continuations of the named active turn.
-    pub async fn active_turn_continuation_program(
-        &self,
-        expected_turn_id: &str,
-    ) -> Option<Arc<ContinuationCyberAccessProgram>> {
-        let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
-        if task.turn_context.sub_id != expected_turn_id {
-            return None;
-        }
-        task.turn_context.extension_data.get()
     }
 
     pub async fn set_app_server_client_info(
@@ -1092,7 +1071,7 @@ impl CodexThread {
             .await
     }
 
-    /// Preview persistent thread settings overrides without committing them.
+    /// Preview the settings Core would save, including the selected service tier.
     pub async fn preview_thread_settings_overrides(
         &self,
         overrides: CodexThreadSettingsOverrides,
@@ -1238,6 +1217,12 @@ impl CodexThread {
     /// Returns whether the runtime has published its shutdown status.
     pub fn has_shutdown_status(&self) -> bool {
         matches!(*self.io.agent_status.borrow(), AgentStatus::Shutdown)
+    }
+
+    /// Returns whether realtime history requires a reload before this thread can accept new input.
+    /// An already accepted turn may still be running.
+    pub fn realtime_history_recovery_required(&self) -> bool {
+        self.session.conversation.history_recovery_required()
     }
 
     pub async fn list_background_terminals(&self) -> Vec<BackgroundTerminalInfo> {
@@ -1420,8 +1405,16 @@ impl CodexThread {
         }
         let items: Vec<InjectedResponseItem> = items.into_iter().map(Into::into).collect();
         for item in &items {
-            validate_injected_response_item(&item.item)?;
+            self.session.validate_injected_response_item(&item.item)?;
         }
+        Self::validate_item_retention(&items)?;
+        let turn_context = self.session.history_injection_context().await?;
+        self.session
+            .inject_client_response_items(items, &turn_context)
+            .await
+    }
+
+    fn validate_item_retention(items: &[InjectedResponseItem]) -> CodexResult<()> {
         let mut indexed_items = items.iter().enumerate();
         while let Some((index, item)) = indexed_items.next() {
             if matches!(
@@ -1443,12 +1436,7 @@ impl CodexThread {
                 )));
             }
         }
-
-        let turn_context = self.session.history_injection_context().await?;
-        Ok(self
-            .session
-            .inject_client_response_items(items, &turn_context)
-            .await?)
+        Ok(())
     }
 
     pub fn rollout_path(&self) -> Option<PathBuf> {
@@ -1476,13 +1464,6 @@ impl CodexThread {
     /// Returns startup metadata without the one-time initial message replay.
     pub fn startup_metadata(&self) -> &ThreadStartupMetadata {
         &self.startup_metadata
-    }
-
-    /// Whether this live thread joined the Daybreak propagation experiment at startup.
-    pub fn daybreak_program_propagation_enrolled(&self) -> bool {
-        self.thread_extension_data()
-            .get::<crate::agent::helper_daybreak::Enrollment>()
-            .is_some()
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -1785,11 +1766,34 @@ impl CodexThread {
         .await
     }
 
+    /// Publishes MCP and plugin settings before input admission, delaying prewarm until
+    /// the next regular turn has applied its environment selection. An active turn
+    /// can still reconcile the published settings at its next step.
+    pub async fn refresh_mcp_config_for_turn(
+        &self,
+        expected_config: Arc<crate::config::Config>,
+        next_config: crate::config::Config,
+    ) -> ConfigRefreshOutcome {
+        Box::pin(
+            self.session
+                .refresh_mcp_config_for_turn(expected_config, next_config),
+        )
+        .await
+    }
+
     /// Invalidates this thread's executor DiscoveryV2 inventory. The next discovery
     /// consumer reloads it; unchanged turns and other reads share the cached inventory.
     /// Environment/session, cwd, and sandbox changes also trigger discovery independently.
     pub fn invalidate_executor_discovery(&self) {
-        self.session.invalidate_executor_discovery();
+        self.session.invalidate_executor_discovery(|cache| {
+            cache.invalidate_discovery(/*session*/ None)
+        });
+    }
+
+    /// Refresh plugins using this session's reconciliation setting.
+    pub fn invalidate_executor_plugins(&self) {
+        self.session
+            .invalidate_executor_discovery(|cache| cache.invalidate_plugins(/*session*/ None));
     }
 
     /// Refreshes this thread's Apps tools before returning their runtime state.
@@ -1799,11 +1803,32 @@ impl CodexThread {
         self.session.refresh_codex_apps_tools().await
     }
 
+    /// Populate the initial cloud skill and plugin catalogs using the current resource keys.
+    /// Waits for discovery in progress. A regular step or explicit refresh supersedes this
+    /// request, even if the refresh is still queued. Later steps handle failed discovery.
+    pub async fn ensure_cloud_catalogs(&self) -> anyhow::Result<()> {
+        self.session.ensure_cloud_catalogs().await
+    }
+
     /// Refreshes cloud plugin and skill catalogs before input admission, without starting a turn.
     /// Serializes publication with step preparation and queues MCP prewarm as plugins are published.
     /// Accepts complete or partial catalogs; failed discovery remains retryable.
-    pub async fn refresh_cloud_plugins(&self) -> anyhow::Result<()> {
-        self.session.refresh_cloud_plugins().await
+    /// Dropping this future or shutting down the session cancels the refresh.
+    pub async fn refresh_cloud_plugins(
+        &self,
+        policy: CloudCatalogRefreshPolicy,
+    ) -> anyhow::Result<()> {
+        match policy {
+            CloudCatalogRefreshPolicy::Standard => self.session.refresh_cloud_plugins().await,
+            CloudCatalogRefreshPolicy::ExtendWhileIdle { budget } => {
+                self.session.prewarm_cloud_plugins_while_idle(budget).await
+            }
+        }
+    }
+
+    /// Ends the idle extension when the host schedules a newer catalog refresh.
+    pub fn end_cloud_plugin_prewarm_idle(&self) {
+        self.session.end_cloud_plugin_prewarm_idle();
     }
 
     /// Returns the environments configured for future turns.
@@ -1877,18 +1902,18 @@ impl CodexThread {
             .await
     }
 
-    /// Returns tool inventories from eligible connections on the requested page.
-    pub async fn matching_mcp_status_snapshot(
+    /// Selects the page's reusable connections without waiting for them to finish starting.
+    pub async fn select_mcp_status_servers(
         &self,
         config: &codex_mcp::McpConfig,
         auth: Option<&codex_login::CodexAuth>,
         keys: &std::collections::HashSet<codex_mcp::McpServerKey>,
         context: &codex_mcp::McpRuntimeContext,
-    ) -> codex_mcp::McpServerStatusSnapshot {
+    ) -> Option<codex_mcp::McpStatusSelection> {
         self.session
             .services
             .mcp_runtime
-            .matching_status_snapshot(config, auth, keys, context)
+            .select_status_servers(config, auth, keys, context)
             .await
     }
 
@@ -1937,6 +1962,17 @@ impl CodexThread {
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
     ) -> anyhow::Result<CallToolResult> {
+        // Direct calls skip the model's per-action approval checks.
+        if server == codex_mcp::CODEX_APPS_MCP_SERVER_NAME
+            && self
+                .thread_extension_data()
+                .get::<crate::DenyUserReviewedAppActions>()
+                .is_some()
+        {
+            return Ok(CallToolResult::from_error_text(
+                "Direct app tool calls are unavailable on this thread.".into(),
+            ));
+        }
         self.session.refresh_mcp_if_dirty().await;
         if crate::search_mcp::can_route_to_web_run(
             server,

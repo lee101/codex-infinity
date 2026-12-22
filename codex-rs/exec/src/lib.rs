@@ -7,11 +7,13 @@
 
 mod approval_warning;
 mod cli;
+mod conversation_options;
 mod daybreak;
 mod event_processor;
 mod event_processor_with_human_output;
 pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
+mod launch_flags;
 mod mcp_log_filter;
 mod remote;
 mod stdin_source;
@@ -136,6 +138,7 @@ use codex_utils_path_uri::LegacyAppPathString;
 use codex_worktree::CreateWorktree;
 use codex_worktree::WorktreeManager;
 use codex_worktree::WorktreeSettings;
+pub use conversation_options::ConversationOptions;
 use event_processor_with_human_output::EventProcessorWithHumanOutput;
 pub use event_processor_with_jsonl_output::CodexStatus;
 pub use event_processor_with_jsonl_output::CollectedThreadEvents;
@@ -231,6 +234,7 @@ impl RequestIdSequencer {
 }
 
 struct ExecRunArgs {
+    override_saved_summary: bool,
     in_process_start_args: InProcessClientStartArgs,
     state_db: Option<StateDbHandle>,
     command: Option<ExecCommand>,
@@ -259,6 +263,15 @@ struct ManagedExecWorktree {
     source_cwd: PathBuf,
 }
 
+impl ManagedExecWorktree {
+    fn unused_checkout_error(&self, message: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "{message}; unused checkout at {} remains. Remove it manually with `git worktree remove` when safe",
+            self.checkout.display()
+        )
+    }
+}
+
 fn exec_root_span() -> tracing::Span {
     info_span!(
         "codex.exec",
@@ -280,7 +293,10 @@ fn exec_stderr_env_filter() -> (EnvFilter, Option<mcp_log_filter::McpWorkerFilte
     }
 }
 
-pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
+pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
+    cli.apply_launch_flags()?;
+    cli.apply_conversation_options()?;
+    let use_memories = cli.memory_preference()?;
     remote::validate_cloud(&cli)?;
     if let Some(endpoint) = codex_app_server_client::resolve_remote_endpoint(
         cli.remote.clone(),
@@ -298,6 +314,11 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     }
 
     let Cli {
+        memory: _,
+        new_conversation: _,
+        launch_flags: _,
+        prompt_options: _,
+        conversation,
         mut command,
         remote: _,
         remote_auth_token_env: _,
@@ -317,6 +338,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         prompt,
         output_schema: output_schema_path,
         mut config_overrides,
+        root_auto_review: _,
     } = cli;
     if output_schema_path.is_some() && matches!(command, Some(ExecCommand::Review(_))) {
         anyhow::bail!(
@@ -336,6 +358,9 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     }
     let mut shared = shared.into_inner();
     let yolo_mode = shared.yolo_mode();
+    if !ignore_user_config {
+        shared.override_usage.warn_about_server_options();
+    }
     shared.take_auto_review_config_overrides(&mut config_overrides);
     let SharedCliOptions {
         override_usage,
@@ -426,6 +451,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         .as_ref()
         .map(|profile_v2| resolve_profile_v2_config_path(&codex_home, profile_v2));
     let loader_overrides = LoaderOverrides {
+        use_memories,
         user_config_path,
         user_config_profile: config_profile_v2,
         ignore_user_config,
@@ -576,10 +602,9 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             .build()
             .await?;
         if source_config.active_project.is_untrusted() {
-            anyhow::bail!(
-                "--worktree requires a source that is not explicitly untrusted; unused checkout at {} remains. Remove it manually with `git worktree remove` when safe",
-                worktree.checkout.display()
-            );
+            return Err(worktree.unused_checkout_error(
+                "--worktree requires a source that is not explicitly untrusted",
+            ));
         }
     }
     if trust {
@@ -666,6 +691,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             .bypasses_approvals_and_sandbox()
             .then_some(AskForApproval::Never),
         approvals_reviewer: None,
+        reviewer_workspace_roots: None,
         sandbox_mode,
         permission_profile: None,
         default_permissions: None,
@@ -762,6 +788,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             turn,
             &config,
             model,
+            conversation.effort,
             cloud.environment,
             loader_overrides,
             strict_config,
@@ -887,6 +914,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         channel_capacity: DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
     };
     run_exec_session(ExecRunArgs {
+        override_saved_summary: conversation.reasoning_summary.is_some(),
         in_process_start_args,
         state_db,
         command,
@@ -954,6 +982,7 @@ async fn load_bootstrap_config_or_exit(
 
 async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     let ExecRunArgs {
+        override_saved_summary,
         in_process_start_args,
         state_db,
         command,
@@ -1051,7 +1080,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                     }
                 })
                 .or(root_prompt);
-            let prompt_text = resolve_prompt(prompt_arg);
+            let prompt_text = resolve_prompt_with_stdin_context(prompt_arg);
             let mut items: Vec<UserInput> = imgs
                 .into_iter()
                 .chain(args.images.iter().cloned())
@@ -1074,7 +1103,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         (Some(ExecCommand::Fork(args)), root_prompt, imgs) => {
             let prompt_arg = args.prompt.clone().or(root_prompt);
             if let Some(prompt_arg) = prompt_arg {
-                let prompt_text = resolve_prompt(Some(prompt_arg));
+                let prompt_text = resolve_prompt_with_stdin_context(Some(prompt_arg));
                 let mut items: Vec<UserInput> = imgs
                     .into_iter()
                     .chain(args.images.iter().cloned())
@@ -1103,7 +1132,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             }
         }
         (None, root_prompt, imgs) => {
-            let prompt_text = resolve_root_prompt(root_prompt);
+            let prompt_text = resolve_prompt_with_stdin_context(root_prompt);
             let mut items: Vec<UserInput> = imgs
                 .into_iter()
                 .map(|path| UserInput::LocalImage { path, detail: None })
@@ -1210,11 +1239,19 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         if let Some(thread_id) =
             resolve_resume_thread_id(&client, &config, state_db.as_ref(), args).await?
         {
+            let mut params = thread_resume_params_from_config(&config, thread_id, &overrides)?;
+            // Saved summaries take precedence unless the resume request explicitly selects one.
+            if override_saved_summary && let Some(summary) = config.model_reasoning_summary {
+                params
+                    .config
+                    .get_or_insert_default()
+                    .insert("model_reasoning_summary".into(), summary.to_string().into());
+            }
             let response: ThreadResumeResponse = send_request_with_response(
                 &client,
                 ClientRequest::ThreadResume {
                     request_id: request_ids.next(),
-                    params: thread_resume_params_from_config(&config, thread_id, &overrides)?,
+                    params,
                 },
                 "thread/resume",
             )
@@ -1257,6 +1294,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         }
     } else if let Some(ExecCommand::Fork(args)) = command.as_ref() {
         let source_args = crate::cli::ResumeArgs {
+            prompt_options: Default::default(),
             session_id: Some(args.session_id.clone()),
             last: false,
             all: true,
@@ -1342,7 +1380,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     } else {
         let response = start_thread(&client, &mut request_ids, start_params())
             .await
-            .map_err(anyhow::Error::msg)?;
+            .map_err(|err| match &managed_worktree {
+                Some(worktree) => worktree.unused_checkout_error(&err),
+                None => anyhow::Error::msg(err),
+            })?;
         permissions = read_permissions(&response.thread).await?;
         let event = session_configured_from_thread_start_response(&response, permissions.profile)
             .map_err(anyhow::Error::msg)?;
@@ -2242,6 +2283,9 @@ fn should_process_notification(
         ServerNotification::RawResponseItemCompleted(notification) => {
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
+        ServerNotification::McpToolCallProgress(notification) => {
+            notification.thread_id == thread_id && notification.turn_id == turn_id
+        }
         ServerNotification::ModelRerouted(notification) => {
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
@@ -2936,7 +2980,7 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
             return None;
         }
         StdinPromptBehavior::OptionalAppend => {
-            eprintln!("Reading additional input from stdin...");
+            eprintln!("Reading additional input from stdin. Close stdin to start the turn.");
         }
     }
 
@@ -2995,7 +3039,7 @@ fn resolve_prompt(prompt_arg: Option<String>) -> String {
     }
 }
 
-fn resolve_root_prompt(prompt_arg: Option<String>) -> String {
+fn resolve_prompt_with_stdin_context(prompt_arg: Option<String>) -> String {
     match prompt_arg {
         Some(prompt) if prompt != "-" => {
             if let Some(stdin_text) = read_prompt_from_stdin(StdinPromptBehavior::OptionalAppend) {

@@ -42,6 +42,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value as JsonValue;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -141,6 +142,7 @@ impl ConfigManager {
     ) -> Result<ConfigReadResponse, ConfigManagerError> {
         let cwd = params
             .cwd
+            .as_deref()
             .map(|cwd| {
                 AbsolutePathBuf::try_from(PathBuf::from(cwd)).map_err(|err| {
                     ConfigManagerError::io("failed to resolve config cwd to an absolute path", err)
@@ -151,12 +153,12 @@ impl ConfigManager {
             .load_config_layers(cwd)
             .await
             .map_err(|err| ConfigManagerError::io("failed to read configuration layers", err))?;
-        Self::config_read_response(&layers, params.include_layers)
+        Self::config_read_response(&layers, &params)
     }
 
     pub(super) fn config_read_response(
         layers: &ConfigLayerStack,
-        include_layers: bool,
+        params: &ConfigReadParams,
     ) -> Result<ConfigReadResponse, ConfigManagerError> {
         let mut effective_config_toml = ConfigToml::try_from(layers.effective_config())
             .map_err(|err| ConfigManagerError::toml("invalid configuration", err))?;
@@ -171,25 +173,30 @@ impl ConfigManager {
         let config: ApiConfig = serde_json::from_value(json_value)
             .map_err(|err| ConfigManagerError::json("failed to deserialize configuration", err))?;
 
-        let mut origins = layers.origins_with_path_filter(|segments| {
-            layers
-                .requirements_toml()
-                .exact_requirement_for_config_path(segments)
-                .is_none()
-        });
-        origins.retain(|path, _| !path.starts_with("apps."));
-        origins.extend(apps_config_origins_from_layer_stack(layers));
-        origins.retain(|_, metadata| {
-            !matches!(&metadata.name, ConfigLayerSource::PackagedDefaults { .. })
-        });
+        let origins = if params.exclude_origins == Some(true) {
+            HashMap::new()
+        } else {
+            let mut origins = layers.origins_with_path_filter(|segments| {
+                layers
+                    .requirements_toml()
+                    .exact_requirement_for_config_path(segments)
+                    .is_none()
+            });
+            origins.retain(|path, _| !path.starts_with("apps."));
+            origins.extend(apps_config_origins_from_layer_stack(layers));
+            origins.retain(|_, metadata| {
+                !matches!(&metadata.name, ConfigLayerSource::PackagedDefaults { .. })
+            });
+            origins
+                .into_iter()
+                .map(|(path, metadata)| (path, config_layer_metadata_to_api(metadata)))
+                .collect()
+        };
 
         let mut response = ConfigReadResponse {
             config,
-            origins: origins
-                .into_iter()
-                .map(|(path, metadata)| (path, config_layer_metadata_to_api(metadata)))
-                .collect(),
-            layers: include_layers.then(|| {
+            origins,
+            layers: params.include_layers.then(|| {
                 layers
                     .all_layers_high_to_low()
                     .filter(|layer| {
@@ -333,8 +340,11 @@ impl ConfigManager {
             ));
         }
 
+        // Let strict writes repair a denied setting before checking the edited user layer.
+        let mut overrides = self.loader_overrides().clone();
+        overrides.editing_user_config = self.strict_config();
         let layers = self
-            .load_thread_agnostic_config()
+            .load_config_layers_with_overrides(/*cwd*/ None, overrides)
             .await
             .map_err(|err| ConfigManagerError::io("failed to load configuration", err))?;
         let user_layer = match layers.get_active_user_layer() {
@@ -504,7 +514,18 @@ impl ConfigManager {
             }
         }
 
-        validate_config(&user_config).map_err(|err| {
+        // Strict writes must leave a valid user layer. Other writes can retain stale
+        // settings, but must never persist a new blocked request.
+        let mut candidate = user_config.clone();
+        for key in codex_config::filter_feature_settings(&mut candidate, layers.feature_policy()) {
+            if self.strict_config() || written_features.contains(&key) {
+                return Err(ConfigManagerError::write(
+                    ConfigWriteErrorCode::ConfigValidationError,
+                    format!("The host does not allow `features.{key}`."),
+                ));
+            }
+        }
+        validate_config(&candidate).map_err(|err| {
             ConfigManagerError::write(
                 ConfigWriteErrorCode::ConfigValidationError,
                 format!("Invalid configuration: {err}"),
@@ -518,7 +539,7 @@ impl ConfigManager {
                 )
             })
         };
-        let candidate = parse_config(user_config.clone())?;
+        let candidate = parse_config(candidate)?;
         if let Some(requirements) = layers.requirements().feature_requirements.as_ref() {
             // A table upsert can leave sibling features from an older config. Validate
             // the final values of the supplied features, even for explicit no-op edits.
@@ -542,6 +563,7 @@ impl ConfigManager {
                 &candidate,
                 &explicit,
                 Some(requirements),
+                layers.feature_policy(),
             )
             .map_err(|err| {
                 ConfigManagerError::write(

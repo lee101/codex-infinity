@@ -119,6 +119,11 @@ impl ChatWidget {
         display: SessionConfiguredDisplay,
         fork_parent_title: Option<String>,
     ) {
+        let pending = self.pending_cloud_thread;
+        if pending.is_some_and(|id| id != session.thread_id) {
+            return;
+        }
+        self.instruction_source_paths = session.instruction_source_paths.clone();
         self.windows_sandbox_host =
             if !self.windows_sandbox_local_server && self.remote_connection.is_some() {
                 crate::app::WindowsSandboxHost::Remote
@@ -136,9 +141,11 @@ impl ChatWidget {
             history_metadata.entry_count,
         );
         self.set_skills(/*skills*/ None);
-        self.set_cloud_account_skills(Vec::new());
         self.session_network_proxy = session.network_proxy.clone();
         let previous_thread_id = self.thread_id;
+        // Initial thread setup can dismiss an account refresh before its model list arrives.
+        let initial_refresh_pending =
+            previous_thread_id.is_none() && self.model_popup_request_id.is_some();
         let needs_catalog_check = self.daybreak_refresh_pending;
         if self.provider_usage_changed(Some(&session)) {
             self.rate_limit_snapshots_by_limit_id.clear();
@@ -148,7 +155,18 @@ impl ChatWidget {
         if previous_thread_id != Some(session.thread_id) {
             self.effort_before_persistent.clear();
         }
-        if previous_thread_id != Some(session.thread_id) || self.cloud_picker_selection.is_some() {
+        // Before the first thread, /model cannot open. Keep a populated catalog's
+        // matching refresh. Later switches dismiss the old picker and restart the request.
+        let scoped_refresh_pending = self.model_popup_request_id.is_some()
+            && self.has_chatgpt_account()
+            && self.thread_params_mode != crate::ThreadParamsMode::Cloud
+            && self.model_catalog.provider() == Some(session.model_provider_id.as_str());
+        let keep_startup_catalog_refresh = initial_refresh_pending
+            && scoped_refresh_pending
+            && !self.model_catalog.models().is_empty();
+        if self.cloud_picker_selection.is_some()
+            || (previous_thread_id != Some(session.thread_id) && !keep_startup_catalog_refresh)
+        {
             self.dismiss_stale_model_picker();
         }
         let cwd_changed = self.current_cwd != session.cwd;
@@ -190,9 +208,12 @@ impl ChatWidget {
                 || provider_changed
                 || needs_catalog_check)
                 && self.daybreak_uses_api_key_auth();
-            let load_cloud_models = self.thread_params_mode == crate::ThreadParamsMode::Cloud
-                && self.model_catalog.models().is_empty();
-            if self.model_popup_request_id.is_none() && (refresh_provider || load_cloud_models) {
+            let load_missing_models = self.model_catalog.models().is_empty()
+                && (initial_refresh_pending
+                    || self.thread_params_mode == crate::ThreadParamsMode::Cloud);
+            if self.model_popup_request_id.is_none()
+                && (refresh_provider || load_missing_models || scoped_refresh_pending)
+            {
                 self.refresh_account_scoped_models();
             }
             self.backend_banner_notice_model = None;
@@ -287,6 +308,12 @@ impl ChatWidget {
             Some(collaboration_mode) => {
                 self.set_effective_collaboration_mode(collaboration_mode.clone());
             }
+            None if pending.is_some() && self.active_mode_kind() == ModeKind::Plan => {
+                if let Some(mask) = &mut self.active_collaboration_mask {
+                    mask.model = Some(default_model);
+                    mask.reasoning_effort = Some(session.reasoning_effort.clone());
+                }
+            }
             None => {
                 self.active_collaboration_mask = Self::initial_collaboration_mask(
                     &self.config,
@@ -347,7 +374,10 @@ impl ChatWidget {
             self.add_to_history(history_cell::SessionNoticeCell(notice));
         }
         self.transcript.committed_turn_response = None;
-        self.refresh_skills_for_current_cwd(/*force_reload*/ true);
+        // Local skill discovery depends on the cwd. Cloud replay can reuse the account catalog.
+        self.refresh_skills_for_current_cwd(
+            self.thread_params_mode != crate::ThreadParamsMode::Cloud,
+        );
         self.refresh_connector_mentions(/*force_refresh*/ false);
         let initial_user_message_pending = self.initial_user_message.is_some();
         self.submit_initial_user_message_if_pending();
@@ -367,7 +397,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_thread_session(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         let fork_parent_title = session.fork_parent_title.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
@@ -377,7 +406,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_thread_session_quiet(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
             SessionConfiguredDisplay::Quiet,
@@ -386,7 +414,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_side_thread_session(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         let fork_parent_title = session.fork_parent_title.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
@@ -495,7 +522,7 @@ impl ChatWidget {
 
     /// Show a provisional or manually chosen name before its server notification arrives.
     pub(crate) fn display_thread_name(&mut self, id: ThreadId, name: impl Into<Option<String>>) {
-        if self.thread_id == Some(id) {
+        if self.thread_id() == Some(id) {
             self.thread_name = name.into();
             self.refresh_status_surfaces();
             self.request_redraw();

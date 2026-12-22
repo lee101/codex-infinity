@@ -29,7 +29,6 @@ use codex_models_manager::model_info::model_info_from_slug;
 use codex_protocol::account::ProviderAccount;
 use codex_protocol::auth::RefreshTokenFailedError;
 use codex_protocol::error::CodexErr;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 
@@ -225,9 +224,6 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
     fn map_api_error(&self, error: ApiError) -> CodexErr {
         codex_api::map_api_error(error)
     }
-
-    /// Normalizes a completed output item before it enters model history.
-    fn normalize_completed_output_item(&self, _item: &mut ResponseItem) {}
 
     /// Returns provider configuration adapted for the API client.
     fn api_provider(&self) -> ModelProviderFuture<'_, codex_protocol::error::Result<Provider>> {
@@ -693,7 +689,13 @@ impl ModelProvider for ConfiguredModelProvider {
     {
         Box::pin(async move {
             let resolved = self.resolve_auth(scope).await?;
-            let provider = self.api_provider_for_auth(resolved.credential.as_ref())?;
+            let mut provider = self.api_provider_for_auth(resolved.credential.as_ref())?;
+            if codex_http_client::is_openai_api_url(&provider.base_url) {
+                provider.headers.insert(
+                    "version",
+                    http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+                );
+            }
             Ok((provider, resolved))
         })
     }

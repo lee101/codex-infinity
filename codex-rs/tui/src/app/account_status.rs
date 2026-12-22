@@ -5,9 +5,6 @@ use super::App;
 use crate::app_event::AppEvent;
 use crate::app_server_session::AppServerSession;
 use codex_app_server_protocol::Account;
-use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::GetAccountParams;
-use codex_app_server_protocol::GetAccountResponse;
 use codex_app_server_protocol::RequestId;
 use std::time::Duration;
 use uuid::Uuid;
@@ -39,16 +36,15 @@ impl App {
         tokio::spawn(async move {
             let result = tokio::time::timeout(
                 Duration::from_secs(/*secs*/ 30),
-                request_handle.request_typed::<GetAccountResponse>(ClientRequest::GetAccount {
-                    request_id: RequestId::String(format!("account-status-{request_id}")),
-                    params: GetAccountParams {
-                        refresh_token: false,
-                    },
-                }),
+                crate::app_server_session::account::read_account(
+                    &request_handle,
+                    RequestId::String(format!("account-status-{request_id}")),
+                ),
             )
             .await;
             match result {
                 Ok(Ok(response)) => {
+                    let chatgpt_identity = crate::app_server_session::chatgpt_identity(&response);
                     if let Some(Account::Chatgpt {
                         email,
                         workspace_name,
@@ -56,6 +52,7 @@ impl App {
                     }) = response.account
                     {
                         app_event_tx.send(AppEvent::AccountEmailLoaded {
+                            chatgpt_identity,
                             request_id,
                             email,
                             plan_type,

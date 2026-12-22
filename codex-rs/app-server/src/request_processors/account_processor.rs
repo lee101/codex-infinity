@@ -29,6 +29,7 @@ mod bedrock_setup;
 mod enterprise_login;
 mod gateway_oauth;
 mod gcp_setup;
+mod organization_messages;
 mod rate_limit_resets;
 mod security_setup;
 mod usage;
@@ -249,7 +250,7 @@ impl AccountRequestProcessor {
     }
 
     pub(crate) async fn cancel_active_login(&self) {
-        self.cancel_gateway_login();
+        self.cancel_gateway_login().await;
         self.enterprise_login.cancel(/*login_id*/ None).await;
         let mut guard = self.active_login.lock().await;
         if let Some(active_login) = guard.take() {
@@ -1071,6 +1072,7 @@ impl AccountRequestProcessor {
             return Err(self.configured_auth_owned_by_host_error());
         }
         self.cancel_active_login().await;
+        self.logout_gateway().await?;
         let (config, _) =
             logout_configured_account(&self.config_manager, &self.auth_manager, &self.config)
                 .await?;
@@ -1446,6 +1448,9 @@ impl AccountRequestProcessor {
     async fn get_workspace_messages_response(
         &self,
     ) -> Result<GetWorkspaceMessagesResponse, JSONRPCErrorError> {
+        if let Some(response) = self.get_gateway_organization_messages().await? {
+            return Ok(response);
+        }
         let Some((auth, http_client_factory)) =
             self.auth_manager.auth_with_http_client_factory().await
         else {
@@ -1514,6 +1519,7 @@ impl AccountRequestProcessor {
         feature_enabled: bool,
     ) -> Result<GetWorkspaceMessagesResponse, JSONRPCErrorError> {
         Ok(GetWorkspaceMessagesResponse {
+            gateway: None,
             feature_enabled,
             messages: messages
                 .messages
@@ -1828,6 +1834,7 @@ mod tests {
         assert_eq!(
             response,
             GetWorkspaceMessagesResponse {
+                gateway: None,
                 feature_enabled: true,
                 messages: vec![WorkspaceMessage {
                     message_id: "headline-id".to_string(),

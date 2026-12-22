@@ -228,7 +228,9 @@ pub(crate) async fn process_chat_sse<S>(
         .send(Ok(ResponseEvent::Completed {
             response_id: String::new(),
             token_usage: None,
+            interrupted: false,
             end_turn: None,
+            cyber_access_program: None,
             usage_metadata: None,
             reasoning_removals: None,
             engine_timing: None,

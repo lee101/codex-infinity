@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::history_cell::new_user_prompt;
+use crate::motion::MotionMode;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
@@ -491,6 +492,68 @@ fn hidden_initial_entries_do_not_add_a_separator_but_visible_entries_do() {
     assert_eq!(render(&mut view, &cells, /*width*/ 20, /*height*/ 5), frame);
 }
 
+pub(super) fn chat(view: &mut TranscriptView, cells: &[Arc<dyn HistoryCell>], rows: u16) -> Buffer {
+    let area = Rect::new(/*x*/ 0, /*y*/ 0, /*width*/ 20, rows);
+    let mut buffer = Buffer::empty(area);
+    view.render_with_turn_tip_space(area, &mut buffer, cells, /*tip*/ None);
+    buffer
+}
+
+pub(super) fn partial_chat(cells: &[Arc<dyn HistoryCell>], rows: u16) -> (TranscriptView, Buffer) {
+    let mut view = TranscriptView {
+        history: TranscriptHistoryState::Partial,
+        ..TranscriptView::default()
+    };
+    let frame = chat(&mut view, cells, rows);
+    (view, frame)
+}
+
+#[test]
+fn partial_history_fills_upward_above_the_live_tail() {
+    let mut cells = vec![cell(""), cell("Recent")];
+    let mut view = TranscriptView::default();
+    let tail = |text: &'static str| move |_| Some(vec![HyperlinkLine::from(text)]);
+    view.sync_live_tail(/*width*/ 20, /*key*/ None, tail("Live"));
+    view.history = TranscriptHistoryState::Partial;
+    let partial = chat(&mut view, &cells, /*rows*/ 6);
+    assert!(view.remaining_area().is_empty());
+    insta::assert_debug_snapshot!(text(&partial), @r#""\n\n\nRecent\n\nLive""#);
+    view.scroll(&cells, /*rows*/ -1);
+    view.sync_live_tail(/*width*/ 20, /*key*/ None, tail("New"));
+    assert_eq!(chat(&mut view, &cells, /*rows*/ 6), partial);
+    view.scroll(&cells, /*rows*/ -1);
+    view.begin_search();
+    let mut small = chat(&mut view, &cells, /*rows*/ 3);
+    cells.insert(/*index*/ 0, cell("Earlier"));
+    view.history_page_loaded(&cells, 0..1, /*inserted_images*/ None);
+    view.cancel_search();
+    view.render_passive(small.area, &mut small, &cells, /*inset*/ 0);
+    let mut loading = chat(&mut view, &cells, /*rows*/ 6);
+    assert_eq!(text(&loading), "\nEarlier\n\nRecent\n\nLive");
+    view.jump_to_latest();
+    view.render_passive(loading.area, &mut loading, &cells, /*inset*/ 1);
+    assert_eq!(text(&loading), "Earlier\n\nRecent\n\nNew\n");
+    view.history = TranscriptHistoryState::Complete;
+    assert_eq!(chat(&mut view, &cells, /*rows*/ 6), loading);
+}
+
+#[test]
+fn partial_history_removes_hidden_prompts_while_paused() {
+    let mut cells = vec![cell("context"), prompt("internal"), cell("reply")];
+    let (mut view, before) = partial_chat(&cells, /*rows*/ 10);
+    assert!(text(&before).contains("internal"));
+    view.scroll(&cells, /*rows*/ -1);
+    view.hide_prompts(&cells, &[1], |_| vec![1]);
+    cells.remove(/*index*/ 1);
+    view.restart_search();
+    view.history_loaded(&cells, 0..0);
+    cells.insert(/*index*/ 0, cell("Earlier"));
+    view.history_page_loaded(&cells, 0..1, /*inserted_images*/ None);
+    let frame = chat(&mut view, &cells, /*rows*/ 10);
+    assert!(!view.is_following());
+    insta::assert_debug_snapshot!(text(&frame), @r#""\n\n\n\n\nEarlier\n\ncontext\n\nreply""#);
+}
+
 #[test]
 fn reading_survives_prepend_and_new_output_then_returns_to_latest() {
     let mut cells = vec![cell("older\nline two"), cell("current\nlast line")];
@@ -537,6 +600,112 @@ fn prepending_history_updates_pagination_position_before_the_next_frame() {
         (anchor.key, anchor.index),
         (EntryKey::cell(&cells[100]), 100)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn scrolling_into_a_pending_page_holds_the_first_message_then_reveals_older_rows() {
+    let lineage = crate::history_cell::ForkedThreadHistoryCell(
+        crate::history_cell::PlainHistoryCell::new(vec!["Forked thread".into()]),
+    );
+    let current = cell("Current\nNext\nThird\nFourth\nFifth\nLast");
+    let mut cells: Vec<Arc<dyn HistoryCell>> = vec![Arc::new(lineage), current];
+    let mut view = TranscriptView {
+        history: TranscriptHistoryState::LoadingOlder,
+        ..TranscriptView::default()
+    };
+    let draw = |view: &mut TranscriptView, cells: &[_]| {
+        view.sync_turn_details(cells, /*enabled*/ true, /*active*/ None);
+        text(&render(view, cells, /*width*/ 35, /*height*/ 6))
+    };
+    draw(&mut view, &cells);
+    view.scroll(&cells, /*rows*/ -2);
+    let compact = render(&mut view, &cells, /*width*/ 25, /*height*/ 4);
+    assert_eq!(
+        text(&compact),
+        "Loading earlier messages…\nCurrent\nNext\nThird"
+    );
+    let frame = render(&mut view, &cells, /*width*/ 35, /*height*/ 6);
+    let waiting = text(&frame);
+    insta::assert_snapshot!(waiting, @"
+    ┌─────────────────────────────────┐
+    │    Loading earlier messages…    │
+    └─────────────────────────────────┘
+    Current
+    Next
+    Third
+    ");
+    let dim = |point: (u16, u16)| {
+        frame[point]
+            .modifier
+            .contains(ratatui::style::Modifier::DIM)
+    };
+    assert!(dim((0, 0)) && dim((5, 1)) && !dim((0, 3)));
+    for _ in 0..3 {
+        view.scroll(&cells, /*rows*/ -1);
+        assert_eq!(draw(&mut view, &cells), waiting);
+    }
+    // The six searches above Current occupy one row on screen.
+    for id in 1..=6 {
+        let search = crate::history_cell::new_web_search_call(
+            id.to_string(),
+            String::new(),
+            codex_app_server_protocol::WebSearchAction::Other,
+        );
+        cells.insert(id, Arc::new(search));
+    }
+    cells.insert(/*index*/ 1, cell("1\n2\n3\n4\n5\n6\n7"));
+    view.history_loaded(&cells, 1..8);
+    view.history = TranscriptHistoryState::Partial;
+    view.reveal_older_page(&cells, 1..8, MotionMode::Animated, /*active*/ None);
+    view.scroll(&cells, /*rows*/ -1);
+    assert_eq!(draw(&mut view, &cells), "\n\n\nCurrent\nNext\nThird");
+    assert!(view.advance_history_scroll(&cells));
+    let first = draw(&mut view, &cells);
+    let group = first.lines().nth(1).unwrap();
+    assert!(group.contains("6 tool calls"));
+    assert_eq!(first, format!("7\n{group}\n\nCurrent\nNext\nThird"));
+    tokio::time::advance(std::time::Duration::from_millis(/*millis*/ 120)).await;
+    assert!(view.advance_history_scroll(&cells));
+    let middle = draw(&mut view, &cells);
+    assert_eq!(middle, format!("5\n6\n7\n{group}\n\nCurrent"));
+    assert!(!view.needs_history(&cells));
+    tokio::time::advance(std::time::Duration::from_millis(/*millis*/ 120)).await;
+    assert!(!view.advance_history_scroll(&cells));
+    assert_eq!(draw(&mut view, &cells), "1\n2\n3\n4\n5\n6");
+    view.begin_search();
+    view.paste_search("Forked thread");
+    while view.advance_search(&cells) {}
+    assert!(draw(&mut view, &cells).contains("Forked thread"));
+}
+
+#[test]
+fn prefetch_and_interrupting_a_wait_preserve_the_reading_anchor() {
+    for action in ["prefetch", "scroll down", "select"] {
+        let mut cells = vec![cell("Alpha\nB\nC\nD\nE\nF")];
+        let (mut view, _) = partial_chat(&cells, /*rows*/ 3);
+        view.history = TranscriptHistoryState::LoadingOlder;
+        view.scroll(&cells, if action == "prefetch" { -1 } else { -3 });
+        let waiting = chat(&mut view, &cells, /*rows*/ 3);
+        if action == "scroll down" {
+            assert!(text(&waiting).contains("Loading…"));
+            view.scroll(&cells, /*rows*/ 1);
+        } else if action == "select" {
+            view.begin_selection(&cells, /*column*/ 0, /*row*/ 1, /*clicks*/ 1);
+            assert_eq!(chat(&mut view, &cells, /*rows*/ 3), waiting);
+        }
+        let before = chat(&mut view, &cells, /*rows*/ 3);
+        cells.insert(/*index*/ 0, cell("Earlier\nMessages"));
+        view.history_loaded(&cells, 0..1);
+        view.history = TranscriptHistoryState::Complete;
+        view.reveal_older_page(&cells, 0..1, MotionMode::Reduced, /*active*/ None);
+        let after = chat(&mut view, &cells, /*rows*/ 3);
+        if action == "select" {
+            view.extend_selection(/*column*/ 5, /*row*/ 1);
+            assert_eq!(view.selected_text(&cells).as_deref(), Some("Alpha"));
+        } else {
+            assert_eq!(after, before);
+        }
+    }
 }
 
 #[test]
@@ -1480,7 +1649,7 @@ fn parked_screen(
         active,
         |_| Vec::new(),
     );
-    view.render_passive(area, &mut buf, cells);
+    view.render_passive(area, &mut buf, cells, /*inset*/ 0);
     text(&buf).trim_end().to_owned()
 }
 
@@ -1490,7 +1659,7 @@ fn turn_screen(view: &mut TranscriptView, cells: &[Arc<dyn HistoryCell>]) -> Str
 
 #[test]
 fn tool_disclosure_hides_output() {
-    let image = crate::history_cell::new_image_generation_call(
+    let image = crate::test_support::image_generation_cell(
         "image".into(),
         "failed",
         Some("private prompt".into()),
@@ -1560,7 +1729,7 @@ fn collapsing_tool_group_refills_viewport() {
 
 #[test]
 fn hidden_reasoning_keeps_the_next_command_in_the_same_tool_group() {
-    let [mut first, next] = ["lint", "test"].map(|id| {
+    let [mut first, mut next] = ["lint", "test"].map(|id| {
         crate::exec_cell::new_active_exec_command(
             id.into(),
             vec!["just".into(), id.into()],
@@ -1572,7 +1741,7 @@ fn hidden_reasoning_keeps_the_next_command_in_the_same_tool_group() {
     });
     first.complete_call(
         "lint",
-        crate::exec_cell::CommandOutput::new(/*exit_code*/ 0, String::new()),
+        crate::exec_cell::CommandOutput::new(/*exit_code*/ 0, "lint passed".into()),
         std::time::Duration::ZERO,
     );
     let reasoning = crate::history_cell::new_reasoning_summary_block(
@@ -1580,8 +1749,178 @@ fn hidden_reasoning_keeps_the_next_command_in_the_same_tool_group() {
         std::path::Path::new("."),
     );
     let cells: &[Arc<dyn HistoryCell>] = &[Arc::new(first), Arc::new(*reasoning)];
-    let screen = parked_screen(&mut TranscriptView::default(), cells, Some(&next));
+    next.append_output("test", "running tests\n");
+    let mut view = TranscriptView::default();
+    let screen = parked_screen(&mut view, cells, Some(&next));
     insta::assert_snapshot!(screen, @"    ▸ 2 tool calls · Running just test");
+    assert!(view.toggle_disclosure_at(cells, /*column*/ 4, /*row*/ 0));
+    let list = parked_screen(&mut view, cells, Some(&next));
+    view.handle_key(KeyCode::Down.into(), cells);
+    view.handle_key(KeyCode::Enter.into(), cells);
+    let first = parked_screen(&mut view, cells, Some(&next));
+    insta::assert_snapshot!(format!("{list}\n{first}"), @r"
+        ▾ 2 tool calls · Running just test
+          ▸ Ran just lint
+          ▸ Running just test
+        ▾ 2 tool calls · Running just test
+          ▾ Ran just lint
+    $ just lint
+    lint passed
+    ✓ • 0ms
+          ▸ Running just test
+    ");
+    assert!(view.toggle_disclosure_at(cells, /*column*/ 6, /*row*/ 5));
+    let both = parked_screen(&mut view, cells, Some(&next));
+    assert!(
+        both.contains("lint passed") && both.contains("running tests"),
+        "{both}"
+    );
+    view.unseen_activity = false;
+    next.append_output("test", "more output\n");
+    parked_screen(&mut view, cells, Some(&next));
+    assert!(view.unseen_activity);
+    view.handle_key(KeyCode::Down.into(), cells);
+    view.handle_key(KeyCode::Left.into(), cells);
+    assert_eq!(parked_screen(&mut view, cells, Some(&next)), first);
+    view.handle_key(KeyCode::Up.into(), cells);
+    view.handle_key(KeyCode::Left.into(), cells);
+    assert_eq!(parked_screen(&mut view, cells, Some(&next)), list);
+    let mut reader = view;
+    assert!(reader.toggle_disclosure_at(cells, /*column*/ 6, /*row*/ 2));
+    parked_screen(&mut reader, cells, Some(&next));
+    reader.unseen_activity = false;
+
+    let mut view = TranscriptView::default();
+    let live = Some(cells[0].as_ref());
+    parked_screen(&mut view, &[], live);
+    assert!(view.toggle_disclosure_at(&[], /*column*/ 4, /*row*/ 0));
+    assert!(parked_screen(&mut view, &[], live).contains("lint passed"));
+    assert_eq!(parked_screen(&mut view, cells, Some(&next)), first);
+    view.handle_key(KeyCode::Enter.into(), cells);
+    assert_eq!(parked_screen(&mut view, cells, Some(&next)), list);
+    let narrow = |view: &mut TranscriptView| {
+        text(&render(view, cells, /*width*/ 40, /*height*/ 1))
+    };
+    narrow(&mut view);
+    view.scroll(cells, /*rows*/ 1);
+    assert_eq!(narrow(&mut view).trim(), "▸ Ran just lint");
+    view.handle_key(KeyCode::Enter.into(), cells);
+    assert_eq!(narrow(&mut view).trim(), "▾ Ran just lint");
+    view.jump_to_latest();
+    parked_screen(&mut view, cells, Some(&next));
+
+    view.begin_selection(cells, /*column*/ 1, /*row*/ 3, /*clicks*/ 2);
+    next.complete_call(
+        "test",
+        crate::exec_cell::CommandOutput::new(/*exit_code*/ 0, "tests passed".into()),
+        std::time::Duration::ZERO,
+    );
+    let mut committed = cells.to_vec();
+    committed.push(Arc::new(next));
+    reader.sync_live_tool_summary(&committed, /*enabled*/ true, /*active*/ None);
+    reader.sync_history_tail(&committed);
+    assert!(reader.unseen_activity);
+    reader.handle_key(KeyCode::Enter.into(), &committed);
+    assert!(!parked_screen(&mut reader, &committed, /*active*/ None).contains("tests passed"));
+    parked_screen(&mut view, &committed, /*active*/ None);
+    assert!(view.toggle_disclosure_at(&committed, /*column*/ 6, /*row*/ 5));
+    let completed = parked_screen(&mut view, &committed, /*active*/ None);
+    assert!(completed.contains("tests passed"), "{completed}");
+    // An older page can prepend another command to the focused one.
+    let mut paged = TranscriptView::default();
+    let newer = &committed[2..];
+    parked_screen(&mut paged, newer, /*active*/ None);
+    assert!(paged.toggle_disclosure_at(newer, /*column*/ 4, /*row*/ 0));
+    parked_screen(&mut paged, &committed, /*active*/ None);
+    paged.scroll(&committed, /*rows*/ -8);
+    let before = turn_screen(&mut paged, &committed);
+    assert!(
+        before.contains("tests passed") && before.contains("▾ Ran 2 commands"),
+        "{before}"
+    );
+    paged.handle_key(KeyCode::Enter.into(), &committed);
+    assert!(turn_screen(&mut paged, &committed).contains("▸ Ran just test"));
+
+    // Copy across both open commands, including the header shared with the first one.
+    let mut copy = committed.clone();
+    copy.insert(/*index*/ 0, cell("Checking"));
+    view.sync_turn_details(&copy, /*enabled*/ true, /*active*/ None);
+    view.jump_to_latest();
+    let screen = turn_screen(&mut view, &copy);
+    let end = screen
+        .lines()
+        .position(|line| line.contains("tests passed"))
+        .unwrap() as u16;
+    view.begin_selection(&copy, /*column*/ 0, /*row*/ 0, /*clicks*/ 1);
+    view.extend_selection(/*column*/ 12, end);
+    render(&mut view, &copy, /*width*/ 32, /*height*/ 20);
+    assert_eq!(
+        view.selected_text(&copy).as_deref(),
+        Some("Checking\njust lint\nlint passed\n✓ • 0ms\njust test\ntests passed")
+    );
+    view.end_selection(&copy);
+    parked_screen(&mut view, &committed, /*active*/ None);
+    for output in ["tests passed", "lint passed", "just lint"] {
+        view.cancel_search();
+        if output == "just lint" {
+            view = TranscriptView::default();
+            parked_screen(&mut view, &committed, /*active*/ None);
+        }
+        view.begin_search();
+        view.paste_search(output);
+        while view.advance_search(&committed) {}
+        view.handle_key(KeyCode::Enter.into(), &committed);
+        let found = turn_screen(&mut view, &committed);
+        assert_eq!(found.matches(output).count(), 1, "{found}");
+        let row = found
+            .lines()
+            .position(|line| line.contains("Hide details"))
+            .unwrap_or_else(|| panic!("{output}: {found}")) as u16;
+        assert!(view.toggle_disclosure_at(&committed, /*column*/ 4, row));
+        assert!(!turn_screen(&mut view, &committed).contains(output));
+    }
+    view.handle_key(KeyCode::Right.into(), &committed);
+    assert!(turn_screen(&mut view, &committed).contains("▾ Ran 2 commands"));
+}
+
+#[test]
+fn hiding_a_read_match_preserves_an_open_command() {
+    let cells = [("cat notes", "needle"), ("just test", "tests passed")].map(|(id, output)| {
+        let args = id.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let mut command = crate::exec_cell::new_active_exec_command(
+            id.into(),
+            args.clone(),
+            codex_shell_command::parse_command::parse_command(&args),
+            codex_app_server_protocol::CommandExecutionSource::Agent,
+            /*interaction_input*/ None,
+            /*animations_enabled*/ false,
+        );
+        command.complete_call(
+            id,
+            crate::exec_cell::CommandOutput::new(/*exit_code*/ 0, output.into()),
+            std::time::Duration::ZERO,
+        );
+        Arc::new(command) as Arc<dyn HistoryCell>
+    });
+    let mut view = TranscriptView::default();
+    parked_screen(&mut view, &cells, /*active*/ None);
+    for key in [KeyCode::F(4), KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        view.handle_key(key.into(), &cells);
+        turn_screen(&mut view, &cells);
+    }
+    let opened = turn_screen(&mut view, &cells);
+    assert!(opened.contains("tests passed"), "{opened}");
+    view.begin_search();
+    view.paste_search("needle");
+    while view.advance_search(&cells) {}
+    view.handle_key(KeyCode::Enter.into(), &cells);
+    let found = turn_screen(&mut view, &cells);
+    let row = found
+        .lines()
+        .position(|line| line.contains("Hide details"))
+        .unwrap() as u16;
+    assert!(view.toggle_disclosure_at(&cells, /*column*/ 4, row));
+    assert_eq!(turn_screen(&mut view, &cells), opened);
 }
 
 #[test]
@@ -1611,7 +1950,7 @@ fn late_command_completion_keeps_tool_groups_independent() {
     let mut completed = command();
     completed.complete_call(
         "background",
-        crate::exec_cell::CommandOutput::new(/*exit_code*/ 0, String::new()),
+        crate::exec_cell::CommandOutput::new(/*exit_code*/ 0, "all checks passed".into()),
         std::time::Duration::ZERO,
     );
     view.jump_to_latest();
@@ -1624,7 +1963,7 @@ fn late_command_completion_keeps_tool_groups_independent() {
     );
     insta::assert_snapshot!(independent, @r"
         ▾ Running check
-          Running check
+    $ check
 
     • Checking the result.
         ▸ Ran check
@@ -1637,7 +1976,8 @@ fn late_command_completion_keeps_tool_groups_independent() {
     assert!(view.toggle_disclosure_at(&cells, /*column*/ 4, row));
     let both = parked_screen(&mut view, &cells, /*active*/ None);
     assert!(
-        both.contains("▾ Running check") && both.contains("▾ Ran check"),
+        both.contains("▾ Running check")
+            && both.contains("▾ Ran check\n$ check\nall checks passed"),
         "{both}"
     );
     view.handle_key(KeyCode::Enter.into(), &cells);
@@ -1848,7 +2188,7 @@ fn legacy_progress_stays_visible_until_a_final_answer() {
     );
     let last_row = view.area.y + view.visible.len() as u16 - 1;
     view.begin_selection(&cells, /*column*/ 15, last_row, /*clicks*/ 2);
-    let older = crate::history_cell::new_image_generation_call(
+    let older = crate::test_support::image_generation_cell(
         "older".into(),
         "failed",
         /*revised_prompt*/ None,
@@ -1907,6 +2247,10 @@ fn live_search_group_keeps_its_summary_in_the_parked_pane() {
     command.append_output("first", "private output");
     let mut view = TranscriptView::default();
     let first = parked_screen(&mut view, &[], Some(&command));
+    let mut focused = TranscriptView::default();
+    parked_screen(&mut focused, &[], Some(&command));
+    focused.handle_key(KeyCode::F(4).into(), &[]);
+    focused.handle_key(KeyCode::Enter.into(), &[]);
     view.scroll(&[], /*rows*/ 0); // Pin the visible live row.
     assert!(command.add_call(
         "second".into(),
@@ -1915,15 +2259,23 @@ fn live_search_group_keeps_its_summary_in_the_parked_pane() {
         CommandExecutionSource::Agent,
         /*interaction_input*/ None
     ));
-    let (summary, expanded) =
-        view.sync_live_tool_summary(&[], /*enabled*/ true, Some(&command));
-    view.sync_live_layout(/*width*/ 40, /*key*/ None, |width| {
-        Some(summary.unwrap().layout(width, expanded, Vec::new()))
-    });
+    let summary = view.sync_live_tool_summary(&[], /*enabled*/ true, Some(&command));
+    view.sync_tool_tail(
+        /*width*/ 40,
+        /*key*/ None,
+        summary,
+        Some(&command),
+        |_| Vec::new(),
+    );
     assert!(view.unseen_activity);
     assert!(!view.current_tail_is_visible(&[]));
     view.jump_to_latest();
     let grouped = parked_screen(&mut view, &[], Some(&command));
+    assert!(
+        parked_screen(&mut focused, &[], Some(&command)).contains("Searching for FIXME in src")
+    );
+    focused.handle_key(KeyCode::Left.into(), &[]);
+    assert_eq!(parked_screen(&mut focused, &[], Some(&command)), grouped);
     assert!(view.toggle_disclosure_at(&[], /*column*/ 4, /*row*/ 0));
     let opened = parked_screen(&mut view, &[], Some(&command));
     view.begin_selection(&[], /*column*/ 12, /*row*/ 1, /*clicks*/ 2);

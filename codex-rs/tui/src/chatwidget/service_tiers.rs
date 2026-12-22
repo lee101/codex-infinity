@@ -127,7 +127,12 @@ impl ChatWidget {
                 speeds.insert(Some(model.model.clone()), tiers);
             }
         }
-        self.bottom_pane.set_service_tier_commands(commands, speeds);
+        let description = (!selected_model.is_empty()).then(|| {
+            let model = self.model_display_name_for(&selected_model);
+            format!("{model} · choose model and reasoning effort")
+        });
+        self.bottom_pane
+            .set_model_commands(description, commands, speeds);
     }
 
     pub(crate) fn current_model_service_tier_commands(&self) -> Vec<ServiceTierCommand> {
@@ -201,18 +206,26 @@ impl ChatWidget {
             )
     }
 
+    pub(crate) fn selected_model(&self) -> String {
+        self.selected_model_and_effort().0
+    }
+
     pub(super) fn refresh_effective_service_tier(&mut self) {
         if self.thread_params_mode.settings_owner() == ThreadSettingsOwner::Server {
             self.effective_service_tier
                 .clone_from(&self.config.service_tier);
             return;
         }
-        self.effective_service_tier = service_tier_resolution::effective_service_tier(
+        self.effective_service_tier = self.service_tier_for(self.current_model());
+    }
+
+    pub(crate) fn service_tier_for(&self, model: &str) -> Option<String> {
+        service_tier_resolution::effective_service_tier(
             self.config.service_tier.as_deref(),
             self.local_settings.notices.fast_default_opt_out,
             self.config.features.get(),
-            self.current_model(),
-            &self.model_catalog.try_list_models().unwrap_or_default(),
-        );
+            model,
+            self.model_catalog.models(),
+        )
     }
 }

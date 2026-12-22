@@ -25,6 +25,12 @@ impl App {
         let Some(thread_id) = self.overview_selected_thread_id() else {
             return;
         };
+        let key = self.thread_view_key(thread_id);
+        let rows = &self.agents_overview.cloud_rows;
+        let preview = self.local_settings.transcript_mode.is_owned() && rows.needs_preview(key);
+        if rows.manages(key.backend_id) && !preview {
+            return;
+        }
         self.bind_cloud_preview(thread_id, frames);
     }
 
@@ -89,6 +95,11 @@ impl App {
         }
         let (key, resource) = self.agents_overview.cloud_previews.selected()?;
         if key.thread != target.backend_id.thread(target.thread_id) {
+            return None;
+        }
+        let listed = self.threads.overview.listed(target.thread_id);
+        if listed.is_some_and(|t| (t.updated_at, t.recency_at) != (key.updated_at, key.recency_at))
+        {
             return None;
         }
         Some(resource.clone().guarded(frames, move || {

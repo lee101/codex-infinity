@@ -1,6 +1,7 @@
 //! Composer undo/redo transactions preserve rich draft data and active Vim commands.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codex_config::types::KeybindingSpec;
 use codex_config::types::KeybindingsSpec;
@@ -47,6 +48,19 @@ fn escape(composer: &mut ChatComposer) {
 
 fn ctrl_r(composer: &mut ChatComposer) {
     let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+}
+
+#[test]
+fn only_a_shell_prefix_cancels_an_implicit_paste() {
+    for (text, motion, command) in [("find!", "f!", "0i!"), ("", "", "!")] {
+        let mut composer = vim_composer(text);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        composer.reserve_image_paste(cancel.clone(), /*implicit*/ true);
+        keys(&mut composer, motion);
+        assert!(!cancel.is_cancelled());
+        keys(&mut composer, command);
+        assert!(cancel.is_cancelled());
+    }
 }
 
 #[test]
@@ -300,8 +314,8 @@ fn normal_mode_direct_insert_and_image_attachment_are_undoable() {
 fn deleting_a_selected_remote_image_is_one_undoable_vim_edit() {
     for key in [KeyCode::Delete, KeyCode::Backspace] {
         let mut composer = vim_composer("abc");
-        let url = "https://example.com/remote.png".to_owned();
-        composer.set_remote_image_urls(vec![url.clone()]);
+        let url = Arc::from("https://example.com/remote.png");
+        composer.set_remote_image_urls(vec![Arc::clone(&url)]);
         keys(&mut composer, "xu");
         assert_eq!(composer.edit_history.redo.len(), 1);
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));

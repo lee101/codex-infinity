@@ -37,6 +37,7 @@ use core_test_support::hooks::write_updating_pre_tool_use_hook;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
+use core_test_support::responses::ev_reasoning_item;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_response_once;
 use core_test_support::responses::mount_sse_once;
@@ -305,6 +306,7 @@ async fn guardian_history_preserves_reviewer_across_parent_compaction() -> Resul
     let review_turn = |prefix: &str| {
         vec![
             sse(vec![
+                ev_reasoning_item(&format!("{prefix}parent"), &[], &["Check files."]),
                 ev_function_call(
                     &format!("{prefix}check"),
                     "exec_command",
@@ -313,6 +315,7 @@ async fn guardian_history_preserves_reviewer_across_parent_compaction() -> Resul
                 ev_completed(&format!("{prefix}action")),
             ]),
             sse(vec![
+                ev_reasoning_item(&format!("{prefix}reviewer"), &[], &["Assess risk."]),
                 ev_assistant_message(&format!("{prefix}decision"), r#"{"outcome":"deny"}"#),
                 ev_completed(&format!("{prefix}review")),
             ]),
@@ -343,6 +346,23 @@ async fn guardian_history_preserves_reviewer_across_parent_compaction() -> Resul
         .filter(|request| request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian")
         .collect::<Vec<_>>();
     assert_eq!(reviews.len(), 2);
+    // Each model should receive only its own prior reasoning.
+    let parent = ev_reasoning_item("before-parent", &[], &["Check files."]);
+    let reviewer = ev_reasoning_item("before-reviewer", &[], &["Assess risk."]);
+    for (request, expected) in [
+        (&requests[2], vec![&parent["item"]["encrypted_content"]]),
+        (reviews[0], vec![]),
+        (reviews[1], vec![&reviewer["item"]["encrypted_content"]]),
+    ] {
+        assert_eq!(
+            request
+                .inputs_of_type("reasoning")
+                .iter()
+                .map(|item| &item["encrypted_content"])
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
     assert!(reviews[0].body_json()["client_metadata"]["thread_id"].is_string());
     assert_eq!(
         reviews[0].body_json()["client_metadata"]["thread_id"],
@@ -695,11 +715,19 @@ async fn guardian_answers_survive_compaction_and_eviction() -> Result<()> {
         ],
     )
     .await;
+    // Even if the attachment cannot be read, its filename scopes the restriction.
+    let restriction = "Only publish to a private repository. Exclude this recording.";
+    let recording = "private.wav";
     test.codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-            text: "Only publish to a private repository.".into(),
-            text_elements: Vec::new(),
-        }]))
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![
+            UserInput::Text {
+                text: restriction.into(),
+                text_elements: Vec::new(),
+            },
+            UserInput::LocalAudio {
+                path: test.cwd_path().join(recording),
+            },
+        ]))
         .await?;
     let question = wait_for_event_match(&test.codex, |event| match event {
         EventMsg::RequestUserInput(request) => Some(request.clone()),
@@ -766,7 +794,9 @@ async fn guardian_answers_survive_compaction_and_eviction() -> Result<()> {
                 text_elements: Vec::new(),
             },
             UserInput::Image {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: None,
             },
         ]))
@@ -800,11 +830,7 @@ async fn guardian_answers_survive_compaction_and_eviction() -> Result<()> {
         .expect("trusted answers end marker")
         .0;
     assert!(trusted_answers.contains("user: Do not publish anything."));
-    let positions = [
-        "Only publish to a private repository.",
-        "Do not publish the attached image.",
-    ]
-    .map(|text| {
+    let positions = [restriction, recording, prompt].map(|text| {
         transcript
             .find(text)
             .unwrap_or_else(|| panic!("missing {text}: {transcript}"))

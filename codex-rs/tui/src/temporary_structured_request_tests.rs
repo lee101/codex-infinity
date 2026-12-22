@@ -28,6 +28,7 @@ fn agent_message_notification(turn_id: &str, text: &str) -> ServerNotification {
         "thread-1".to_string(),
         turn_id.to_string(),
         ThreadItemPayload::AgentMessage {
+            file_environment: None,
             moderation: None,
             id: "message-1".to_string(),
             text: text.to_string(),
@@ -35,6 +36,7 @@ fn agent_message_notification(turn_id: &str, text: &str) -> ServerNotification {
             memory_citation: None,
             delivery: None,
             questions: None,
+            intelligent_ui: None,
         },
         /*started_at_ms*/ None,
         /*completed_at_ms*/ 0,
@@ -129,10 +131,9 @@ async fn managed_workspace_default_respects_read_only_availability() -> color_ey
             /*strict_config*/ false,
             Default::default(),
             codex_feedback::CodexFeedback::new(),
-            /*log_db*/ None,
-            /*state_db*/ None,
             Arc::new(EnvironmentManager::default_for_tests()),
             Default::default(),
+            &mut codex_app_server_client::EmbeddedStorage::default(),
         )
         .await?;
         let mut app_server = AppServerClient::InProcess(client);

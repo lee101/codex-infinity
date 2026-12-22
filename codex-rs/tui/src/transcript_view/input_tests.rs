@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::history_cell::AgentMarkdownCell;
+use crate::motion::MotionMode;
+use crate::transcript_view::tests;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -131,6 +133,107 @@ fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
 }
 
 #[test]
+fn an_older_page_between_clicks_keeps_the_last_reply_under_the_pointer() {
+    for (page, prefetch) in [("1\n2", true), ("1\n2\n3\n4\n5\n6\n7\n8", false)] {
+        let mut cells = vec![tests::cell("Alpha\nBeta")];
+        let (mut view, _) = tests::partial_chat(&cells, /*rows*/ 6);
+        view.history = TranscriptHistoryState::LoadingOlder;
+        view.scroll(&cells, /*rows*/ -1);
+        tests::chat(&mut view, &cells, /*rows*/ 6);
+        let click = |kind| mouse(kind, /*column*/ 1, /*row*/ 5);
+        let press = click(MouseEventKind::Down(MouseButton::Left));
+        view.handle_mouse(press, &cells);
+        view.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &cells);
+        tests::chat(&mut view, &cells, /*rows*/ 6);
+        cells.insert(/*index*/ 0, tests::cell(page));
+        view.history_loaded(&cells, 0..1);
+        view.history = TranscriptHistoryState::Partial;
+        view.reveal_older_page(&cells, 0..1, MotionMode::Animated, /*active*/ None);
+        assert_eq!(view.needs_history(&cells), prefetch);
+        if prefetch {
+            view.history = TranscriptHistoryState::LoadingOlder;
+        }
+        tests::chat(&mut view, &cells, /*rows*/ 6);
+        view.last_click.as_mut().unwrap().0 = std::time::Instant::now();
+        view.handle_mouse(press, &cells);
+        assert_eq!(view.selected_text(&cells).as_deref(), Some("Beta"));
+    }
+}
+
+#[test]
+fn partial_history_selection_tracks_the_painted_rows() {
+    for (height, resized) in [(2, 3), (6, 7), (6, 5), (6, 0)] {
+        let mut cells = vec![tests::cell("First\nSecond")];
+        let (mut view, frame) = tests::partial_chat(&cells, height);
+        view.copy_on_select = true;
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let mut event = mouse(down, /*column*/ 0, /*row*/ 0);
+        if height > 2 {
+            assert!(view.handle_mouse(event, &cells).is_none());
+            event.row = height - 2;
+            cells.push(tests::cell("Arriving"));
+        }
+        view.handle_mouse(event, &cells);
+        let pressed = tests::chat(&mut view, &cells, height + 1);
+        assert!(pressed.content.starts_with(&frame.content));
+        event.kind = MouseEventKind::Drag(MouseButton::Left);
+        event.column = 5;
+        view.handle_mouse(event, &cells);
+        let selected = tests::chat(&mut view, &cells, resized);
+        cells.insert(/*index*/ 0, tests::cell("Older"));
+        view.history_loaded(&cells, 0..1);
+        view.history = TranscriptHistoryState::Complete;
+        assert_eq!(tests::chat(&mut view, &cells, resized), selected);
+        tests::chat(&mut view, &cells, height);
+        event.kind = MouseEventKind::Up(MouseButton::Left);
+        let action = view.handle_mouse(event, &cells);
+        assert!(matches!(action, Some(ViewAction::CopyOnSelect(s)) if s == "First"));
+    }
+}
+
+#[test]
+fn partial_history_multiline_drag_survives_height_changes() {
+    let cells = vec![tests::cell("First\nSecond\nThird\nFourth")];
+    let (mut view, _) = tests::partial_chat(&cells, /*rows*/ 8);
+    view.copy_on_select = true;
+    let down = MouseEventKind::Down(MouseButton::Left);
+    view.handle_mouse(mouse(down, /*column*/ 0, /*row*/ 4), &cells);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let mut event = mouse(drag, /*column*/ 6, /*row*/ 5);
+    view.handle_mouse(event, &cells);
+    for rows in [8, 7, 8] {
+        tests::chat(&mut view, &cells, rows);
+        assert_eq!(view.selected_text(&cells).as_deref(), Some("First\nSecond"));
+    }
+    event.kind = MouseEventKind::Up(MouseButton::Left);
+    let action = view.handle_mouse(event, &cells);
+    assert!(matches!(action, Some(ViewAction::CopyOnSelect(s)) if s == "First\nSecond"));
+}
+
+#[test]
+fn partial_history_selection_includes_pages_loaded_before_and_after_press() {
+    for rows in [2, 6] {
+        let mut cells = vec![tests::cell("Recent")];
+        let (mut view, _) = tests::partial_chat(&cells, rows);
+        cells.insert(/*index*/ 0, tests::cell("Middle"));
+        view.history_page_loaded(&cells, 0..1, /*inserted_images*/ None);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        view.handle_mouse(mouse(down, /*column*/ 6, rows - 1), &cells);
+        cells.insert(/*index*/ 0, tests::cell("Oldest"));
+        view.history_page_loaded(&cells, 0..1, /*inserted_images*/ None);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        view.handle_mouse(mouse(drag, /*column*/ 0, /*row*/ 0), &cells);
+        while view.tick_selection(&cells) {
+            // The composer measures with and without the copy feedback separator.
+            tests::chat(&mut view, &cells, rows + 1);
+            tests::chat(&mut view, &cells, rows);
+        }
+        let copied = view.selected_text(&cells);
+        assert_eq!(copied.as_deref(), Some("Oldest\nMiddle\nRecent"));
+    }
+}
+
+#[test]
 fn hover_links_match_wrapped_click_targets_and_refresh_after_scrolling() {
     let (mut view, cells) = transcript(
         "before [wide 界 wrapped label](https://example.com) after\n\nplain\n\nmore\n\nlast",
@@ -149,7 +252,17 @@ fn hover_links_match_wrapped_click_targets_and_refresh_after_scrolling() {
     }
     assert!(!targets.is_empty());
     assert!(targets.iter().any(|(_, row, _)| *row != targets[0].1));
+    let linked_cells = targets
+        .iter()
+        .map(|&(x, y, _)| ScreenPosition::new(x, y))
+        .collect::<Vec<_>>();
     for (column, row, url) in &targets {
+        let hovered = view
+            .link_areas_at(ScreenPosition::new(*column, *row))
+            .into_iter()
+            .flat_map(Rect::positions)
+            .collect::<Vec<_>>();
+        assert_eq!(hovered, linked_cells);
         let action = view.handle_mouse(
             MouseEvent {
                 modifiers: KeyModifiers::CONTROL,
@@ -172,6 +285,144 @@ fn hover_links_match_wrapped_click_targets_and_refresh_after_scrolling() {
             .iter()
             .any(|(column, row, _)| view.link_at(*column, *row).is_none())
     );
+}
+
+#[test]
+fn hovering_a_streamed_link_after_resize_includes_already_emitted_rows() {
+    crate::markdown_render::preferences::set_document_links(/*enabled*/ true);
+    let mut stream = crate::streaming::controller::StreamController::new(
+        /*width*/ Some(12),
+        std::path::Path::new("/"),
+        HistoryRenderMode::Rich,
+    );
+    stream.push("[x][id]\n\n[first part second part](./guide.md)\n\n[again](./guide.md)\n");
+    let first = stream.on_commit_tick_batch(/*max_lines*/ 3).0.unwrap();
+    // Resolving an earlier reference changes the link order but not the wrap.
+    stream.push("\n[id]: ./guide.md\n");
+    stream.set_width(Some(13));
+    let rest = stream.on_commit_tick_batch(usize::MAX).0.unwrap();
+
+    let cells: Vec<Arc<dyn HistoryCell>> = vec![first.into(), rest.into()];
+    let mut view = TranscriptView {
+        document_links: true,
+        ..TranscriptView::default()
+    };
+    let buf = tests::render(&mut view, &cells, /*width*/ 15, /*height*/ 8);
+    let hover = |symbol: &str| {
+        let hit = buf
+            .area
+            .positions()
+            .find(|&p| buf[p].symbol() == symbol)
+            .unwrap();
+        view.link_areas_at(hit)
+    };
+    let areas = hover("o");
+    assert_eq!(areas, hover("f"));
+    let highlighted = areas
+        .into_iter()
+        .flat_map(Rect::positions)
+        .map(|p| buf[p].symbol())
+        .collect::<String>();
+    insta::assert_snapshot!(highlighted, @"first partsecond part");
+}
+
+#[test]
+fn hovering_a_wrapped_link_only_highlights_that_occurrence() {
+    let url = "https://example.com/docs";
+    let label = format!("[first **link** wraps over two rows]({url})");
+    for text in [
+        format!("{url}\n\n{url}"),
+        format!("שלום {url} סוף\n\nשלום {url} סוף"),
+        format!("{label}\n\n{label}"),
+        format!("| URL |\n| --- |\n| {url} |\n| {url} |"),
+        format!("|{label}|A|B|\n|---|---|---|\n|1|release_notes|a|\n|2|release_notes|b|"),
+    ] {
+        let (mut view, cells) = transcript(&text, /*width*/ 20);
+        view.bidi_layout = true;
+        let mut area = view.area;
+        area.height = 40;
+        view.render(area, &mut Buffer::empty(area), &cells);
+        let links = view
+            .area
+            .positions()
+            .filter(|p| view.link_at(p.x, p.y).is_some())
+            .collect::<Vec<_>>();
+        let first = view.link_areas_at(links[0]);
+        let second = view.link_areas_at(*links.last().unwrap());
+        assert!(first[0].y < first.last().unwrap().y);
+        assert!(second[0].y < second.last().unwrap().y);
+        let hovered = first
+            .into_iter()
+            .chain(second)
+            .flat_map(Rect::positions)
+            .collect::<Vec<_>>();
+        assert_eq!(hovered, links);
+    }
+}
+
+fn highlighted_text(view: &mut TranscriptView, cells: &[Arc<dyn HistoryCell>]) -> String {
+    let mut buf = Buffer::empty(view.area);
+    let render = || view.render(view.area, &mut buf, cells);
+    crate::terminal_palette::with_test_default_colors(/*colors*/ None, render);
+    let mut text = String::new();
+    for point in buf.area.positions() {
+        let cell = &buf[point];
+        if cell.modifier.contains(Modifier::REVERSED) {
+            text.push_str(cell.symbol());
+        } else if cell.modifier.contains(Modifier::BOLD) && view.raw_link_at(point).is_some() {
+            text.push_str(&format!("[{}]", cell.symbol()));
+        }
+    }
+    crate::terminal_hyperlinks::strip_osc8(&text)
+}
+
+#[test]
+fn select_cursor_stands_out_on_only_the_current_wrapped_link() {
+    use KeyCode::*;
+
+    let url = "https://example.com/notes";
+    let (mut view, cells) = transcript(&format!("See {url}\n\n{url}"), /*width*/ 16);
+    assert!(view.begin_select_mode(&cells));
+    let mut frames = vec![highlighted_text(&mut view, &cells)];
+    for key in [Right, Up, Char('v'), Esc, Char('g')] {
+        view.handle_key(key.into(), &cells);
+        frames.push(highlighted_text(&mut view, &cells));
+    }
+    insta::assert_snapshot!(frames.join(" | "), @"https://exampl[e].com/notes | https://example[.]com/notes | h[t]tps://example.com/notes | t | h[t]tps://example.com/notes | S");
+}
+
+#[test]
+fn select_enter_opens_the_keyboard_cursor_link_unless_text_is_marked() {
+    let (mut view, cells) = transcript(
+        "[first](https://example.com/one) [wide 界 wrapped label](https://example.com/two)",
+        /*width*/ 14,
+    );
+    assert!(view.begin_select_mode(&cells));
+    view.handle_key(KeyCode::Char('g').into(), &cells);
+    view.handle_key(KeyCode::Char('e').into(), &cells);
+    view.render(view.area, &mut Buffer::empty(view.area), &cells);
+    let other = view
+        .area
+        .positions()
+        .find(|p| view.link_at(p.x, p.y).as_deref() == Some("https://example.com/two"))
+        .expect("second link");
+    view.handle_mouse(mouse(MouseEventKind::Moved, other.x, other.y), &cells);
+
+    let footer = view
+        .footer_with_navigation(/*width*/ 32, crate::motion::MotionMode::Reduced, "")
+        .unwrap();
+    insta::assert_snapshot!(footer.text.to_string(), @"enter open link · q close");
+    assert!(matches!(
+        view.handle_key(KeyCode::Enter.into(), &cells),
+        Some(ViewAction::OpenLink(url)) if url == "https://example.com/one"
+    ));
+    assert!(view.is_select_mode());
+
+    view.handle_key(KeyCode::Char('v').into(), &cells);
+    assert!(matches!(
+        view.handle_key(KeyCode::Enter.into(), &cells),
+        Some(ViewAction::CopyAndFollow(text)) if text == "t"
+    ));
 }
 
 #[test]
@@ -221,6 +472,135 @@ fn agent_activity_underlines_the_full_wrapped_label() {
         .collect::<Vec<_>>()
         .join("\n");
     insta::assert_snapshot!(picture);
+    assert!(view.begin_select_mode(&cells));
+    insta::assert_snapshot!(highlighted_text(&mut view, &cells), @"`/root/reviewer/verify_the_sidebar_lay[o]ut`");
+}
+
+#[test]
+fn terminal_file_links_resolve_visible_document_labels_without_reading_files() {
+    use crate::custom_terminal::osc8_hyperlink_parts;
+    use codex_utils_path_uri::PathUri;
+
+    crate::markdown_render::preferences::set_document_links(/*enabled*/ true);
+    let root = if cfg!(windows) {
+        "file:///C:"
+    } else {
+        "file://"
+    };
+    let cwd = PathUri::parse(&format!("{root}/project")).unwrap();
+    let (mut view, cells) = transcript(
+        &format!(
+            "[Report](../Draft%20%231.html) [Source](./lib.rs#L42) [Data]({root}/.cache/no-ext) \
+             [Installer](./setup.command) [Package](./setup.pkg) [Windows](./setup.msix) \
+             [Gzip](./bundle.tgz) [XZ](./bundle.tar.xz) [PDF](./report.pdf)"
+        ),
+        /*width*/ 48,
+    );
+    view.document_links = true;
+    let mut buf = Buffer::empty(view.area);
+    view.render(view.area, &mut buf, &cells);
+    let original = tests::text(&buf);
+    view.paint_terminal_file_links(&mut buf, &cwd, FileLinkHost::Pane);
+    assert_eq!(
+        crate::terminal_hyperlinks::strip_osc8(&tests::text(&buf)),
+        original
+    );
+    let mut links = Vec::<(String, &str)>::new();
+    for cell in &buf.content {
+        if let Some((url, symbol)) = osc8_hyperlink_parts(cell.symbol()) {
+            if let Some((label, last)) = links.last_mut()
+                && *last == url
+            {
+                label.push_str(symbol);
+            } else {
+                links.push((symbol.to_string(), url));
+            }
+        }
+    }
+    let summary = links
+        .into_iter()
+        .map(|(label, url)| format!("{label} → {}", url.strip_prefix(root).unwrap()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!(summary, @"
+    Report → /Draft%20%231.html
+    Source → /project/lib.rs
+    Data → /.cache/no-ext
+    PDF → /project/report.pdf
+    ");
+    #[cfg(unix)]
+    {
+        let mut mux = Buffer::empty(view.area);
+        view.render(view.area, &mut mux, &cells);
+        view.paint_terminal_file_links(&mut mux, &cwd, FileLinkHost::Named("build-host".into()));
+        let first = mux
+            .content
+            .iter()
+            .find_map(|cell| osc8_hyperlink_parts(cell.symbol()));
+        assert_eq!(first, Some(("file://build-host/Draft%20%231.html", "R")));
+    }
+}
+
+#[test]
+fn transcript_file_clicks_use_the_target_and_keep_source_locations_in_the_reader() {
+    use crate::sidebar_file::transcript_action;
+
+    crate::markdown_render::preferences::set_document_links(/*enabled*/ true);
+    let (mut view, cells) = transcript(
+        "[README.md](./Q4%20Report.HTM) [Source](./index.html#L3) [Code](lib.rs) \
+         [Notes](docs.md) [Data](data.csv) [Plot](plot.png) [Demo](demo.gif) \
+         [Movie](clip.mp4) [Slides](slides.pptx) [PDF](file.pdf) [Zip](out.tar.gz) \
+         [Installer](setup.exe) [Package](setup.pkg) [Windows](setup.MSIX) \
+         [Gzip](bundle.tgz) [XZ](bundle.TAR.xz) [Other](file.unknown)",
+        /*width*/ 120,
+    );
+    view.document_links = true;
+    view.render(view.area, &mut Buffer::empty(view.area), &cells);
+    let regions: Vec<_> = view
+        .visible_document_links()
+        .map(|(area, _)| area)
+        .collect();
+    let mut actions = Vec::new();
+    for area in regions {
+        view.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), area.x, area.y),
+            &cells,
+        );
+        let Some(ViewAction::OpenDocument(link)) = view.handle_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), area.x, area.y),
+            &cells,
+        ) else {
+            panic!("expected a document at {area:?}");
+        };
+        let destination = |images| {
+            transcript_action(&link, images)
+                .map_or_else(|| "Sidebar".to_string(), |action| format!("{action:?}"))
+        };
+        let mut line = format!("{} → {}", link.path, destination(true));
+        if destination(true) != destination(false) {
+            line.push_str(&format!(" ({} without graphics)", destination(false)));
+        }
+        actions.push(line);
+    }
+    insta::assert_snapshot!(actions.join("\n"), @"
+    ./Q4 Report.HTM → OpenBrowser
+    ./index.html → Sidebar
+    lib.rs → Sidebar
+    docs.md → Sidebar
+    data.csv → Sidebar
+    plot.png → Sidebar (OpenDefault without graphics)
+    demo.gif → OpenDefault
+    clip.mp4 → OpenDefault
+    slides.pptx → OpenDefault
+    file.pdf → OpenDefault
+    out.tar.gz → Reveal
+    setup.exe → Reveal
+    setup.pkg → Reveal
+    setup.MSIX → Reveal
+    bundle.tgz → Reveal
+    bundle.TAR.xz → Reveal
+    file.unknown → Sidebar
+    ");
 }
 
 #[test]
@@ -240,20 +620,40 @@ fn workspace_file_links_show_the_title_with_subtle_hover_and_open_the_same_locat
     view.render(area, &mut idle, &cells);
     let title = ScreenPosition::new(area.x + 3, area.y);
     let path = ScreenPosition::new(area.x + 13, area.y);
+    let targets = view
+        .visible_document_links()
+        .map(|(rect, destination)| {
+            let label = rect
+                .positions()
+                .map(|point| idle[point].symbol())
+                .collect::<String>();
+            (label, destination)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        targets,
+        vec![
+            ("Guide".to_string(), "./guide.md"),
+            ("./guide.md:3:2".to_string(), "./guide.md")
+        ]
+    );
     let mut observations = vec![
         crate::transcript_view::tests::text(&idle)
             .trim()
             .to_string(),
     ];
 
+    let find_hit = (title.x + 1, title.y);
     for (name, point) in [("title", title), ("filename", path)] {
         let mut hovered = idle.clone();
-        view.paint_document_links(&mut hovered, Some(point));
+        hovered[find_hit].modifier.insert(Modifier::REVERSED);
+        TranscriptView::paint_link_hover(&mut hovered, &view.link_areas_at(point));
         observations.push(format!(
-            "{name}: underline={}, hover bold={}, background unchanged={}",
+            "{name}: underline={}, hover reversed={}, background unchanged={}, Find hit={:?}",
             hovered[point].modifier.contains(Modifier::UNDERLINED),
-            hovered[point].modifier.contains(Modifier::BOLD),
+            hovered[point].modifier.contains(Modifier::REVERSED),
             hovered[point].bg == idle[point].bg,
+            hovered[find_hit].modifier,
         ));
         view.handle_mouse(
             mouse(MouseEventKind::Down(MouseButton::Left), point.x, point.y),
@@ -275,9 +675,12 @@ fn workspace_file_links_show_the_title_with_subtle_hover_and_open_the_same_locat
     }
     insta::assert_snapshot!(observations.join("\n"), @"
     • Guide and ./guide.md:3:2
-    title: underline=true, hover bold=true, background unchanged=true
-    filename: underline=false, hover bold=true, background unchanged=true
+    title: underline=true, hover reversed=true, background unchanged=true, Find hit=BOLD | REVERSED
+    filename: underline=false, hover reversed=true, background unchanged=true, Find hit=UNDERLINED | REVERSED
     ");
+    assert!(view.begin_select_mode(&cells));
+    view.handle_key(KeyCode::Char('g').into(), &cells);
+    insta::assert_snapshot!(highlighted_text(&mut view, &cells), @"[G]uide");
 }
 
 #[test]

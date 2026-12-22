@@ -13,6 +13,8 @@ pub(crate) use setup::run_guardian_review_session;
 
 #[path = "review_session_prompt.rs"]
 mod prompt_builder;
+pub(super) use prompt_builder::collect_prompt;
+pub(super) use prompt_builder::compose_prompt;
 
 #[path = "review_session_context.rs"]
 mod context_policy;
@@ -59,6 +61,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TokenUsage;
+use codex_protocol::turn_input::TurnStartOptions;
 use futures::future::BoxFuture;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -111,6 +114,7 @@ pub(crate) struct GuardianReviewSessionParams {
     // Checkpoint selection and thread-owned prompt evidence must use the same history.
     pub(crate) parent_history: ContextManager,
     pub(crate) spawn_config: Config,
+    pub(super) reviewer_header_model: Option<String>,
     pub(crate) node_repl_policy: GuardianNodeReplPolicy,
     pub(crate) request: GuardianApprovalRequest,
     pub(crate) category: GuardianScope,
@@ -127,11 +131,11 @@ pub(crate) type GuardianReviewSessionManager =
 
 /// Opaque host session handle. Its state belongs to the existing context builder.
 pub struct GuardianReviewSession {
-    session: Arc<Session>,
+    pub(super) session: Arc<Session>,
     io: SessionIo,
     cancel_token: CancellationToken,
     reuse_key: GuardianReviewSessionReuseKey,
-    state: Mutex<GuardianReviewState>,
+    pub(super) state: Arc<Mutex<GuardianReviewState>>,
 }
 
 fn had_prior_review_context(prompt_mode: &GuardianPromptMode) -> bool {
@@ -153,6 +157,7 @@ pub struct GuardianReviewSessionReuseKey {
     node_repl_auto_review_required: bool,
     node_repl_policy: String,
     model: Option<String>,
+    reviewer_header_model: Option<String>,
     model_provider_id: String,
     model_provider: ModelProviderInfo,
     model_context_window: Option<i64>,
@@ -198,6 +203,7 @@ impl GuardianReviewSessionReuseKey {
             node_repl_auto_review_required: false,
             node_repl_policy: String::new(),
             model: spawn_config.model.clone(),
+            reviewer_header_model: None,
             model_provider_id: spawn_config.model_provider_id.clone(),
             model_provider: spawn_config.model_provider.clone(),
             model_context_window: spawn_config.model_context_window,
@@ -241,6 +247,24 @@ impl GuardianReviewSessionReuseKey {
     }
 }
 
+pub(super) fn review_turn_start(
+    session: &Session,
+    context: &GuardianReviewContext,
+) -> TurnStartOptions {
+    let parent = context.turn();
+    let program = parent.cyber_access_program.filter(|_| {
+        crate::RequiredCyberAccessPrograms::for_thread(&session.services.thread_extension_data)
+            .is_none()
+    });
+    TurnStartOptions {
+        turn_trigger: Some("guardian_review".to_owned()),
+        cyber_access_program: codex_guardian_reviewer::guardian_cyber_access_program(program),
+        parent_turn_id: Some(parent.sub_id.clone()),
+        root_turn_id: parent.turn_metadata_state.root_turn_id(),
+        ..Default::default()
+    }
+}
+
 pub(super) fn review_turn(
     session: &Session,
     context: &GuardianReviewContext,
@@ -270,7 +294,6 @@ pub(super) fn review_turn(
         .and_then(|environment| environment.cwd().to_abs_path().ok())
         .unwrap_or_else(|| context.turn().config.cwd.clone());
 
-    let parent_turn = context.turn();
     codex_guardian_reviewer::ReviewerTurn {
         items,
         environments: codex_protocol::protocol::TurnEnvironmentSelections::new(
@@ -282,18 +305,22 @@ pub(super) fn review_turn(
         personality: config.personality,
         model: review_model.model.clone(),
         reasoning_effort: review_model.reasoning_effort.clone(),
-        cyber_access_program: parent_turn.cyber_access_program.filter(|_| {
-            crate::RequiredCyberAccessPrograms::for_thread(&session.services.thread_extension_data)
-                .is_none()
-        }),
+        start: review_turn_start(session, context),
         parent_response_id: context
             .parent_response
             .as_ref()
             .map(|parent| parent.id.clone()),
         deny_threshold_basis_points,
-        parent_turn_id: parent_turn.sub_id.clone(),
-        root_turn_id: parent_turn.turn_metadata_state.root_turn_id(),
     }
+}
+
+pub(super) fn has_full_transcript(history: &ContextManager) -> bool {
+    history.raw_items().any(|item| {
+        matches!(item, ResponseItem::Message { role, content, .. }
+        if role == "user" && content.iter().any(|content| {
+            matches!(content, ContentItem::InputText { text } if text == GUARDIAN_TRANSCRIPT_START)
+        }))
+    })
 }
 
 async fn run_review_on_session(
@@ -456,13 +483,7 @@ async fn run_review_on_session(
 
     let reviewer_history = review_session.session.clone_history().await;
     let reviewer_history_version = reviewer_history.history_version();
-    let reviewer_has_full_transcript = reviewer_history.raw_items().any(|item| {
-        matches!(item, ResponseItem::Message { role, content, .. }
-        if role == "user" && content.iter().any(|content| {
-            matches!(content, ContentItem::InputText { text }
-                if text == GUARDIAN_TRANSCRIPT_START)
-        }))
-    });
+    let reviewer_has_full_transcript = has_full_transcript(&reviewer_history);
     let (prompt_mode, last_admitted_node_repl_response_sequence, previous_transcript_source) = {
         let mut state = review_session.state.lock().await;
         state.pending_node_repl_evidence_admission = None;
@@ -482,18 +503,7 @@ async fn run_review_on_session(
                 analytics: analytics_result,
             };
         }
-        if !reviewer_has_full_transcript {
-            state.conversation.reset_transcript();
-            state.transcript_source = None;
-            state.last_admitted_node_repl_response_sequence = 0;
-        }
-
-        let prompt_mode = state
-            .conversation
-            .cursor()
-            .map_or(GuardianPromptMode::Full, |cursor| {
-                GuardianPromptMode::Delta { cursor }
-            });
+        let prompt_mode = state.transcript_mode(reviewer_has_full_transcript);
         (
             prompt_mode,
             state.last_admitted_node_repl_response_sequence,
@@ -562,7 +572,7 @@ async fn run_review_on_session(
                     // Final admission replaces this turn-start marker with the complete,
                     // budgeted context, including native encrypted messages and tool calls.
                     vec![codex_protocol::user_input::UserInput::Text {
-                        text: super::prompt::GUARDIAN_TRANSCRIPT_START.to_owned(),
+                        text: GUARDIAN_TRANSCRIPT_START.to_owned(),
                         text_elements: Vec::new(),
                     }]
                 }
@@ -595,7 +605,6 @@ async fn run_review_on_session(
             };
         }
     };
-    let transcript_cursor = prompt_items.transcript_cursor;
     let node_repl_evidence_admission = (prompt_items.node_repl_evidence_sequence
         > last_admitted_node_repl_response_sequence)
         .then_some(prompt_items.node_repl_evidence_sequence);
@@ -615,8 +624,14 @@ async fn run_review_on_session(
                 request,
                 evidence: PendingReviewContext {
                     context: prompt_items.context,
+                    optional: Default::default(),
                     elastic: params.spawn_config.guardian_sync_elastic_budget.clone(),
                 },
+                transcript: Some(ReviewTranscript {
+                    cursor: prompt_items.transcript_cursor,
+                    reviewer_version: reviewer_history_version,
+                    source: Some(transcript_source),
+                }),
                 node_repl_evidence_sequence: node_repl_evidence_admission,
             },
             deadline,
@@ -624,7 +639,7 @@ async fn run_review_on_session(
             &mut analytics_result,
         )
         .await;
-    let (turn_result, transcript_admitted) = match result {
+    let (turn_result, _) = match result {
         Ok(completed) => completed,
         Err(outcome) => {
             return ReviewSessionResult {
@@ -634,29 +649,9 @@ async fn run_review_on_session(
             };
         }
     };
-    let completed_review = matches!(
-        turn_result.outcome,
-        GuardianReviewSessionOutcome::Completed(_)
-    );
     review_session
         .record_verdict_usage(&token_usage_at_review_start, &mut analytics_result)
         .await;
-    if completed_review
-        || (transcript_admitted
-            && turn_result.turn_completed
-            && turn_result.disposition == SessionDisposition::Reusable)
-    {
-        let mut state = review_session.state.lock().await;
-        if completed_review {
-            state.conversation.complete_review(transcript_cursor);
-        } else {
-            // A failed inference still retains its input. Keep admission progress
-            // in sync without counting the failure as a completed review.
-            state.conversation.admit_transcript(transcript_cursor);
-        }
-        state.transcript_history_version = reviewer_history_version;
-        state.transcript_source = Some(transcript_source);
-    }
     ReviewSessionResult {
         outcome: turn_result.outcome,
         disposition: turn_result.disposition,
@@ -712,8 +707,7 @@ pub(super) async fn prepare_verdict_session(
             ..Default::default()
         })
         .await?;
-    if !context.turn().model_info().computer_use_review_required()
-        || category != GuardianScope::ComputerUse
+    if !context.model_info.computer_use_review_required() || category != GuardianScope::ComputerUse
     {
         return Ok(());
     }
@@ -751,7 +745,7 @@ pub(super) async fn prepare_verdict_session(
                 .await?;
             review_session
                 .session
-                .record_context_updates_and_set_reference_context_item(step_context.as_ref())
+                .record_step_context(step_context.as_ref(), /*with_input*/ false)
                 .await?;
             Ok(())
         });
@@ -787,20 +781,29 @@ fn finish_budgeted_verdict(
     turn
 }
 
+/// Transcript progress to record with the admitted review.
+pub(super) struct ReviewTranscript {
+    pub(super) cursor: codex_guardian_context::TranscriptCursor,
+    pub(super) reviewer_version: u64,
+    pub(super) source: Option<GuardianTranscriptSource>,
+}
+
 /// Input for one verdict, with the evidence that replaces the prompt marker at admission.
 pub(super) struct PreparedVerdictTurn {
     pub(super) request: codex_guardian_reviewer::ReviewerTurn,
     pub(super) evidence: PendingReviewContext,
+    pub(super) transcript: Option<ReviewTranscript>,
     pub(super) node_repl_evidence_sequence: Option<u64>,
 }
 
 impl GuardianReviewSession {
-    /// Capture the idle reviewer's model window before admitting a new action.
-    pub async fn fork_history(&self) -> InitialHistory {
-        InitialHistory::Forked(self.session.guardian_fork_history().await)
+    /// Pair the idle reviewer's window with its cursor before the next review starts.
+    pub async fn fork_snapshot(&self) -> GuardianReviewForkSnapshot {
+        let items = self.session.guardian_fork_history().await;
+        self.state.lock().await.fork_snapshot(items)
     }
 
-    /// Returns the turn result and whether prompt finalization consumed its evidence.
+    /// Returns the included optional input count, or None if finalization never admitted the request.
     pub(super) async fn run_sync_verdict(
         &self,
         context: &GuardianReviewContext,
@@ -808,7 +811,7 @@ impl GuardianReviewSession {
         deadline: ReviewDeadline,
         cancel: Option<&CancellationToken>,
         analytics: &mut GuardianReviewAnalyticsResult,
-    ) -> Result<(ReviewTurnResult, bool), GuardianReviewSessionOutcome> {
+    ) -> Result<(ReviewTurnResult, Option<usize>), GuardianReviewSessionOutcome> {
         let store = &self.session.services.thread_extension_data;
         let deny_threshold_basis_points = turn.request.deny_threshold_basis_points;
         let selection = Arc::new(ReviewResponseSelection::new(
@@ -826,7 +829,7 @@ impl GuardianReviewSession {
                 Arc::clone(&self.session),
                 context.review_execution.clone(),
             );
-        let result = async {
+        let result: Result<_, GuardianReviewSessionOutcome> = async {
             let id = codex_guardian_reviewer::start_review_turn(
                 self,
                 turn.request.into_request(),
@@ -857,14 +860,30 @@ impl GuardianReviewSession {
         .await;
         store.remove::<super::PendingReviewRouting>();
         store.remove::<ReviewResponseSelection>();
-        let admitted = store.remove::<PendingReviewContext>().is_none();
-        result.map(|turn| {
-            let telemetry = store
-                .get::<crate::guardian_review::ShadowReviewSession>()
-                .is_none()
-                .then_some(&context.turn().session_telemetry);
-            (selection.finish(turn, telemetry), admitted)
-        })
+        store.remove::<PendingReviewContext>();
+        let admitted = store
+            .remove::<super::AdmittedReviewInputs>()
+            .map(|accepted| accepted.0);
+        let telemetry = store
+            .get::<crate::guardian_review::ShadowReviewSession>()
+            .is_none()
+            .then_some(&context.turn().session_telemetry);
+        let result = selection.finish(result?, telemetry, analytics);
+        let completed = matches!(result.outcome, GuardianReviewSessionOutcome::Completed(_));
+        if let Some(transcript) = turn.transcript
+            && (completed
+                || (admitted.is_some()
+                    && result.turn_completed
+                    && result.disposition == SessionDisposition::Reusable))
+        {
+            self.state.lock().await.record_transcript(
+                transcript.cursor,
+                transcript.reviewer_version,
+                transcript.source,
+                completed,
+            );
+        }
+        Ok((result, admitted))
     }
 
     pub(super) fn analytics(

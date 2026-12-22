@@ -21,6 +21,7 @@ struct Comparison {
     telemetry: SessionTelemetry,
     started: Instant,
     scope: &'static str,
+    shadow_variant: &'static str,
     first: OnceLock<Verdict>,
 }
 
@@ -44,12 +45,14 @@ impl CohortSample {
     pub fn start(
         telemetry: &SessionTelemetry,
         category: GuardianScope,
+        shadow_variant: &'static str,
         started: Instant,
     ) -> [Self; 2] {
         let comparison = Arc::new(Comparison {
             telemetry: telemetry.clone(),
             started,
             scope: scope_tag(category),
+            shadow_variant,
             first: OnceLock::new(),
         });
         ["v2", "v3"].map(|version| Self {
@@ -107,14 +110,7 @@ impl CohortSample {
 
     fn report_result(&mut self, outcome: &str, reason: &str, elapsed: Option<Duration>) {
         self.reported = true;
-        report(
-            &self.comparison.telemetry,
-            self.comparison.scope,
-            self.version,
-            outcome,
-            reason,
-            elapsed,
-        );
+        report(&self.comparison, self.version, outcome, reason, elapsed);
     }
 }
 
@@ -139,22 +135,31 @@ impl Comparison {
             [verdict, first]
         };
         let scope = ("scope", self.scope);
+        let variant = ("shadow_variant", self.shadow_variant);
         let v2 = ("v2_outcome", live.outcome);
         let v3 = ("v3_outcome", shadow.outcome);
-        // GV2 may retry with new evidence after GV3 finishes. Disagreement rates
-        // should use only pairs with context_changed=false.
-        let changed = ("context_changed", bool_tag(live.context_changed));
+        // GV2 reports revalidation changes, GV3 reports subscribed inbox arrivals.
+        let live_changed = ("v2_context_changed", bool_tag(live.context_changed));
+        let shadow_changed = ("v3_context_changed", bool_tag(shadow.context_changed));
         let ready = ("v3_ready", bool_tag(shadow.elapsed <= live.elapsed));
         self.telemetry.counter(
             "codex.guardian_v3.shadow.pair",
             /*inc*/ 1,
-            &[scope, v2, v3, changed, ready],
+            &[scope, variant, v2, v3, live_changed, shadow_changed, ready],
         );
         for side in [live, shadow] {
             self.telemetry.record_duration(
                 "codex.guardian_v3.shadow.pair.duration_ms",
                 side.elapsed,
-                &[scope, v2, v3, changed, ("reviewer", side.version)],
+                &[
+                    scope,
+                    variant,
+                    v2,
+                    v3,
+                    live_changed,
+                    shadow_changed,
+                    ("reviewer", side.version),
+                ],
             );
         }
     }
@@ -173,16 +178,17 @@ fn scope_tag(category: GuardianScope) -> &'static str {
 }
 
 fn report(
-    telemetry: &SessionTelemetry,
-    scope: &str,
+    comparison: &Comparison,
     version: &str,
     outcome: &str,
     reason: &str,
     elapsed: Option<Duration>,
 ) {
+    let telemetry = &comparison.telemetry;
     let tags = [
         ("reviewer", version),
-        ("scope", scope),
+        ("scope", comparison.scope),
+        ("shadow_variant", comparison.shadow_variant),
         ("outcome", outcome),
         ("reason", reason),
     ];

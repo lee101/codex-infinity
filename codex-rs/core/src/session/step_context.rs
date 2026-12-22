@@ -11,6 +11,7 @@ use crate::session::step_settings::ResolvedStepSettings;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::router::ToolRouter;
+use codex_extension_api::AgentMessageRenderer;
 use codex_extension_api::ExtensionData;
 use codex_features::Feature;
 use codex_file_system::EnvironmentAccess;
@@ -22,6 +23,7 @@ use codex_otel::SessionTelemetry;
 use codex_plugin::ExecutorPluginHookSource;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::config_types::ModeKind;
+use codex_protocol::items::AgentMessageFormat;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::openai_models::PersistentTurnBudget;
 use codex_protocol::openai_models::ReasoningEffort;
@@ -39,6 +41,8 @@ pub(crate) struct WorkerSelfStop {
 /// Request-scoped state that may change between model sampling requests.
 #[derive(Clone)]
 pub(crate) struct StepContext {
+    /// Response that dispatched this step's tools, pinned for deferred invocations.
+    pub(crate) source_response_id: OnceLock<String>,
     /// Input prefix captured for this normal inference attempt, acknowledged with its output.
     pub(crate) sampled_through_sequence: Option<u64>,
     /// Input origin frozen when sampling begins; unrelated steers cannot retarget an issued tool.
@@ -78,9 +82,21 @@ pub(crate) struct StepContext {
     pub(crate) tool_router: Arc<ToolRouter>,
     /// The canonical AGENTS.md value observed with this environment snapshot.
     pub(crate) loaded_agents_md: Option<Arc<LoadedAgentsMd>>,
+    /// Selected after prompt preparation and shared across retries of this request.
+    pub(crate) renderer: Option<Arc<AgentMessageRenderer>>,
 }
 
 impl StepContext {
+    pub(super) fn token_budget_enabled(&self) -> bool {
+        self.turn.config.features.enabled(Feature::TokenBudget)
+            && self.settings.model_info.resolved_context_window().is_some()
+    }
+
+    /// History and Notes identify windows even when compaction uses summaries.
+    pub(super) fn needs_window_identity(&self) -> bool {
+        self.token_budget_enabled() || self.turn.config.history_notes().enabled()
+    }
+
     pub(super) fn persistent_turn_budget(&self) -> Option<&PersistentTurnBudget> {
         if self.turn.root_capabilities_restricted
             || self.settings.effective_reasoning_effort() != Some(ReasoningEffort::Persistent)
@@ -106,7 +122,8 @@ impl StepContext {
                 AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID => {
                     Some(Feature::IncrementalToolsLegacy)
                 }
-                GCP_PROVIDER_ID => Some(Feature::IncrementalToolsLegacyGcp),
+                // Custom Vertex catalogs can still use regular Responses with tools in history.
+                GCP_PROVIDER_ID => Some(Feature::IncrementalTools),
                 _ => None,
             }
         }
@@ -154,5 +171,13 @@ impl StepContext {
                 .effective_reasoning_effort()
                 .map(|effort| effort.to_string()),
         }
+    }
+
+    pub(crate) fn message_renderer_format(&self) -> Option<AgentMessageFormat> {
+        self.renderer.as_ref().map(|renderer| renderer.format)
+    }
+
+    pub(crate) fn message_renderer(&self) -> Option<(&AgentMessageRenderer, &CancellationToken)> {
+        Some((self.renderer.as_deref()?, &self.turn_cancellation))
     }
 }

@@ -24,6 +24,7 @@ use crate::app_event_sender::AppEventSender;
 use crate::key_hint;
 use crate::key_hint::ShortcutHint;
 use crate::line_truncation::line_width;
+use crate::line_truncation::span_width;
 use crate::line_truncation::truncate_line_with_ellipsis;
 use crate::line_truncation::truncate_line_with_ellipsis_if_overflow;
 use crate::motion::MotionMode;
@@ -252,7 +253,8 @@ impl StatusIndicatorWidget {
         StatusIndicator {
             row: self,
             timer,
-            show_interrupt_hint: self.show_interrupt_hint,
+            interrupt_binding: self.interrupt_binding.filter(|_| self.show_interrupt_hint),
+            escape_leaves_insert_mode: false,
         }
     }
 
@@ -284,15 +286,22 @@ impl StatusIndicatorWidget {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct StatusIndicator<'a> {
-    show_interrupt_hint: bool,
+    pub(crate) interrupt_binding: Option<ShortcutHint>,
+    escape_leaves_insert_mode: bool,
     row: &'a StatusIndicatorWidget,
     timer: &'a StatusTimer,
 }
 
 impl StatusIndicator<'_> {
+    pub(crate) fn with_insert_escape(mut self, escape_leaves_insert_mode: bool) -> Self {
+        self.escape_leaves_insert_mode = escape_leaves_insert_mode;
+        self
+    }
+
     pub(crate) fn without_interrupt_hint(mut self) -> Self {
-        self.show_interrupt_hint = false;
+        self.interrupt_binding = None;
         self
     }
 
@@ -307,21 +316,52 @@ impl StatusIndicator<'_> {
         // Fork: bullet-less status line; the activity indicator is never shown.
         let mut spans = Vec::with_capacity(5);
         spans.extend(row.header_spans(now, usize::from(width)));
-        if !spans.is_empty() {
-            spans.push(" ".into());
-        }
-        if self.show_interrupt_hint
-            && let Some(interrupt_binding) = row.interrupt_binding
-        {
-            spans.push(format!("({pretty_elapsed} • ").dim());
-            spans.extend(interrupt_binding.spans());
-            spans.push(" to interrupt)".dim());
+        if let Some(interrupt_binding) = self.interrupt_binding {
+            let mut shortcut = interrupt_binding.spans();
+            if self.escape_leaves_insert_mode && interrupt_binding.is_press(KeyCode::Esc.into()) {
+                shortcut.push(" twice".dim());
+            }
+            // Drop the timer first. When the compact shortcut fits, reserve it before
+            // trimming the heading, including when Vim insert mode adds "twice".
+            let width = usize::from(width);
+            let prefix = format!("({pretty_elapsed} • ");
+            let key_width = shortcut.iter().map(span_width).sum::<usize>();
+            let full_width = display_width(&prefix) + key_width + display_width(" to interrupt)");
+            let label_width = spans.iter().map(span_width).sum::<usize>() + 1;
+            let short_width = key_width + display_width("(: stop)");
+            // Keep the heading first if even the shortest instruction cannot fit by itself.
+            let (start, end) = if label_width + full_width <= width || width < short_width {
+                (prefix.dim(), " to interrupt)")
+            } else {
+                let compact_width = key_width + display_width("( to stop)");
+                // Save two more columns when that keeps the entire heading or shortcut.
+                let (suffix, hint_width) = if compact_width > width
+                    || (label_width + compact_width > width && label_width + short_width <= width)
+                {
+                    (": stop)", short_width)
+                } else {
+                    (" to stop)", compact_width)
+                };
+                spans = truncate_line_with_ellipsis_if_overflow(
+                    Line::from(spans),
+                    width.saturating_sub(hint_width + 1),
+                )
+                .spans;
+                ("(".dim(), suffix)
+            };
+            if !spans.is_empty() {
+                spans.push(" ".into());
+            }
+            spans.push(start);
+            spans.extend(shortcut);
+            spans.push(end.dim());
         } else {
-            spans.push(format!("({pretty_elapsed})").dim());
+            spans.push(format!(" ({pretty_elapsed})").dim());
         }
-        if let Some(message) = &row.inline_message {
-            // Keep optional context after elapsed/interrupt text so that core
-            // interrupt affordances stay in a fixed visual location.
+        // Don't let the overflow ellipsis of optional context replace part of the shortcut.
+        if let Some(message) = &row.inline_message
+            && spans.iter().map(span_width).sum::<usize>() < usize::from(width)
+        {
             spans.push(" · ".dim());
             spans.push(message.clone().dim());
         }
@@ -360,10 +400,13 @@ impl Renderable for StatusIndicator<'_> {
         if area.is_empty() {
             return;
         }
-        let animated = self.row.animations_enabled
-            && (self.row.effects.progress
-                || (self.row.effects.shimmer && !contains_rtl_or_arabic_number(self.row.header())));
-        let delay = if animated {
+        // Timer-only redraws can make screen readers repeat the entire status line.
+        // With animations off, elapsed time catches up on the next content or input redraw.
+        let delay = if !self.row.animations_enabled {
+            None
+        } else if self.row.effects.progress
+            || (self.row.effects.shimmer && !contains_rtl_or_arabic_number(self.row.header()))
+        {
             Some(Duration::from_millis(32))
         } else {
             self.timer.next_tick_delay(Instant::now())
@@ -404,13 +447,13 @@ mod tests {
     }
 
     #[test]
-    fn static_headers_schedule_clock_ticks_and_animated_headers_schedule_faster_frames() {
+    fn status_redraws_follow_animation_settings() {
         for (header, animations, progress, expected_ms) in [
-            ("Working", false, true, 1_000),
-            ("שלום עולם", true, false, 1_000),
-            ("Checking lines ١٢-٣٤", true, false, 1_000),
-            ("Working", true, false, 32),
-            ("שלום עולם", true, true, 32),
+            ("Working", false, true, None),
+            ("שלום עולם", true, false, Some(1_000)),
+            ("Checking lines ١٢-٣٤", true, false, Some(1_000)),
+            ("Working", true, false, Some(32)),
+            ("שלום עולם", true, true, Some(32)),
         ] {
             let (tx, _rx) = unbounded_channel();
             let (requester, mut requests) = FrameRequester::test_channel();
@@ -431,6 +474,10 @@ mod tests {
             row.with_timer(&timer)
                 .render(area, &mut Buffer::empty(area));
             let after = Instant::now();
+            let Some(expected_ms) = expected_ms else {
+                assert!(requests.is_empty());
+                continue;
+            };
             let requested = requests.try_recv().expect("scheduled frame");
             let interval = Duration::from_millis(expected_ms);
             assert!((before + interval..=after + interval).contains(&requested));
@@ -489,6 +536,25 @@ mod tests {
             .draw(|f| w.with_timer(&timer).render(f.area(), f.buffer_mut()))
             .expect("draw");
         insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn compact_hint_keeps_the_entire_heading_when_it_just_fits() {
+        let (tx, _rx) = unbounded_channel();
+        let row = StatusIndicatorWidget::new(
+            AppEventSender::new(tx),
+            FrameRequester::test_dummy(),
+            /*animations_enabled*/ false,
+            Default::default(),
+        );
+        let timer = StatusTimer::default();
+        let status = row.with_timer(&timer);
+        let rendered = |width| status.lines(width)[0].to_string();
+
+        assert_eq!(rendered(/*width*/ 21), "Working (esc to stop)");
+        assert_eq!(rendered(/*width*/ 19), "Working (esc: stop)");
+        assert_eq!(rendered(/*width*/ 11), "(esc: stop)");
+        assert_eq!(rendered(/*width*/ 6), "Worki…");
     }
 
     #[test]

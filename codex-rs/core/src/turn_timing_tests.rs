@@ -44,7 +44,10 @@ async fn turn_timing_state_records_ttft_only_once_per_turn() {
     state.mark_turn_started(Instant::now()).await;
     assert_eq!(
         state
-            .record_ttft_for_response_event(&ResponseEvent::Created { response_id: None })
+            .record_ttft_for_response_event(&ResponseEvent::Created {
+                response_id: None,
+                cyber_access_program: None
+            })
             .await,
         None
     );
@@ -76,6 +79,7 @@ async fn turn_timing_state_records_ttfm_independently_of_ttft() {
     assert!(
         state
             .record_ttfm_for_turn_item(&TurnItem::AgentMessage(AgentMessageItem {
+                file_environment: None,
                 moderation: None,
                 id: "msg-1".to_string(),
                 content: Vec::new(),
@@ -83,6 +87,8 @@ async fn turn_timing_state_records_ttfm_independently_of_ttft() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                content_format: None,
+                rendering: None,
             }))
             .await
             .is_some()
@@ -90,6 +96,7 @@ async fn turn_timing_state_records_ttfm_independently_of_ttft() {
     assert_eq!(
         state
             .record_ttfm_for_turn_item(&TurnItem::AgentMessage(AgentMessageItem {
+                file_environment: None,
                 moderation: None,
                 id: "msg-2".to_string(),
                 content: Vec::new(),
@@ -97,6 +104,8 @@ async fn turn_timing_state_records_ttfm_independently_of_ttft() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                content_format: None,
+                rendering: None,
             }))
             .await,
         None

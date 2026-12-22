@@ -171,7 +171,9 @@ async fn responses_stream_parses_items_and_completed_end_to_end() -> Result<()> 
 
     match &events[2] {
         ResponseEvent::Completed {
+            interrupted: false,
             response_id,
+            cyber_access_program: None,
             engine_timing,
             token_usage,
             usage_metadata,

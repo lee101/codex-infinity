@@ -8,6 +8,7 @@ use crate::connection_manager::tests::create_test_tool;
 use crate::mcp::tests::test_mcp_config;
 use codex_connectors::ConnectorRuntimeContextKey;
 use codex_connectors::ConnectorRuntimeManager;
+use codex_rmcp_client::ToolCallTimeout;
 use pretty_assertions::assert_eq;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -51,6 +52,7 @@ async fn start_overlapping_apps_clients(
             sharing_declined: None,
             server_capabilities: Arc::default(),
             is_codex_apps_mcp_server: true,
+            session_tags: Default::default(),
             startup_timeout,
             tx_event: None,
             elicitation_requests: elicitation_requests.clone(),
@@ -120,7 +122,7 @@ async fn overlapping_apps_startups_share_tools_and_keep_their_own_connections() 
             "lookup".into(),
             /*arguments*/ None,
             |_| Ok(None),
-            Some(DEFAULT_TOOL_TIMEOUT),
+            ToolCallTimeout::from(Some(DEFAULT_TOOL_TIMEOUT)),
             || Ok(()),
         )
         .await?;

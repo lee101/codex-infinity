@@ -50,6 +50,7 @@ opentelemetry_sdk = { workspace = true, features = [
     "logs",
     "metrics",
     "rt-tokio",
+    "spec_unstable_metrics_views",
     "testing",
     "trace",
 ] }
@@ -82,3 +83,6 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 seccompiler = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tokio-rustls = { workspace = true }

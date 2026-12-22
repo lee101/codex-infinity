@@ -9,8 +9,8 @@
 //! call site.
 //!
 //! A [`ModelClientSession`] is created per turn and is used to stream one or more Responses API
-//! requests during that turn. It caches a Responses WebSocket connection (opened lazily) and stores
-//! per-turn state such as the `x-codex-turn-state` token used for sticky routing.
+//! requests during that turn. It reuses the Responses HTTP pool or WebSocket connection and
+//! stores per-turn state such as the `x-codex-turn-state` token used for sticky routing.
 //! Cached connections, incremental response state, and turn routing are discarded when auth
 //! ownership changes.
 //!
@@ -31,10 +31,13 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
+mod http_transport;
 mod response_delivery;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
 
+pub(crate) use http_transport::ResponsesTurnState;
+use http_transport::TransportPreparation;
 use response_delivery::ResponseDelivery;
 
 use crate::CodexResponsesHeaders;
@@ -135,7 +138,7 @@ use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::client_common::ResponseStream;
 use crate::client_common::SamplingStream;
-use crate::client_common::provider_allows_service_tier;
+use crate::client_common::service_tier_for_request;
 use crate::context::BaseInstructionsFragment;
 use crate::context::ContextualUserFragment;
 use crate::cyber_access_program;
@@ -144,7 +147,7 @@ use crate::responses_metadata::CLIENT_SESSION_VIRTUAL_HEADER;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::subagent_header_value;
-use crate::session::turn_context::PredictionSource;
+use crate::session::cyber_fallback;
 use crate::session::turn_context::TurnContext;
 use crate::util::emit_feedback_auth_recovery_tags;
 use codex_feedback::FeedbackRequestTags;
@@ -391,9 +394,8 @@ pub struct ModelClient {
     budget_policy: Option<crate::rollout_budget::ThreadBudgetPolicy>,
     executed_tool_calls: Option<ExecutedToolCalls>,
     // Resolved once when the session is created, like other session feature flags.
-    api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
+    cyber_policy: cyber_access_program::SessionPolicy,
     required_cyber_access_programs: Option<Arc<cyber_access_program::RequiredCyberAccessPrograms>>,
-    pub(crate) prediction_source: Option<Arc<PredictionSource>>,
 }
 
 /// A turn-scoped streaming session created from a [`ModelClient`].
@@ -415,9 +417,9 @@ pub struct ModelClientSession {
     websocket_session: WebsocketSession,
     /// Startup keeps the generation it checked out. Only a real request can adopt a newer one.
     websocket_generation: u64,
-    /// Turn state for sticky routing.
+    /// Turn state for HTTP pooling and sticky routing.
     ///
-    /// This is an `OnceLock` that stores the turn state value received from the server
+    /// A `OnceLock` stores the turn state value received from the server
     /// on turn start via the `x-codex-turn-state` response header. Once set, this value
     /// should be sent back to the server in the `x-codex-turn-state` request header for
     /// all subsequent requests within the same turn to maintain sticky routing.
@@ -426,7 +428,7 @@ pub struct ModelClientSession {
     /// keep sending it unchanged between turn requests (e.g., for retries, incremental
     /// appends, or continuation requests), and must not send it between different turns.
     /// An auth ownership change clears it so the new owner gets fresh routing state.
-    turn_state: Arc<OnceLock<String>>,
+    turn_state: ResponsesTurnState,
 }
 
 /// Executes HTTP Responses requests without owning a turn's WebSocket state.
@@ -763,10 +765,8 @@ impl ModelClient {
             request_contributors,
             budget_policy: None,
             executed_tool_calls: None,
-            api_key_cyber_access_programs:
-                cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+            cyber_policy: cyber_access_program::SessionPolicy::DETACHED,
             required_cyber_access_programs: None,
-            prediction_source: None,
         }
     }
 
@@ -794,13 +794,30 @@ impl ModelClient {
         self
     }
 
+    /// Stage-one extraction runs outside a thread. Give its dedicated client the
+    /// same access policy as the memory consolidation agent. Use the catalog
+    /// that resolved the extraction model, without inheriting a turn selection.
+    pub fn with_memory_access_policy(
+        mut self,
+        config: &crate::config::Config,
+        thread: &crate::CodexThread,
+    ) -> Self {
+        self.cyber_policy = cyber_access_program::SessionPolicy::for_session(
+            config,
+            &SessionSource::Internal(InternalSessionSource::MemoryConsolidation),
+            codex_extension_api::SessionIsolation::Inherit,
+            &thread.session.services.models_manager,
+        );
+        self
+    }
+
     pub(crate) fn with_session_context(
         mut self,
         prompt_cache_key: PromptCacheKey,
         session_id_override: Option<String>,
         event_sender: Sender<ProtocolEvent>,
         thread_extension_data: &codex_extension_api::ExtensionData,
-        api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
+        cyber_policy: cyber_access_program::SessionPolicy,
         required_cyber_access_programs: Option<
             Arc<cyber_access_program::RequiredCyberAccessPrograms>,
         >,
@@ -816,12 +833,36 @@ impl ModelClient {
             .get::<UsageAttributionPolicy>()
             .map(|policy| *policy)
             .unwrap_or_default();
-        self.api_key_cyber_access_programs = api_key_cyber_access_programs;
+        self.cyber_policy = cyber_policy;
         self.required_cyber_access_programs = required_cyber_access_programs;
-        // Consume the startup binding. Only a parent's live source can be invalidated
-        // by a later change to that parent's active model.
-        self.prediction_source = thread_extension_data.remove();
         self
+    }
+
+    fn request_access_programs(
+        &self,
+        prompt: &Prompt,
+        setup: &CurrentClientSetup,
+        generation_model: Option<&ModelInfo>,
+    ) -> Result<Option<codex_api::AccessPrograms>> {
+        if let Some(saved) = &prompt.saved_program
+            && setup.auth_owner.as_ref() != Some(saved.validate()?)
+        {
+            return Err(CodexErr::TurnAborted);
+        }
+        let programs = self.cyber_policy.resolve(
+            setup.auth.as_ref(),
+            prompt
+                .retry_route
+                .as_ref()
+                .map(|_| cyber_fallback::TARGET_PROGRAM)
+                .or(prompt.cyber_access_program),
+            // A host requirement or saved choice must never be satisfied by a default.
+            generation_model.filter(|_| {
+                self.required_cyber_access_programs.is_none() && prompt.saved_program.is_none()
+            }),
+        )?;
+        self.validate_required_cyber_access_program(programs)?;
+        Ok(programs)
     }
 
     pub(crate) fn validate_required_cyber_access_program(
@@ -895,9 +936,12 @@ impl ModelClient {
         }
         ModelClientSession {
             client: self.clone(),
+            turn_state: ResponsesTurnState::new(
+                websocket_session.auth_owner.clone(),
+                /*token*/ None,
+            ),
             websocket_session,
             websocket_generation,
-            turn_state: Arc::new(OnceLock::new()),
         }
     }
 
@@ -945,6 +989,7 @@ impl ModelClient {
 
     async fn realtime_client_setup(
         &self,
+        provider_info: &ModelProviderInfo,
         auth_context: &codex_model_provider::ProviderAuthContext,
         http_client_factory: HttpClientFactory,
         base_url: Option<&str>,
@@ -956,7 +1001,7 @@ impl ModelClient {
         let mut info = ModelProviderInfo {
             name: OPENAI_PROVIDER_NAME.to_owned(),
             aws: None,
-            ..self.state.provider.info().clone()
+            ..provider_info.clone()
         };
         if let Some(headers) = headers {
             info.http_headers = Some(
@@ -1056,18 +1101,14 @@ impl ModelClient {
                 &setup.api_provider.headers,
             )
             .await?;
-            setup.api_auth = provider
-                .compose_auth(codex_model_provider::ResolvedProviderAuth {
-                    credential: Some(selected.auth().clone()),
-                    auth: selected.clone().into_auth_provider(*mode),
-                    agent_identity_telemetry: setup.agent_identity_telemetry.clone(),
-                    runtime: Some(selected.clone()),
-                })
-                .await?
-                .auth;
+            let mut resolved =
+                codex_model_provider::ResolvedProviderAuth::for_runtime(selected.clone(), *mode);
+            resolved.agent_identity_telemetry = setup.agent_identity_telemetry.clone();
+            let resolved = provider.compose_auth(resolved).await?;
+            setup.auth_owner = resolved.auth_owner(/*primary*/ None);
+            setup.api_auth = resolved.auth;
             setup.auth = Some(selected.auth().clone());
             setup.auth_revision = Some(selected.change_state().generation);
-            setup.auth_owner = Some(selected.auth_owner().clone());
             setup.runtime_id = Some(selected.runtime().id().to_string());
             setup.http_client_factory = selected
                 .bind_http_client_factory(setup.http_client_factory)
@@ -1089,6 +1130,7 @@ impl ModelClient {
     ) -> Result<RealtimeWebrtcCallStart> {
         let mut setup = self
             .realtime_client_setup(
+                self.state.provider.info(),
                 auth_context,
                 http_client_factory,
                 api_provider_override
@@ -1108,6 +1150,7 @@ impl ModelClient {
         }
         let sideband = self
             .realtime_client_setup(
+                self.state.provider.info(),
                 auth_context,
                 setup.http_client_factory.clone(),
                 Some(sideband_base_url),
@@ -1138,8 +1181,14 @@ impl ModelClient {
         auth_context: &codex_model_provider::ProviderAuthContext,
         http_client_factory: HttpClientFactory,
     ) -> Result<(SharedAuthProvider, ApiHeaderMap, HttpClientFactory)> {
+        let provider = self.state.provider.info();
+        // Voice Backend must not inherit gateway credentials, headers or query parameters.
+        let voice_backend_provider = crate::is_voice_backend_url(base_url)
+            .then(|| ModelProviderInfo::create_openai_provider(Some(base_url.to_owned())));
+        let provider = voice_backend_provider.as_ref().unwrap_or(provider);
         let setup = self
             .realtime_client_setup(
+                provider,
                 auth_context,
                 http_client_factory,
                 Some(base_url),
@@ -1147,6 +1196,16 @@ impl ModelClient {
                 /*call_setup*/ None,
             )
             .await?;
+        if voice_backend_provider.is_some()
+            && !setup
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.is_chatgpt_auth() && auth.get_account_id().is_some())
+        {
+            return Err(CodexErr::InvalidRequest(
+                "Voice Backend requires a signed-in ChatGPT account".into(),
+            ));
+        }
         if let Some(header_value) = self.generate_attestation_header_for().await {
             extra_headers.insert(X_OAI_ATTESTATION_HEADER, header_value);
         }
@@ -1255,7 +1314,8 @@ impl ModelClient {
         use_responses_lite: bool,
         session_attribution_route_allowed: bool,
     ) -> HashMap<String, String> {
-        let mut client_metadata = responses_metadata.client_metadata(include_internal);
+        let mut client_metadata =
+            responses_metadata.client_metadata(&self.state.originator, include_internal);
         if matches!(
             responses_metadata.request_kind,
             Some(CodexResponsesRequestKind::Turn)
@@ -1328,6 +1388,33 @@ impl ModelClient {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_responses_request(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        effort: Option<ReasoningEffortConfig>,
+        summary: ReasoningSummaryConfig,
+        service_tier: Option<String>,
+        responses_metadata: &CodexResponsesMetadata,
+        include_internal: bool,
+    ) -> Result<ResponsesApiRequest> {
+        let mut request = self.build_responses_request_base(
+            prompt,
+            model_info,
+            effort,
+            summary,
+            service_tier,
+            responses_metadata,
+            include_internal,
+        )?;
+        request.client_metadata =
+            Some(responses_metadata.client_metadata(&self.state.originator, include_internal));
+        Ok(request)
+    }
+
+    // WebSocket frames fill in client metadata after connection setup, when the latest
+    // workspace information is available. Avoid serializing the tool inventory twice.
+    #[allow(clippy::too_many_arguments)]
+    fn build_responses_request_base(
         &self,
         prompt: &Prompt,
         model_info: &ModelInfo,
@@ -1449,11 +1536,8 @@ impl ModelClient {
             &prompt.output_schema,
             prompt.output_schema_strict,
         );
-        let service_tier = model_info
-            .service_tier_for_request(service_tier)
-            .filter(|tier| {
-                provider_allows_service_tier(self.state.provider.info(), model_info, tier)
-            });
+        let service_tier =
+            service_tier_for_request(self.state.provider.info(), model_info, service_tier);
         if !include_internal {
             let captures_result_bodies = self.captures_result_bodies();
             for item in &mut input {
@@ -1471,7 +1555,6 @@ impl ModelClient {
                 }
             }
         }
-        let client_metadata = responses_metadata.client_metadata(include_internal);
         let request = ResponsesApiRequest {
             model: codex_models_manager::model_info::wire_model(&model_info.slug).to_string(),
             input,
@@ -1489,7 +1572,7 @@ impl ModelClient {
                 .prompt_cache_ttl
                 .map(|ttl| codex_api::PromptCacheOptions { ttl }),
             text,
-            client_metadata: Some(client_metadata),
+            client_metadata: None,
             access_programs: None,
             request_country: Default::default(),
         };
@@ -1867,6 +1950,17 @@ impl ModelClientSession {
         self.websocket_session.continuation_reset_reason = Some(reason);
     }
 
+    /// A new route cannot continue the original server response or reuse its
+    /// sticky routing token. Keep this session's auth and transport policy.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the sampling loop in the next PR")
+    )]
+    pub(crate) fn begin_model_fallback(&mut self) {
+        self.websocket_session.reset(Some("model_change"));
+        self.turn_state = ResponsesTurnState::new(self.client.auth_owner(), /*token*/ None);
+    }
+
     pub(crate) fn inference_tools_changed(&self, tools: &Arc<[ToolSpec]>) -> bool {
         let previous = self
             .client
@@ -1926,11 +2020,11 @@ impl<'a> ResponsesHttpExecutor<'a> {
 
 impl ModelClientSession {
     pub(crate) fn turn_state_with_auth_owner(&self) -> (Option<String>, Option<AuthOwner>) {
-        let owner = self.websocket_session.auth_owner.clone();
+        let owner = self.turn_state.owner.clone();
         let turn_state = owner
             .as_ref()
             .is_none_or(AuthOwner::is_current)
-            .then(|| self.turn_state.get().cloned())
+            .then(|| self.turn_state.token.get().cloned())
             .flatten();
         (turn_state, owner)
     }
@@ -2145,10 +2239,11 @@ impl ModelClientSession {
         };
         let needs_new = self.websocket_session.connection.is_none() || reset_reason.is_some();
         // Resolving an external auth provider can change ownership during client setup.
-        let owner_changed = self.websocket_session.auth_owner != auth_owner
-            || auth_owner.as_ref().is_some_and(|owner| !owner.is_current());
-        if owner_changed {
-            self.turn_state = Arc::new(OnceLock::new());
+        let stale_owner = auth_owner.as_ref().is_some_and(|owner| !owner.is_current());
+        let owner_changed = self.websocket_session.auth_owner != auth_owner || stale_owner;
+        // HTTP fallback may already have installed the new owner's routing token.
+        if self.turn_state.owner != auth_owner || stale_owner {
+            self.turn_state = ResponsesTurnState::new(auth_owner.clone(), /*token*/ None);
         }
 
         if needs_new || owner_changed {
@@ -2261,7 +2356,7 @@ impl ResponsesHttpExecutor<'_> {
     )]
     pub(crate) async fn stream_responses_http(
         &self,
-        turn_state: &Arc<OnceLock<String>>,
+        turn_state: &mut ResponsesTurnState,
         expected_auth_owner: Option<AuthOwner>,
         event_sender: Option<&Sender<ProtocolEvent>>,
         prompt: &Arc<Prompt>,
@@ -2287,6 +2382,10 @@ impl ResponsesHttpExecutor<'_> {
             }) {
                 return Err(CodexErr::TurnAborted);
             }
+            if turn_state.owner != client_setup.auth_owner {
+                *turn_state =
+                    ResponsesTurnState::new(client_setup.auth_owner.clone(), /*token*/ None);
+            }
             let include_internal = self
                 .client
                 .state
@@ -2301,7 +2400,6 @@ impl ResponsesHttpExecutor<'_> {
                 &responses_headers,
             );
             tracing::Span::current().record("api.path", "/responses");
-            let transport = client_setup.http_transport("/responses")?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -2319,7 +2417,7 @@ impl ResponsesHttpExecutor<'_> {
             let compression = self.responses_request_compression(client_setup.auth.as_ref());
             let mut options = self
                 .build_responses_options(
-                    turn_state,
+                    &turn_state.token,
                     responses_metadata,
                     compression,
                     model_info.use_responses_lite,
@@ -2357,13 +2455,9 @@ impl ResponsesHttpExecutor<'_> {
                     .extra_headers
                     .insert(X_CODEX_ROUTING_HINT_HEADER, header_value);
             }
-            request.access_programs = cyber_access_program::for_auth(
-                client_setup.auth.as_ref(),
-                prompt.cyber_access_program,
-                self.client.api_key_cyber_access_programs,
-            )?;
-            self.client
-                .validate_required_cyber_access_program(request.access_programs)?;
+            request.access_programs =
+                self.client
+                    .request_access_programs(prompt, &client_setup, Some(model_info))?;
             let history_ids = inference_trace.stripped_output_ids(&request.input);
             self.client
                 .prepare_response_items_for_request(&mut request.input);
@@ -2382,9 +2476,14 @@ impl ResponsesHttpExecutor<'_> {
             }
             let thread_id = self.client.state.thread_id.to_string();
             let kind = codex_extension_api::ModelRequestKind::Generation;
-            crate::model_request::check_budget(&self.client.request_contributors, &thread_id, kind)
-                .await?;
-            // An account switch during the check requires fresh request setup.
+            let contributors = &self.client.request_contributors;
+            crate::model_request::check_budget(contributors, &thread_id, kind).await?;
+            let (transport, preparation) = turn_state.http.for_request(&client_setup).await?;
+            // Another turn may have exhausted the budget during blocking work.
+            if preparation == TransportPreparation::Blocking {
+                crate::model_request::check_budget(contributors, &thread_id, kind).await?;
+            }
+            // An account switch during transport preparation or the budget check requires fresh setup.
             if client_setup
                 .auth_owner
                 .as_ref()
@@ -2400,6 +2499,13 @@ impl ResponsesHttpExecutor<'_> {
                 kind,
                 &mut request.client_metadata,
             );
+            cyber_fallback::mark_request(
+                prompt.retry_route.as_deref(),
+                client_setup.auth_owner.as_ref(),
+                &request.model,
+                request.access_programs,
+                &mut request.client_metadata,
+            )?;
             let inference_trace_attempt = inference_trace.start_attempt();
             inference_trace_attempt.add_request_headers(&mut options.extra_headers);
             if let Some(input) = tool_metadata::bounded_input(&request, &request.input) {
@@ -2407,17 +2513,6 @@ impl ResponsesHttpExecutor<'_> {
                     recorder.invalidate_wire_inventory_loss(&request.input, &input);
                 }
                 request.input = input;
-            }
-            // Validate each Core dispatch, including after auth recovery. HTTP retries
-            // and redirects are part of the same in-flight request.
-            if let Some(prediction) = &self.client.prediction_source {
-                prediction
-                    .validate(
-                        client_setup.auth_owner.as_ref(),
-                        model_info,
-                        request.access_programs,
-                    )
-                    .await?;
             }
             let client = ApiResponsesClient::new(
                 transport,
@@ -2430,6 +2525,7 @@ impl ResponsesHttpExecutor<'_> {
                 result_body_destination.as_ref(),
                 &request.input,
             );
+            let http_completed = turn_state.http.start_request();
             let stream_result = client
                 .stream_request_with_observer(request, options, |wire| {
                     inference_trace_attempt.record_started(
@@ -2452,6 +2548,7 @@ impl ResponsesHttpExecutor<'_> {
                         client: Arc::clone(&self.client.state),
                         interceptors,
                         continuation: None,
+                        http_completed,
                     });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2575,6 +2672,7 @@ impl ModelClientSession {
                 client: Arc::clone(&self.client.state),
                 interceptors,
                 continuation: None,
+                http_completed: None,
             }),
             Err(error) => {
                 inference_trace_attempt.record_failed(
@@ -2658,7 +2756,7 @@ impl ModelClientSession {
                 pending_retry,
             )
             .map_err(|error| self.client.state.provider.map_api_error(error))?;
-            let mut request = self.client.build_responses_request(
+            let mut request = self.client.build_responses_request_base(
                 prompt,
                 model_info,
                 sampling.reasoning_effort.clone(),
@@ -2673,13 +2771,11 @@ impl ModelClientSession {
             if is_guardian_reviewer(&responses_headers) {
                 request.service_tier = None;
             }
-            request.access_programs = cyber_access_program::for_auth(
-                client_setup.auth.as_ref(),
-                prompt.cyber_access_program,
-                self.client.api_key_cyber_access_programs,
+            request.access_programs = self.client.request_access_programs(
+                prompt,
+                &client_setup,
+                (!warmup).then_some(model_info),
             )?;
-            self.client
-                .validate_required_cyber_access_program(request.access_programs)?;
             let mut websocket_metadata = responses_metadata.clone();
             websocket_metadata.routing_hint = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
@@ -2755,16 +2851,6 @@ impl ModelClientSession {
                 }
             }
 
-            if let Some(prediction) = &self.client.prediction_source {
-                prediction
-                    .validate(
-                        self.websocket_session.auth_owner.as_ref(),
-                        model_info,
-                        request.access_programs,
-                    )
-                    .await?;
-            }
-
             // An upgrade or a reused connection can finish setup after startup was invalidated.
             if warmup && !self.is_websocket_generation_active() {
                 return Ok(WebsocketStreamOutcome::FallbackToHttp);
@@ -2780,7 +2866,7 @@ impl ModelClientSession {
                 model_info.use_responses_lite,
                 session_attribution_route_allowed,
             );
-            if let Some(turn_state) = self.turn_state.get() {
+            if let Some(turn_state) = self.turn_state.token.get() {
                 client_metadata.insert(X_CODEX_TURN_STATE_HEADER.to_string(), turn_state.clone());
             }
             let (continuation, mode, reason, previous_item_type, current_item_type) =
@@ -2890,6 +2976,13 @@ impl ModelClientSession {
                 kind,
                 &mut ws_payload.client_metadata,
             );
+            cyber_fallback::mark_request(
+                prompt.retry_route.as_deref(),
+                self.websocket_session.auth_owner.as_ref(),
+                ws_payload.model,
+                ws_payload.access_programs,
+                &mut ws_payload.client_metadata,
+            )?;
             let mut ws_request = ResponsesWsRequest::ResponseCreate(ws_payload);
             stamp_ws_stream_request_start_ms(&mut ws_request);
             let ResponsesWsRequest::ResponseCreate(payload) = &ws_request;
@@ -2945,7 +3038,7 @@ impl ModelClientSession {
                 .stream_request_with_observer(
                     ws_request,
                     self.websocket_session.connection_reused(),
-                    Some(Arc::clone(&self.turn_state)),
+                    Some(Arc::clone(&self.turn_state.token)),
                     |wire| {
                         inference_trace_attempt.record_started(
                             wire.clone(),
@@ -3001,6 +3094,7 @@ impl ModelClientSession {
                 client: Arc::clone(&self.client.state),
                 interceptors,
                 continuation: Some(last_response_tx),
+                http_completed: None,
             };
             self.websocket_session.last_response_rx = Some(last_response_rx);
             return Ok(WebsocketStreamOutcome::Stream(Box::new(stream)));
@@ -3184,7 +3278,7 @@ impl ModelClientSession {
 
                 ResponsesHttpExecutor::new(&self.client)
                     .stream_responses_http(
-                        &self.turn_state,
+                        &mut self.turn_state,
                         /*expected_auth_owner*/ None,
                         self.client.event_sender.as_ref(),
                         prompt,
@@ -3397,6 +3491,7 @@ pub(crate) struct OpenedModelResponse {
     client: Arc<ModelClientState>,
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
     continuation: Option<oneshot::Sender<LastResponse>>,
+    http_completed: Option<oneshot::Sender<()>>,
 }
 
 impl OpenedModelResponse {
@@ -3430,6 +3525,21 @@ impl OpenedModelResponse {
             .boxed()
         } else {
             self.stream.boxed()
+        };
+        // Interceptors can replace events. Only the provider can confirm completion.
+        let provider_stream = if let Some(tx) = self.http_completed {
+            let mut completed = Some(tx);
+            provider_stream
+                .inspect(move |event| {
+                    if matches!(event, Ok(ResponseEvent::Completed { .. }))
+                        && let Some(tx) = completed.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                })
+                .boxed()
+        } else {
+            provider_stream
         };
         let events = crate::model_request::intercept_stream(provider_stream, self.interceptors);
         let mut stream = map_response_events(
@@ -3508,7 +3618,6 @@ where
             };
             let event = match event {
                 Ok(ResponseEvent::OutputItemDone(mut item)) => {
-                    provider.normalize_completed_output_item(&mut item);
                     // Assign IDs after interceptors, which may replace provider items.
                     // Reuse the added event's ID so tracing and the harness agree.
                     if item.id().is_none_or(|id| id.is_empty()) {
@@ -3525,7 +3634,9 @@ where
                     Ok(ResponseEvent::OutputItemDone(item))
                 }
                 Ok(ResponseEvent::Completed {
+                    interrupted,
                     response_id,
+                    cyber_access_program,
                     token_usage,
                     usage_metadata,
                     reasoning_removals,
@@ -3550,7 +3661,9 @@ where
                     }
                     items_added = Vec::new();
                     Ok(ResponseEvent::Completed {
+                        interrupted,
                         response_id,
+                        cyber_access_program,
                         token_usage,
                         usage_metadata,
                         reasoning_removals,

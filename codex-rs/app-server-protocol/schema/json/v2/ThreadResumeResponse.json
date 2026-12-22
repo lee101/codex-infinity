@@ -773,6 +773,10 @@
       ],
       "type": "string"
     },
+    "EnvironmentPathUri": {
+      "description": "A registered environment and absolute file path, serialized as `env://<registered-id>/<path>`. The host is the full, lowercase ID. A second leading slash in the path introduces a UNC server and share. Chat aliases are not stable enough to store here.",
+      "type": "string"
+    },
     "FileUpdateChange": {
       "properties": {
         "diff": {
@@ -783,6 +787,17 @@
         },
         "path": {
           "type": "string"
+        },
+        "pathUri": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentPathUri"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Older servers omit this field."
         }
       },
       "required": [
@@ -945,6 +960,15 @@
         }
       ]
     },
+    "FunctionCallOutputKind": {
+      "description": "How the sender classifies a tool output for display. This grants no authority.",
+      "enum": [
+        "toolResult",
+        "delegation",
+        "automation"
+      ],
+      "type": "string"
+    },
     "GitInfo": {
       "properties": {
         "branch": {
@@ -1035,6 +1059,16 @@
       "properties": {
         "path": {
           "$ref": "#/definitions/LegacyAppPathString"
+        },
+        "pathUri": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentPathUri"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "sha256": {
           "description": "Lowercase SHA-256 of the file bytes read before image normalization.",
@@ -1186,6 +1220,38 @@
         "lineStart",
         "note",
         "path"
+      ],
+      "type": "object"
+    },
+    "MessageFileEnvironment": {
+      "description": "Environment selected for resolving file links when an assistant message was written. These paths describe the originating computer and confer no access to its files.",
+      "properties": {
+        "cwd": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LegacyAppPathString"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Working directory of the originating step, used to resolve relative links. Earlier messages may contain only workspace roots."
+        },
+        "environmentId": {
+          "type": "string"
+        },
+        "workspaceRoots": {
+          "description": "Absolute workspace roots in the originating computer's native path format.",
+          "items": {
+            "$ref": "#/definitions/LegacyAppPathString"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "environmentId",
+        "workspaceRoots"
       ],
       "type": "object"
     },
@@ -1355,6 +1421,16 @@
         },
         {
           "properties": {
+            "movePathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentPathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "move_path": {
               "type": [
                 "string",
@@ -2023,6 +2099,18 @@
               ],
               "default": null
             },
+            "fileEnvironment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/MessageFileEnvironment"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "File location captured with this message. Older history may lack this information."
+            },
             "id": {
               "type": "string"
             },
@@ -2092,6 +2180,21 @@
           "properties": {
             "id": {
               "type": "string"
+            },
+            "isSteer": {
+              "description": "A delivery to an active turn can be a prompt, but cannot open its summary.",
+              "type": "boolean"
+            },
+            "kind": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FunctionCallOutputKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sender-provided classification. Absent or null for unclassified outputs."
             },
             "name": {
               "type": "string"
@@ -2666,6 +2769,16 @@
             "path": {
               "$ref": "#/definitions/LegacyAppPathString"
             },
+            "pathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentPathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "type": {
               "enum": [
                 "imageView"
@@ -2782,6 +2895,24 @@
               "anyOf": [
                 {
                   "$ref": "#/definitions/AbsolutePathBuf"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Absolute spelling on the producing machine, which can run another OS."
+            },
+            "savedPathDisplay": {
+              "description": "Original spelling for display only when the file's machine is unknown and the legacy savedPath field cannot represent the path on this OS.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "savedPathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentPathUri"
                 },
                 {
                   "type": "null"

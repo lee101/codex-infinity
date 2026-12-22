@@ -2,15 +2,24 @@
 //! Native retries take a new reservation under the original verdict deadline.
 use super::super::*;
 use super::PreparedApproval;
+use crate::guardian::ShadowTranscript;
 use crate::guardian::input_budget::PendingReviewContext;
+use crate::guardian::prompt::GuardianTranscriptHistory;
 use crate::guardian::review_session::PreparedVerdictTurn;
+use crate::guardian::review_session::ReviewTranscript;
+use crate::guardian::review_session::collect_prompt;
+use crate::guardian::review_session::compose_prompt;
 use crate::guardian::review_session::ensure_guardian_followup_reminder;
+use crate::guardian::review_session::has_full_transcript;
 use crate::guardian::review_session::prepare_verdict_session;
 use crate::guardian::review_session::review_turn;
+use crate::guardian::review_session::review_turn_start;
 use crate::guardian_review::AttachedReviewer;
 use crate::guardian_review::PreparedAssessment;
 use crate::guardian_review::ReviewPreparationError;
+use codex_extension_api::ConversationHistorySnapshot;
 use codex_guardian_context::ComposedContext;
+use codex_guardian_context::HistoryScope;
 use codex_guardian_reviewer::GuardianReviewSessionOutcome;
 use codex_guardian_reviewer::SessionDisposition;
 use codex_guardian_reviewer::should_retry_guardian_review;
@@ -45,6 +54,7 @@ pub(super) async fn root_history_version(
 pub(super) struct AttachedApproval {
     provider: Arc<dyn AttachedReviewer>,
     config: GuardianReviewSessionConfig,
+    posts_at_start: Option<u64>,
     first: Mutex<Option<Box<dyn PreparedAssessment>>>,
 }
 
@@ -57,7 +67,17 @@ impl AttachedApproval {
         cancel: &CancellationToken,
     ) -> Result<Self, ReviewPreparationError> {
         let prepare = async {
-            let config = guardian_review_session_config(parent, context, provider.retrieval())
+            let retrieval = provider.retrieval();
+            // Text mail cannot replay an encrypted proposal. Reject it before reserving
+            // a conversation with a different connector or namespace.
+            if matches!(
+                retrieval,
+                crate::guardian_review::ReviewRetrieval::PersistentShadow(_)
+            ) && context.encrypted_mcp_call.is_some()
+            {
+                return Err(ReviewPreparationError::ReviewerUnavailable);
+            }
+            let config = guardian_review_session_config(parent, context, retrieval)
                 .await
                 .map_err(|_| ReviewPreparationError::ReviewerUnavailable)?;
             let reserved =
@@ -65,6 +85,7 @@ impl AttachedApproval {
             Ok(Self {
                 provider,
                 config,
+                posts_at_start: None,
                 first: Mutex::new(Some(reserved)),
             })
         };
@@ -87,6 +108,7 @@ impl AttachedApproval {
             parent.clone(),
             context.clone(),
             config.spawn_config.clone(),
+            config.reviewer_header_model.clone(),
             &parent.clone_history().await,
             &config.node_repl_policy,
             /*uses_root_evidence*/ false,
@@ -101,6 +123,7 @@ impl AttachedApproval {
         parent: &Arc<Session>,
         approval: &PreparedApproval,
         reasons: &ApprovalRequestReasons,
+        actor_history: Option<Arc<dyn ConversationHistorySnapshot>>,
         deadline: ReviewDeadline,
         cancel: &CancellationToken,
     ) -> (GuardianReviewOutcome, GuardianReviewAnalyticsResult) {
@@ -108,6 +131,7 @@ impl AttachedApproval {
             super::CodexErrorDetails::Timeout => GuardianReviewSessionOutcome::TimedOut,
             _ => GuardianReviewSessionOutcome::Aborted,
         };
+        let config = &self.config;
         let mut reservation = None;
         let mut analytics = GuardianReviewAnalyticsResult::without_session();
         let mut usage_at_start = None;
@@ -133,15 +157,91 @@ impl AttachedApproval {
                 .map_err(|err| GuardianReviewSessionOutcome::PromptBuildFailed(err.into()))?,
             };
             let model = reservation.insert(model);
-            let config = &self.config;
+            let optional = model.take_optional_inputs();
             let runtime = model.runtime();
             analytics = runtime.analytics(
                 &config.review_model,
-                config.default_reasoning_effort.as_ref(),
+                config.model_info.default_reasoning_level.as_ref(),
                 &config.spawn_config.model_provider_id,
                 model.session_kind(),
                 model.has_prior_review_context(),
             );
+            // A shadow sample can answer several callers. Do not charge it to each one.
+            let mail = model.shadow_mail();
+            if mail.is_none() {
+                usage_at_start = Some(runtime.token_usage_baseline().await);
+                if model.has_prior_review_context() {
+                    ensure_guardian_followup_reminder(runtime, config.deny_threshold_basis_points)
+                        .await;
+                }
+                prepare_verdict_session(
+                    runtime,
+                    &approval.context,
+                    approval.category,
+                    &config.node_repl_policy,
+                )
+                .await
+                .map_err(GuardianReviewSessionOutcome::PromptBuildFailed)?;
+            }
+            let mut shadow = None;
+            if let Some(history) = actor_history {
+                let scope = if mail.is_some() {
+                    HistoryScope::ShadowMail
+                } else {
+                    HistoryScope::Actor
+                };
+                let collected = collect_prompt(
+                    parent,
+                    &approval.context,
+                    reasons,
+                    &approval.request,
+                    &config.spawn_config,
+                    GuardianTranscriptHistory::Actor(history.as_ref(), scope),
+                    /*reviewed_sequence*/ 0,
+                )
+                .await
+                .map_err(GuardianReviewSessionOutcome::PromptBuildFailed)?;
+                // Once the transcript owns the evidence, the shadow can stop
+                // pinning the agent's history window while it waits for a verdict.
+                drop(history);
+                if mail.is_some() {
+                    shadow = Some(Arc::new(ShadowTranscript {
+                        capture: collected,
+                        state: Arc::clone(&runtime.state),
+                    }));
+                } else {
+                    let window = runtime.session.clone_history().await;
+                    let reviewer_has_full_transcript = has_full_transcript(&window);
+                    let mode = runtime
+                        .state
+                        .lock()
+                        .await
+                        .transcript_mode(reviewer_has_full_transcript);
+                    let prompt = compose_prompt(
+                        &config.spawn_config,
+                        &runtime.session,
+                        &config.model_info,
+                        &window,
+                        std::borrow::Cow::Owned(collected),
+                        mode,
+                    )
+                    .await
+                    .map_err(GuardianReviewSessionOutcome::PromptBuildFailed)?;
+                    let transcript = ReviewTranscript {
+                        cursor: prompt.transcript_cursor,
+                        reviewer_version: window.history_version(),
+                        source: None,
+                    };
+                    return Ok((
+                        runtime,
+                        mail,
+                        prompt.context,
+                        optional,
+                        Some(transcript),
+                        None,
+                    ));
+                }
+            }
             let action = crate::guardian::prompt::planned_action(
                 &approval.request,
                 reasons.retry.clone().or_else(|| reasons.approval.clone()),
@@ -161,59 +261,84 @@ impl AttachedApproval {
                 approval.context.native_agent_history_enabled(),
             )
             .map_err(|err| GuardianReviewSessionOutcome::PromptBuildFailed(err.into()))?;
-            let request = review_turn(
-                parent,
-                &approval.context,
-                &config.spawn_config,
-                &config.review_model,
-                // Final admission replaces the turn-start marker with the typed action and permissions.
-                vec![UserInput::Text {
-                    text: super::super::super::prompt::GUARDIAN_TRANSCRIPT_START.to_owned(),
-                    text_elements: Vec::new(),
-                }],
-                config.deny_threshold_basis_points,
-            );
-            let turn = PreparedVerdictTurn {
-                request,
-                evidence: PendingReviewContext {
-                    context: action_context,
-                    elastic: config.spawn_config.guardian_sync_elastic_budget.clone(),
-                },
-                node_repl_evidence_sequence: None,
-            };
-            usage_at_start = Some(runtime.token_usage_baseline().await);
-            if model.has_prior_review_context() {
-                ensure_guardian_followup_reminder(runtime, config.deny_threshold_basis_points)
-                    .await;
-            }
-            prepare_verdict_session(
-                runtime,
-                &approval.context,
-                approval.category,
-                &config.node_repl_policy,
-            )
-            .await
-            .map_err(GuardianReviewSessionOutcome::PromptBuildFailed)?;
-            Ok((runtime, turn))
+            Ok((runtime, mail, action_context, optional, None, shadow))
         };
         let prepared = run_before_review_deadline(deadline, Some(cancel), prepare).await;
         let result = async {
-            let (runtime, turn) = prepared??;
-            // Let the runner interrupt and drain the turn before it finalizes a provisional denial.
-            let (turn, _) = runtime
-                .run_sync_verdict(
-                    &approval.context,
-                    turn,
+            let (runtime, mail, action_context, optional, transcript, shadow) = prepared??;
+            let (outcome, disposition, included) = if let Some(mail) = mail {
+                let review_id = approval.context.review_id.as_deref().ok_or_else(|| {
+                    GuardianReviewSessionOutcome::PromptBuildFailed(anyhow::anyhow!(
+                        "Missing Guardian review ID"
+                    ))
+                })?;
+                let action = crate::guardian::input_budget::PreparedReviewContext::prepare(
+                    action_context,
+                    config.spawn_config.guardian_sync_elastic_budget.as_ref(),
+                    &[],
+                )
+                .map_err(|e| GuardianReviewSessionOutcome::PromptBuildFailed(e.into()))?
+                .enforce_budget(
+                    codex_guardian_context::RequestBudget {
+                        max_input_tokens: crate::guardian_review::SHADOW_MAIL_TOKENS,
+                        existing_context_tokens: 0,
+                    },
+                    codex_guardian_context::HistoryTruncation::Preserve,
+                )
+                .map_err(|_| GuardianReviewSessionOutcome::InputBudgetExceeded)?;
+                let outcome = run_before_review_deadline(
                     deadline,
                     Some(cancel),
-                    &mut analytics,
+                    mail.review(
+                        review_id,
+                        review_turn_start(parent, &approval.context),
+                        config.deny_threshold_basis_points,
+                        action.into_messages(),
+                        shadow,
+                    ),
                 )
                 .await?;
+                (outcome, SessionDisposition::Reusable, 0)
+            } else {
+                let request = review_turn(
+                    parent,
+                    &approval.context,
+                    &config.spawn_config,
+                    &config.review_model,
+                    // Final admission replaces the turn-start marker with the typed action and permissions.
+                    vec![UserInput::Text {
+                        text: super::super::super::prompt::GUARDIAN_TRANSCRIPT_START.to_owned(),
+                        text_elements: Vec::new(),
+                    }],
+                    config.deny_threshold_basis_points,
+                );
+                let turn = PreparedVerdictTurn {
+                    request,
+                    evidence: PendingReviewContext {
+                        context: action_context,
+                        optional,
+                        elastic: config.spawn_config.guardian_sync_elastic_budget.clone(),
+                    },
+                    transcript,
+                    node_repl_evidence_sequence: None,
+                };
+                // Let the runner interrupt and drain the turn before it finalizes a provisional denial.
+                let (turn, admitted) = runtime
+                    .run_sync_verdict(
+                        &approval.context,
+                        turn,
+                        deadline,
+                        Some(cancel),
+                        &mut analytics,
+                    )
+                    .await?;
+                (turn.outcome, turn.disposition, admitted.unwrap_or_default())
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(GuardianReviewSessionOutcome::Aborted),
                 _ = deadline.wait() => {
-                    if !turn.outcome.is_recovered_denial() {
+                    if !outcome.is_recovered_denial() {
                         return Err(GuardianReviewSessionOutcome::TimedOut);
                     }
                 }
@@ -223,16 +348,19 @@ impl AttachedApproval {
                     }
                 }
             }
-            if let GuardianReviewSessionOutcome::Completed(Ok(Some(response))) = &turn.outcome
+            if let GuardianReviewSessionOutcome::Completed(Ok(Some(response))) = &outcome
                 && response.assessment().is_ok()
             {
+                if let Some(before) = self.posts_at_start {
+                    analytics.context_changed = self.provider.subscribed_post_count() != before;
+                }
                 analytics.verdict_validated_at = Some(std::time::Instant::now());
             }
-            Ok((turn.outcome, turn.disposition))
+            Ok((outcome, disposition, included))
         }
         .await;
-        let (outcome, disposition) =
-            result.unwrap_or_else(|outcome| (outcome, SessionDisposition::Discard));
+        let (outcome, disposition, included) =
+            result.unwrap_or_else(|outcome| (outcome, SessionDisposition::Discard, 0));
         let Some(model) = reservation else {
             return (outcome.into(), analytics);
         };
@@ -264,7 +392,7 @@ impl AttachedApproval {
         } else {
             disposition
         };
-        model.finish(disposition);
+        model.finish(disposition, included);
         (outcome, analytics)
     }
 }

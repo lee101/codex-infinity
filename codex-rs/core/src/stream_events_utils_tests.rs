@@ -6,21 +6,28 @@ use super::handle_non_tool_response_item;
 use super::handle_output_item_done;
 use super::last_assistant_message_from_item;
 use super::response_item_may_include_external_context;
+use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
 use crate::session::tests::tool_registry_for_test_step;
+use crate::session::tests::update_selected_settings_for_test;
+use crate::session::tests::update_turn_settings_for_test;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_context::TurnEnvironment;
 use crate::tools::ToolRouter;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::turn_diff_tracker::TurnDiffTracker;
+use codex_exec_server::Environment;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::TurnItemContributor;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_protocol::ResponseItemId;
+use codex_protocol::config_types::ModeKind;
 use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::MessageFileEnvironment;
 use codex_protocol::items::TurnItem;
 use codex_protocol::memory_citation::MemoryCitation;
 use codex_protocol::models::ContentItem;
@@ -30,6 +37,8 @@ use codex_protocol::models::LocalShellExecAction;
 use codex_protocol::models::LocalShellStatus;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathUri;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
@@ -162,21 +171,124 @@ fn external_context_pollution_items_exclude_local_tool_calls() {
     );
 }
 
+fn remote_message_step(turn: &TurnContext, cwd: &str, roots: &[&str]) -> TurnEnvironmentSnapshot {
+    let local = turn
+        .initial_environments
+        .resolve_env(/*target*/ None)
+        .unwrap();
+    let mut selection = local.selection.clone();
+    selection.environment_id = "cloud".to_string();
+    selection.cwd = PathUri::parse(cwd).unwrap();
+    let mut remote = TurnEnvironment::new(
+        selection,
+        local.config_origin,
+        Arc::new(
+            Environment::create_for_tests(Some("ws://127.0.0.1:8765".to_string()))
+                .expect("remote environment"),
+        ),
+        /*shell*/ None,
+    );
+    remote.config_mut().workspace_roots = roots
+        .iter()
+        .map(|root| PathUri::parse(root).unwrap())
+        .collect();
+    TurnEnvironmentSnapshot::from_ready([remote])
+}
+
+#[tokio::test]
+async fn message_file_environment_distinguishes_missing_and_lossy_paths() {
+    let (_session, turn_context) = make_session_and_context().await;
+    let valid = "file:///workspace";
+    let invalid = "file:///workspace/%FF";
+    let location = |cwd, roots: &[&str]| {
+        remote_message_step(&turn_context, cwd, roots).message_file_environment()
+    };
+    assert_eq!(location(valid, &[invalid]), None);
+    assert_eq!(location(invalid, &[valid]), None);
+
+    // With no configured roots, the cwd is the root. A literal U+FFFD is lossless.
+    let cwd = LegacyAppPathString::from_string("/workspace/\u{FFFD}");
+    assert_eq!(
+        location("file:///workspace/%EF%BF%BD", &[]),
+        Some(MessageFileEnvironment {
+            environment_id: String::from("cloud"),
+            cwd: Some(cwd.clone()),
+            workspace_roots: vec![cwd],
+        }),
+    );
+}
+
+#[tokio::test]
+async fn message_file_environment_uses_the_step_snapshot_at_start_and_completion() {
+    let (session, turn_context) = make_session_and_context().await;
+    let turn_context = Arc::new(turn_context);
+    let mut step = StepContext::for_test(Arc::clone(&turn_context));
+    let step = Arc::make_mut(&mut step);
+    step.environments = remote_message_step(
+        &turn_context,
+        "file:///workspace/repo/src",
+        &[
+            "file:///workspace/repo",
+            "file:///workspace/%FF",
+            "file:///workspace/image%20assets",
+        ],
+    );
+    // The session has local helpers, but this step selected a remote executor.
+    let item = assistant_output_text("![image](./image.png)");
+    let store = ExtensionData::new(turn_context.sub_id.clone());
+    let started =
+        handle_non_tool_response_item(&session, TurnItemContributorPolicy::Skip, &item, step)
+            .await
+            .expect("started message");
+    let completed = finalize_non_tool_response_item(
+        &session,
+        TurnItemContributorPolicy::Run(&store),
+        &item,
+        step,
+    )
+    .await
+    .expect("completed message");
+    let expected = Some(MessageFileEnvironment {
+        environment_id: "cloud".to_string(),
+        cwd: Some(LegacyAppPathString::from_string("/workspace/repo/src")),
+        workspace_roots: vec![
+            LegacyAppPathString::from_string("/workspace/repo"),
+            LegacyAppPathString::from_string("/workspace/image assets"),
+        ],
+    });
+    for item in [started, completed.turn_item] {
+        let TurnItem::AgentMessage(message) = item else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(message.file_environment, expected);
+    }
+
+    assert_eq!(
+        turn_context.initial_environments.message_file_environment(),
+        None
+    );
+    step.environments.push_ready(
+        turn_context
+            .initial_environments
+            .resolve_env(/*target*/ None)
+            .unwrap()
+            .clone(),
+    );
+    assert_eq!(step.environments.message_file_environment(), None);
+}
+
 #[tokio::test]
 async fn handle_non_tool_response_item_strips_citations_from_assistant_message() {
-    let (session, _) = make_session_and_context().await;
+    let (session, turn_context) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn_context));
     let item = assistant_output_text(
         "hello<oai-mem-citation><citation_entries>\nMEMORY.md:1-2|note=[x]\n</citation_entries>\n<rollout_ids>\n019cc2ea-1dff-7902-8d40-c8f6e5d83cc4\n</rollout_ids></oai-mem-citation> world",
     );
 
-    let turn_item = handle_non_tool_response_item(
-        &session,
-        TurnItemContributorPolicy::Skip,
-        &item,
-        /*plan_mode*/ false,
-    )
-    .await
-    .expect("assistant message should parse");
+    let turn_item =
+        handle_non_tool_response_item(&session, TurnItemContributorPolicy::Skip, &item, &step)
+            .await
+            .expect("assistant message should parse");
 
     let TurnItem::AgentMessage(agent_message) = turn_item else {
         panic!("expected agent message");
@@ -252,18 +364,15 @@ async fn handle_non_tool_response_item_runs_turn_item_contributors_only_when_req
     builder.turn_item_contributor(Arc::new(TestTurnItemContributor));
     session.services.extensions = Arc::new(builder.build());
     let turn_store = ExtensionData::new(turn_context.sub_id.clone());
+    let step = StepContext::for_test(Arc::new(turn_context));
     let item = assistant_output_text(
         "hello<oai-mem-citation>ignored by memory parser</oai-mem-citation> world",
     );
 
-    let provisional_turn_item = handle_non_tool_response_item(
-        &session,
-        TurnItemContributorPolicy::Skip,
-        &item,
-        /*plan_mode*/ false,
-    )
-    .await
-    .expect("assistant message should parse");
+    let provisional_turn_item =
+        handle_non_tool_response_item(&session, TurnItemContributorPolicy::Skip, &item, &step)
+            .await
+            .expect("assistant message should parse");
 
     assert!(turn_store.get::<TurnItemContributorRan>().is_none());
     let TurnItem::AgentMessage(provisional_agent_message) = provisional_turn_item else {
@@ -275,7 +384,7 @@ async fn handle_non_tool_response_item_runs_turn_item_contributors_only_when_req
         &session,
         TurnItemContributorPolicy::Run(&turn_store),
         &item,
-        /*plan_mode*/ false,
+        &step,
     )
     .await
     .expect("assistant message should parse");
@@ -475,11 +584,19 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
 #[test_case::test_case(true; "plan_mode")]
 #[tokio::test]
 async fn finalized_turn_item_defers_mailbox_for_contributed_visible_text(plan_mode: bool) {
-    let (mut session, turn_context) = make_session_and_context().await;
+    let (mut session, mut turn_context) = make_session_and_context().await;
+    if plan_mode {
+        update_turn_settings_for_test(&mut turn_context, |settings| {
+            update_selected_settings_for_test(settings, |selected| {
+                selected.collaboration_mode.mode = ModeKind::Plan;
+            });
+        });
+    }
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
     builder.turn_item_contributor(Arc::new(RewriteAgentMessageContributor));
     session.services.extensions = Arc::new(builder.build());
     let turn_store = ExtensionData::new(turn_context.sub_id.clone());
+    let step = StepContext::for_test(Arc::new(turn_context));
     let mut item = assistant_output_text("<oai-mem-citation>hidden only</oai-mem-citation>");
     let ResponseItem::Message {
         internal_chat_message_metadata_passthrough,
@@ -496,7 +613,7 @@ async fn finalized_turn_item_defers_mailbox_for_contributed_visible_text(plan_mo
         &session,
         TurnItemContributorPolicy::Run(&turn_store),
         &item,
-        plan_mode,
+        &step,
     )
     .await
     .expect("assistant message should parse");
@@ -522,13 +639,14 @@ async fn finalized_turn_item_keeps_mailbox_open_for_nonterminal_text(phase: Mess
     builder.turn_item_contributor(Arc::new(RewriteAgentMessageContributor));
     session.services.extensions = Arc::new(builder.build());
     let turn_store = ExtensionData::new(turn_context.sub_id.clone());
+    let step = StepContext::for_test(Arc::new(turn_context));
     let item = assistant_output_text_with_phase("still working", Some(phase));
 
     let finalized = finalize_non_tool_response_item(
         &session,
         TurnItemContributorPolicy::Run(&turn_store),
         &item,
-        /*plan_mode*/ false,
+        &step,
     )
     .await
     .expect("assistant message should parse");

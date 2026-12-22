@@ -5,6 +5,7 @@ use super::managed_worktree_creation::check_background_terminals;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
 use crate::app_event::ManagedWorktreeTransition;
+use crate::app_server_session::StartupLaunchChoices;
 use crate::history_cell::McpInventoryLoadingCell as LoadingCell;
 use crate::terminal_visualization_instructions::with_terminal_visualization_instructions;
 
@@ -22,6 +23,7 @@ pub(super) struct ManagedWorktreeAttach {
     cwd: AbsolutePathBuf,
     name_error: Option<String>,
     selected_profile: Option<PermissionProfileSelection>,
+    worktree_choices: Option<StartupLaunchChoices>,
 }
 
 /// A /cd request awaiting a fresh event-loop iteration.
@@ -85,7 +87,7 @@ impl App {
             return Ok(());
         }
         if self.root_thread_id() != Some(source_thread_id)
-            || self.config.cwd.as_path() != source_cwd.as_path()
+            || self.chat_widget.config_ref().cwd.as_path() != source_cwd.as_path()
             || !self
                 .chat_widget
                 .can_change_working_directory(source_thread_id)
@@ -229,6 +231,17 @@ impl App {
         );
         let rollout = self.chat_widget.rollout_path();
         let mut has_rollout = rollout.as_deref().is_some_and(rollout_path_is_resumable);
+        let named_source = self
+            .chat_widget
+            .config_ref()
+            .permissions
+            .active_permission_profile()
+            .is_some_and(|p| !p.id.starts_with(':'));
+        if has_rollout && !is_new_worktree && named_source {
+            return self.working_directory_error(
+                "Changing directories with a named profile is not supported.",
+            );
+        }
         let channels = &self.threads.thread_event_channels;
         if !has_rollout
             && !is_new_worktree
@@ -273,6 +286,7 @@ impl App {
                 app_server,
                 &self.app_server_target,
                 &self.config.features,
+                thread_id,
                 tracked_ids.iter().copied(),
             )
             .await
@@ -314,6 +328,9 @@ impl App {
                 checkout.root.display()
             ));
         }
+        if is_new_worktree && let Err(error) = self.ensure_provider_save_complete(app_server) {
+            return self.working_directory_error(error.to_string());
+        }
         let mut destination_defaults = None;
         if !has_rollout
             || is_new_worktree
@@ -333,11 +350,13 @@ impl App {
             .await
             {
                 Ok(Some(defaults)) => {
-                    super::new_session::overlay_reasoning_summary(
-                        &mut config,
-                        &defaults.config,
-                        &self.cli_kv_overrides,
-                    );
+                    if !is_new_worktree {
+                        super::new_session::overlay_reasoning_summary(
+                            &mut config,
+                            &defaults.config,
+                            &self.cli_kv_overrides,
+                        );
+                    }
                     crate::projectless::apply_defaults(
                         &mut config,
                         &self.harness_overrides,
@@ -345,8 +364,7 @@ impl App {
                         &self.environment_manager,
                         &defaults,
                     );
-                    destination_defaults =
-                        Some((defaults.config.model_provider, defaults.config.model));
+                    destination_defaults = Some(defaults);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -366,14 +384,15 @@ impl App {
             .filter(|_| selected_profile.is_none())
             .filter(|profile| {
                 scope == RuntimePolicyOverrideScope::All
-                    || profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
+                    || profile.turn_override != RuntimePermissionProfileTurnOverride::Preserve
             })
             .cloned();
         if let Some(profile) = profile.as_ref()
-            && profile
-                .active_permission_profile
-                .as_ref()
-                .is_some_and(|active| !active.id.starts_with(':'))
+            && (profile.turn_override == RuntimePermissionProfileTurnOverride::DirectoryGuard
+                || profile
+                    .active_permission_profile
+                    .as_ref()
+                    .is_some_and(|active| !active.id.starts_with(':')))
             && (!profile.matches_config(&config)
                 || config.permissions.profile_workspace_roots()
                     != self.config.permissions.profile_workspace_roots())
@@ -423,10 +442,24 @@ impl App {
             Ok(keymap) => keymap,
             Err(error) => return self.chat_widget.add_error_message(error),
         };
+        let mut choices = StartupLaunchChoices::default();
         if !is_new_worktree {
             config.service_tier = self.chat_widget.configured_service_tier();
-        }
-        if is_new_worktree {
+        } else if destination_defaults.is_some() {
+            // Resolve the new checkout like /new before rechecking the source thread.
+            choices = match self
+                .new_session_execution(
+                    &mut config,
+                    app_server,
+                    &local_settings,
+                    destination_defaults.as_ref(),
+                )
+                .await
+            {
+                Ok(choices) => choices,
+                Err(error) => return self.working_directory_error(error.to_string()),
+            };
+        } else {
             apply_managed_new_thread_defaults(
                 &mut config,
                 app_server.managed_new_thread_defaults(),
@@ -472,6 +505,7 @@ impl App {
             app_server,
             &self.app_server_target,
             &self.config.features,
+            thread_id,
             tracked_ids,
         )
         .await
@@ -480,39 +514,113 @@ impl App {
         }
         has_rollout |= rollout.as_deref().is_some_and(rollout_path_is_resumable);
         let preserve_history = has_rollout && !is_new_worktree;
+        // A saved fork must retain restrictions. A fresh replacement uses destination defaults.
+        let source = self
+            .chat_widget
+            .confirmed_permissions
+            .as_ref()
+            .filter(|p| preserve_history && (selected_profile.is_none() || p.block_directory_fork))
+            .cloned();
+        if preserve_history && named_source {
+            return self.working_directory_error(
+                "Changing directories with a named profile is not supported.",
+            );
+        }
+        if let Some(parent) = &source {
+            // The legacy sandbox reply cannot confirm individual read denials.
+            let reviewer = self
+                .runtime_approvals_reviewer_override
+                .unwrap_or(parent.reviewer);
+            // Keep the destination's stricter policy for an untrusted project.
+            let policy_rejected = approval.is_none()
+                && !config.active_project.is_untrusted()
+                && config
+                    .permissions
+                    .approval_policy
+                    .set(parent.policy.to_core())
+                    .is_err();
+            let restrictions = self
+                .chat_widget
+                .config_ref()
+                .permissions
+                .permission_profile();
+            let requirements = config.config_layer_stack.requirements();
+            if policy_rejected
+                || parent.block_directory_fork
+                || restrictions
+                    .file_system_sandbox_policy()
+                    .has_denied_read_restrictions()
+                || requirements.approvals_reviewer.can_set(&reviewer).is_err()
+            {
+                return self
+                    .working_directory_error("Permission profile cannot be preserved by /cd.");
+            }
+            config.approvals_reviewer = reviewer;
+        }
+        let read_only = ActivePermissionProfile::read_only();
+        let inherited_profile = source
+            .as_ref()
+            .filter(|p| {
+                config.permissions.permission_profile() != &PermissionProfile::read_only()
+                    && (p.active.as_ref() == Some(&read_only)
+                        || p.profile.file_system_sandbox_policy()
+                            == PermissionProfile::read_only().file_system_sandbox_policy())
+            })
+            .map(|_| PermissionProfileSelection {
+                display_label: read_only.id.clone(),
+                profile_id: read_only.id,
+                approval_policy: Some(config.permissions.approval_policy.value().into()),
+                approvals_reviewer: Some(config.approvals_reviewer),
+            });
+        if inherited_profile.is_some()
+            && config
+                .permissions
+                .active_permission_profile()
+                .is_some_and(|p| !p.id.starts_with(':'))
+        {
+            return self.working_directory_error("Permission profile cannot be preserved by /cd.");
+        }
+        let fork_profile = selected_profile.as_ref().or(inherited_profile.as_ref());
         let transitioned = if preserve_history {
             app_server
                 .fork_thread_for_directory_change(
                     &local_settings,
                     config.clone(),
                     thread_id,
-                    selected_profile.as_ref(),
+                    fork_profile,
                 )
                 .await
         } else {
-            // Evaluate the actual destination after applying managed model defaults.
-            let destination_allows_persistent =
-                destination_defaults.is_some_and(|(default_provider, default_model)| {
+            if !is_new_worktree {
+                let prefs = destination_defaults.as_ref();
+                self.stage_new_model(
+                    app_server,
+                    &mut config,
+                    &mut choices,
+                    &local_settings,
+                    prefs,
+                );
+                choices.persistent_available = prefs.is_some_and(|defaults| {
                     let provider = app_server.explicit_model_provider(&config);
                     app_server.persistent_available_for_new_chat(
                         &config,
                         provider
                             .as_deref()
-                            .or(default_provider.as_deref())
+                            .or(defaults.config.model_provider.as_deref())
                             .unwrap_or(codex_model_provider_info::OPENAI_PROVIDER_ID),
-                        config.model.as_deref().or(default_model.as_deref()),
-                        Some(&self.model_catalog),
+                        config.model.as_deref().or(defaults.config.model.as_deref()),
                     )
                 });
+            }
+            choices.persistent_available &= self.chat_widget.persistent_mode_available()
+                && !self.chat_widget.waiting_for_luna_reserve();
             app_server
                 .start_thread_in_directory(
                     &local_settings,
                     &config,
                     selected_profile.as_ref(),
                     &self.harness_overrides.additional_writable_roots,
-                    destination_allows_persistent
-                        && self.chat_widget.persistent_mode_available()
-                        && !self.chat_widget.waiting_for_luna_reserve(),
+                    &choices,
                 )
                 .await
         };
@@ -521,7 +629,7 @@ impl App {
             Err(e) => return self.working_directory_error(format!("Failed to change: {e}")),
         };
         let session = &transitioned.session;
-        let permissions_match = if let Some(selected) = &selected_profile {
+        let permissions_match = if let Some(selected) = fork_profile {
             session
                 .active_permission_profile
                 .as_ref()
@@ -547,6 +655,32 @@ impl App {
                     .map(codex_utils_path_uri::PathUri::from_abs_path)
                     .collect::<Vec<_>>()
             || !permissions_match
+            || source.is_some_and(|parent| {
+                let Some(child) = &session.confirmed_permissions else {
+                    return true;
+                };
+                let Ok(destination) = cwd.canonicalize() else {
+                    return true;
+                };
+                let before = parent.profile.file_system_sandbox_policy();
+                let after = child.profile.file_system_sandbox_policy();
+                // Moving up can expose a nested repo's metadata even if both grants say workspace-write.
+                let roots = before.get_writable_roots_with_cwd(&parent.cwd.to_path_buf());
+                let exposes_metadata = roots.iter().any(|root| {
+                    root.root.starts_with(&destination)
+                        && root.protected_metadata_names.iter().any(|name| {
+                            after.can_write_local_path_with_cwd(&root.root.join(name), &destination)
+                        })
+                });
+                (child.profile.network_sandbox_policy().is_enabled()
+                    && !parent.profile.network_sandbox_policy().is_enabled())
+                    || (!before.has_full_disk_write_access()
+                        && (after.has_full_disk_write_access()
+                            || exposes_metadata
+                            || after.entries.iter().any(|entry| {
+                                entry.access.can_write() && !before.entries.contains(entry)
+                            })))
+            })
         {
             if session.thread_id != thread_id {
                 let _ = app_server.thread_unsubscribe(session.thread_id).await;
@@ -607,8 +741,11 @@ impl App {
             cwd,
             name_error,
             selected_profile,
+            worktree_choices: is_new_worktree.then_some(choices),
         };
         if managed_worktree.is_some() {
+            let id = attach.started.session.thread_id;
+            self.threads.overview.established_tasks.insert(id);
             // Let the large synchronous ChatWidget constructor run on a fresh event-loop stack.
             // Keep the old config paired with the old widget until the continuation runs.
             self.startup_protected_input_boundary = true;
@@ -632,7 +769,18 @@ impl App {
             cwd,
             name_error,
             selected_profile,
+            worktree_choices,
         } = attach;
+        let discovery = worktree_choices.map(|choices| {
+            (
+                choices
+                    .provider_fallback
+                    .and_then(|fallback| fallback.confirmed(&started.session)),
+                choices
+                    .provider_warning
+                    .and_then(|warning| warning.confirmed(&config, &started.session)),
+            )
+        });
         self.local_settings = local_settings;
         self.refresh_server_version_overview_notice(CODEX_CLI_VERSION);
         self.config = *config;
@@ -647,6 +795,10 @@ impl App {
         let (lineage, message) = (ThreadAttachPresentation::SessionLineage, None);
         if let Err(error) = attach_widget(self, tui, started, lineage, message).await {
             return self.working_directory_error(format!("Could not restore session: {error}"));
+        }
+        if let Some((fallback, warning)) = discovery {
+            self.provider_fallback = fallback;
+            self.finish_model_discovery(warning);
         }
         if selected_profile.is_some() {
             self.adopt_inherited_server_selection();

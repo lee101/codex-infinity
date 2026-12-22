@@ -26,6 +26,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use wildmatch::WildMatchPattern;
 
 use super::requirements_exec_policy::RequirementsExecPolicyToml;
@@ -37,13 +38,17 @@ use crate::ManagedHooksRequirementsToml;
 use crate::McpServerRequirement;
 use crate::PluginRequirementsToml;
 use crate::RequirementsExecPolicy;
+use crate::WorkspaceAnnouncementToml;
 use crate::browser_computer_use_requirements::BrowserUseRequirementsToml;
 use crate::browser_computer_use_requirements::ComputerUseRequirementsToml;
 use crate::config_toml::ConfigToml;
 use crate::mcp_requirements::validate_mcp_server_requirement;
 use crate::mcp_types::AppToolApproval;
+use crate::permissions_toml::CredentialFileRule;
 use crate::permissions_toml::CredentialPermissionsToml;
 use crate::permissions_toml::PermissionProfileToml;
+use crate::permissions_toml::PermissionsToml;
+use crate::permissions_toml::profile_ancestry;
 use crate::types::AuthCredentialsStoreMode;
 use crate::types::FeedbackConfigToml;
 use crate::types::OtelConfigToml;
@@ -209,6 +214,8 @@ pub struct ConfigRequirements {
     /// Managed network constraints derived from requirements.
     pub network: Option<Sourced<NetworkConstraints>>,
     pub application: Option<Sourced<ApplicationRequirementsToml>>,
+    /// Opaque managed policy. Only the workload grant command validates and uses it.
+    pub workload_grants: Option<Sourced<Arc<serde_json::Value>>>,
     /// Managed filesystem constraints derived from requirements.
     pub filesystem: Option<Sourced<FilesystemConstraints>>,
     /// Managed instructions included independently of ordinary developer instructions.
@@ -276,6 +283,7 @@ impl Default for ConfigRequirements {
             ),
             network: None,
             application: None,
+            workload_grants: None,
             filesystem: None,
             additional_developer_instructions: None,
             guardian_policy_config_source: None,
@@ -748,6 +756,7 @@ struct RawFilesystemRequirementsToml {
     workspace_roots: Option<serde::de::IgnoredAny>,
     filesystem: Option<serde::de::IgnoredAny>,
     network: Option<serde::de::IgnoredAny>,
+    credentials: Option<serde::de::IgnoredAny>,
 }
 
 impl<'de> Deserialize<'de> for FilesystemRequirementsToml {
@@ -763,6 +772,7 @@ impl<'de> Deserialize<'de> for FilesystemRequirementsToml {
             workspace_roots,
             filesystem,
             network,
+            credentials,
         } = raw;
 
         if description.is_some()
@@ -770,6 +780,7 @@ impl<'de> Deserialize<'de> for FilesystemRequirementsToml {
             || workspace_roots.is_some()
             || filesystem.is_some()
             || network.is_some()
+            || credentials.is_some()
         {
             return Err(D::Error::custom(
                 "`permissions.filesystem` is reserved for requirements-level filesystem constraints and cannot define a profile",
@@ -796,6 +807,80 @@ pub struct PermissionsRequirementsToml {
 }
 
 impl PermissionsRequirementsToml {
+    /// Resolve managed policy first. A personal profile can opt in only if
+    /// managed policy makes no choice, and only with its own file rules.
+    pub fn credential_files_for_profile(
+        &self,
+        profile_id: Option<&str>,
+        profiles: &PermissionsToml,
+        user: Option<&toml::Table>,
+    ) -> std::io::Result<Vec<CredentialFileRule>> {
+        let mut managed = self.credentials.clone().unwrap_or_default();
+        let mut personal = CredentialPermissionsToml::default();
+        // Follow the sandbox's profile chain, but never take file grants from merged config.
+        let ancestry = profile_ancestry(profile_id, |id, _| {
+            Ok(profiles
+                .entries
+                .get(id)
+                .and_then(|profile| profile.extends.clone()))
+        })
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        for id in ancestry {
+            if let Some(policy) = self.profiles.get(&id).and_then(|p| p.credentials.as_ref()) {
+                managed.constrain_with(policy);
+            }
+            // Other user fields can be partial until combined with system config.
+            if let Some(entry) = user.and_then(|u| u.get(&id)?.get("credentials")) {
+                let local: CredentialPermissionsToml =
+                    entry.clone().try_into().map_err(std::io::Error::other)?;
+                personal.mask_files = personal.mask_files.or(local.mask_files);
+                if let Some(files) = local.files {
+                    personal.files.get_or_insert_default().extend(files);
+                }
+            }
+        }
+        let settings = if managed.mask_files.is_some() {
+            managed
+        } else {
+            personal
+        };
+        if settings.mask_files != Some(true) {
+            return Ok(Vec::new());
+        }
+        let rules = settings.files.unwrap_or_default();
+        if rules.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file masking requires at least one credential file rule",
+            ));
+        }
+        let mut files = BTreeSet::new();
+        for mut file in rules {
+            file.url_prefixes.sort_unstable();
+            file.url_prefixes.dedup();
+            files.insert(file);
+        }
+        // The launcher needs every path to protect stderr before reporting conflicts.
+        Ok(files.into_iter().collect())
+    }
+
+    pub(crate) fn constrain_credentials(&mut self, other: &Self) {
+        if let Some(incoming) = &other.credentials {
+            self.credentials
+                .get_or_insert_default()
+                .constrain_with(incoming);
+        }
+        for (name, profile) in &other.profiles {
+            if let Some(incoming) = &profile.credentials {
+                let existing = self.profiles.entry(name.clone()).or_default();
+                existing
+                    .credentials
+                    .get_or_insert_default()
+                    .constrain_with(incoming);
+            }
+        }
+    }
+
     /// Split out the independent network policy without leaving an empty profile table behind.
     pub(crate) fn take_network(table: &mut Option<Self>) -> Option<Box<NetworkRequirementsToml>> {
         let permissions = table.as_mut()?;
@@ -850,6 +935,7 @@ where
             "workspace_roots",
             "filesystem",
             "network",
+            "credentials",
         ]
         .iter()
         .any(|key| table.contains_key(*key))
@@ -1291,6 +1377,12 @@ pub struct ConfigRequirementsToml {
     pub hooks: Option<ManagedHooksRequirementsToml>,
     pub mcp_servers: Option<BTreeMap<String, McpServerRequirement>>,
     pub plugins: Option<BTreeMap<String, PluginRequirementsToml>>,
+    /// Ordered workspace announcements. A higher-priority list replaces the entire list.
+    #[serde(
+        default,
+        deserialize_with = "crate::workspace_announcements::deserialize"
+    )]
+    pub workspace_announcements: Option<Vec<WorkspaceAnnouncementToml>>,
     pub marketplaces: Option<MarketplaceRequirementsToml>,
     pub otel: Option<Box<OtelRequirementsToml>>,
     pub apps: Option<AppsRequirementsToml>,
@@ -1300,6 +1392,9 @@ pub struct ConfigRequirementsToml {
     #[serde(rename = "network_proxy", alias = "experimental_network")]
     pub network: Option<NetworkRequirementsToml>,
     pub application: Option<ApplicationRequirementsToml>,
+    /// Older clients ignore unknown top-level keys but reject unknown application keys.
+    /// Keep routes atomic across managed layers. An empty list revokes lower layers.
+    pub workload_grants: Option<Arc<serde_json::Value>>,
     pub permissions: Option<PermissionsRequirementsToml>,
     pub auto_review: Option<AutoReviewRequirementsToml>,
     pub models: Option<ModelsRequirementsToml>,
@@ -1330,6 +1425,7 @@ pub struct OtelRequirementsToml {
     pub trace_exporter: Option<OtelExporterKind>,
     pub metrics_exporter: Option<OtelExporterKind>,
     pub span_attributes: Option<HashMap<String, String>>,
+    pub resource_attributes: Option<HashMap<String, String>>,
     pub tracestate: Option<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
@@ -1388,9 +1484,13 @@ impl OtelRequirementsToml {
     }
 
     fn has_metadata(&self) -> bool {
-        self.span_attributes
+        self.resource_attributes
             .as_ref()
             .is_some_and(|fields| !fields.is_empty())
+            || self
+                .span_attributes
+                .as_ref()
+                .is_some_and(|fields| !fields.is_empty())
             || self
                 .tracestate
                 .as_ref()
@@ -1495,6 +1595,7 @@ pub struct ConfigRequirementsWithSources {
     pub hooks: Option<Sourced<ManagedHooksRequirementsToml>>,
     pub mcp_servers: Option<Sourced<BTreeMap<String, McpServerRequirement>>>,
     pub plugins: Option<Sourced<BTreeMap<String, PluginRequirementsToml>>>,
+    pub workspace_announcements: Option<Sourced<Vec<WorkspaceAnnouncementToml>>>,
     pub marketplaces: Option<Sourced<MarketplaceRequirementsToml>>,
     pub otel: Option<Box<Sourced<OtelRequirementsToml>>>,
     pub apps: Option<Sourced<AppsRequirementsToml>>,
@@ -1502,6 +1603,7 @@ pub struct ConfigRequirementsWithSources {
     pub enforce_residency: Option<Sourced<ResidencyRequirement>>,
     pub network: Option<Sourced<NetworkRequirementsToml>>,
     pub application: Option<Sourced<ApplicationRequirementsToml>>,
+    pub workload_grants: Option<Sourced<Arc<serde_json::Value>>>,
     pub permissions: Option<Sourced<PermissionsRequirementsToml>>,
     /// Kept separate from profiles and filesystem so each retains its own precedence and source.
     pub permissions_network: Option<Box<Sourced<NetworkRequirementsToml>>>,
@@ -1585,6 +1687,7 @@ impl ConfigRequirementsWithSources {
             hooks: _,
             mcp_servers: _,
             plugins: _,
+            workspace_announcements: _,
             marketplaces: _,
             otel: _,
             apps: _,
@@ -1592,6 +1695,7 @@ impl ConfigRequirementsWithSources {
             enforce_residency: _,
             network: _,
             application: _,
+            workload_grants: _,
             permissions: _,
             auto_review: _,
             models: _,
@@ -1659,11 +1763,13 @@ impl ConfigRequirementsWithSources {
                 hooks,
                 mcp_servers,
                 plugins,
+                workspace_announcements,
                 marketplaces,
                 rules,
                 enforce_residency,
                 network,
                 application,
+                workload_grants,
                 permissions,
                 models,
                 additional_developer_instructions,
@@ -1758,6 +1864,7 @@ impl ConfigRequirementsWithSources {
             hooks,
             mcp_servers,
             plugins,
+            workspace_announcements,
             marketplaces,
             otel,
             apps,
@@ -1765,6 +1872,7 @@ impl ConfigRequirementsWithSources {
             enforce_residency,
             network,
             application,
+            workload_grants,
             permissions,
             permissions_network,
             auto_review,
@@ -1823,6 +1931,7 @@ impl ConfigRequirementsWithSources {
             hooks: hooks.map(|sourced| sourced.value),
             mcp_servers: mcp_servers.map(|sourced| sourced.value),
             plugins: plugins.map(|sourced| sourced.value),
+            workspace_announcements: workspace_announcements.map(|sourced| sourced.value),
             marketplaces: marketplaces.map(|sourced| sourced.value),
             otel: otel.map(|sourced| Box::new(sourced.value)),
             apps: apps.map(|sourced| sourced.value),
@@ -1830,6 +1939,7 @@ impl ConfigRequirementsWithSources {
             enforce_residency: enforce_residency.map(|sourced| sourced.value),
             network,
             application: application.map(|sourced| sourced.value),
+            workload_grants: workload_grants.map(|sourced| sourced.value),
             permissions,
             auto_review: auto_review.map(|sourced| sourced.value),
             models: models.map(|sourced| sourced.value),
@@ -1989,6 +2099,7 @@ impl ConfigRequirementsToml {
                 .plugins
                 .as_ref()
                 .is_none_or(|plugins| plugins.values().all(PluginRequirementsToml::is_empty))
+            && self.workspace_announcements.is_none()
             && self
                 .marketplaces
                 .as_ref()
@@ -2004,6 +2115,7 @@ impl ConfigRequirementsToml {
             && self.rules.is_none()
             && self.enforce_residency.is_none()
             && self.network.is_none()
+            && self.workload_grants.is_none()
             && self.application.as_ref().is_none_or(|application| {
                 application.network.is_none()
                     && application
@@ -2233,6 +2345,7 @@ macro_rules! otel_merge_functions {
                 let target = requirements.get_or_insert_default();
                 merge_otel_metadata(
                     &mut target.span_attributes,
+                    &mut target.resource_attributes,
                     &mut target.tracestate,
                     higher_priority,
                 );
@@ -2256,6 +2369,7 @@ macro_rules! otel_merge_functions {
             })+
             conflict |= merge_otel_metadata(
                 &mut config.span_attributes,
+                &mut config.resource_attributes,
                 &mut config.tracestate,
                 requirements,
             );
@@ -2280,18 +2394,24 @@ otel_merge_functions!(
 
 fn merge_otel_metadata(
     span_attributes: &mut Option<HashMap<String, String>>,
+    resource_attributes: &mut Option<HashMap<String, String>>,
     tracestate: &mut Option<BTreeMap<String, BTreeMap<String, String>>>,
     requirements: &OtelRequirementsToml,
 ) -> bool {
     let mut conflict = false;
-    if let Some(attributes) = &requirements.span_attributes
-        && !attributes.is_empty()
-    {
-        let configured = span_attributes.get_or_insert_default();
-        for (key, value) in attributes {
-            conflict |= configured
-                .insert(key.clone(), value.clone())
-                .is_some_and(|configured| configured != *value);
+    for (target, managed) in [
+        (span_attributes, &requirements.span_attributes),
+        (resource_attributes, &requirements.resource_attributes),
+    ] {
+        if let Some(attributes) = managed
+            && !attributes.is_empty()
+        {
+            let configured = target.get_or_insert_default();
+            for (key, value) in attributes {
+                conflict |= configured
+                    .insert(key.clone(), value.clone())
+                    .is_some_and(|configured| configured != *value);
+            }
         }
     }
     if let Some(members) = &requirements.tracestate {
@@ -2314,6 +2434,17 @@ fn exact_otel_metadata_requirement_for_config_path(
     requirements: &OtelRequirementsToml,
     segments: &[String],
 ) -> Option<&'static str> {
+    if requirements
+        .resource_attributes
+        .as_ref()
+        .is_some_and(|attributes| {
+            attributes.keys().any(|key| {
+                config_paths_overlap(segments, &["otel", "resource_attributes", key.as_str()])
+            })
+        })
+    {
+        return Some("otel.resource_attributes");
+    }
     if requirements
         .span_attributes
         .as_ref()
@@ -2413,6 +2544,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             hooks,
             mcp_servers,
             plugins,
+            workspace_announcements: _,
             marketplaces,
             otel,
             apps: _apps,
@@ -2420,6 +2552,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             enforce_residency,
             network,
             application,
+            workload_grants,
             permissions,
             permissions_network,
             auto_review,
@@ -2815,6 +2948,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             enforce_residency,
             network,
             application,
+            workload_grants,
             filesystem,
             additional_developer_instructions,
             guardian_policy_config_source,

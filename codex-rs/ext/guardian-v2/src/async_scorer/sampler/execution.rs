@@ -171,6 +171,7 @@ impl SamplingExecution {
                 | ApiError::InvalidPrompt { .. }
                 | ApiError::InferenceHookDenied { .. }
                 | ApiError::AccessProgramNotEnabled { .. }
+                | ApiError::StrongSessionRequired { .. }
                 | ApiError::ContentPolicyViolation { .. }
                 | ApiError::MisalignmentPolicyViolation { .. }
                 | ApiError::CyberPolicy { .. }
@@ -210,12 +211,7 @@ impl SamplingExecution {
             let Some(owner) = owner.as_ref() else {
                 return std::future::pending::<()>().await;
             };
-            let mut changes = owner.changes();
-            while owner.is_current() {
-                if changes.changed().await.is_err() {
-                    break;
-                }
-            }
+            owner.changed().await;
         };
         tokio::pin!(owner_changed);
         let mut retries = 0;

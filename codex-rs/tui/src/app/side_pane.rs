@@ -6,6 +6,7 @@ use super::sidebar::PaneFocus;
 use super::sidebar::SidebarContent;
 use super::sidebar::SidebarLayout;
 use super::thread_views::ThreadView;
+use crate::bottom_pane;
 use crate::bottom_pane::FooterLayout;
 use crate::bottom_pane::StatusLineFocus;
 use crate::custom_terminal::Frame;
@@ -13,7 +14,6 @@ use crate::legacy_core::config::edit::ConfigEdit;
 use crate::legacy_core::config::edit::ConfigEditsBuilder;
 use crate::local_settings::LocalSettings;
 use crate::render::renderable::Renderable;
-use crate::tui::FrameRequester;
 use crate::tui::Tui;
 use crate::tui::TuiEvent;
 use codex_protocol::ThreadId;
@@ -29,7 +29,6 @@ use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
 use ratatui::widgets::WidgetRef;
-use std::time::Duration;
 
 pub(super) const GAP: u16 = 1;
 pub(super) const MIN_SPLIT_WIDTH: u16 = 100;
@@ -539,7 +538,6 @@ impl SidePaneLayout {
         frame: &mut Frame<'_>,
         settings: &LocalSettings,
         keymap: &crate::keymap::RuntimeKeymap,
-        frames: &FrameRequester,
         watch_only: bool,
     ) {
         let area = Rect {
@@ -573,19 +571,46 @@ impl SidePaneLayout {
             height: above.saturating_sub(1),
             ..area
         };
-        if let Some((indicator, timer)) = widget.side_work() {
+        if let Some((mut indicator, timer)) = widget.side_work() {
+            indicator.set_motion_preferences(&settings.tui);
             let row = indicator.with_timer(timer);
             let height = row.desired_height(area.width).min(transcript.height);
             if height > 0 {
                 transcript.height -= height;
                 let status_area = Rect::new(area.x, transcript.bottom(), area.width, height);
                 row.render(status_area, frame.buffer);
-                frames.schedule_frame_in(Duration::from_secs(1));
             }
         }
-        crate::markdown_render::preferences::with_visible_local_paths(|| {
-            view.render_passive(transcript, frame.buffer, &peer.transcript_cells);
-        });
+        // Keep clicks on the same text when focus restores the composer and wraps around a pet.
+        let (cells, mut inset) = (&peer.transcript_cells, 0);
+        if !watch_only && view.history.has_unloaded_history() {
+            let (width, cap) = (widget.history_wrap_width(area.width), transcript.height);
+            if width < area.width && view.dot_content_height(cells, area.width, cap) < cap {
+                transcript.width = width;
+            }
+            let mut gap = bottom_pane::ComposerGap::default();
+            if widget.no_modal_or_popup_active() {
+                let now = std::time::Instant::now();
+                let hint = widget.usage_notice(width.saturating_sub(2)).map(Into::into);
+                gap.needs_separator = view.composer_gap_has_content(width, hint.as_ref(), now);
+            }
+            let cols = bottom_pane::inset_footer_hint_area(area).width;
+            let footer = view.footer_with_navigation(cols, crate::motion::MotionMode::Reduced, "");
+            let bottom = widget.bottom_pane_renderable(bottom_pane::ComposerRenderOptions {
+                footer: footer.as_ref(),
+                composer_gap: Some(&gap),
+                command_popup_placement: if view.has_active_interaction() {
+                    bottom_pane::CommandPopupPlacement::Hidden
+                } else {
+                    bottom_pane::CommandPopupPlacement::Overlay
+                },
+                max_height: Some(composer_height_limit(area.height)),
+                ..Default::default()
+            });
+            let reserved = area.height - transcript.height;
+            inset = bottom.desired_height(area.width).saturating_sub(reserved);
+        }
+        view.render_passive(transcript, frame.buffer, cells, inset);
         frame.image_placements.extend(view.image_placements());
 
         let composer = Rect {

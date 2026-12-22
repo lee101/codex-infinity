@@ -24,6 +24,7 @@ use codex_protocol::error::Result;
 use codex_protocol::memory_citation::MemoryCitation;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::McpOutputMode;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
@@ -106,6 +107,12 @@ pub(crate) async fn record_completed_response_item_with_finalized_facts(
     if let Some(handoff) = crate::agent::control::guardian_mcp_handoff(sess, step_context, item) {
         metadata.get_or_insert_default().guardian_mcp_handoff = Some(handoff);
     }
+    if let ResponseItem::Message { role, .. } = item
+        && role == "assistant"
+        && let Some(format) = step_context.message_renderer_format()
+    {
+        metadata.get_or_insert_default().content_format = Some(format);
+    }
     sess.record_annotated_conversation_items(
         turn_context,
         &step_context.settings.model_info,
@@ -141,9 +148,7 @@ pub(crate) async fn record_completed_response_item_with_finalized_facts(
         |facts| facts.defers_mailbox_delivery_to_next_turn,
     );
     if defers_mailbox_delivery {
-        sess.input_queue
-            .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &turn_context.sub_id)
-            .await;
+        sess.defer_mailbox_delivery_to_next_turn(turn_context).await;
     }
     mark_thread_memory_mode_polluted_if_external_context(sess, turn_context, item).await;
     let memory_usage_db = match sess.services.state_db.as_ref() {
@@ -161,9 +166,8 @@ pub(crate) async fn record_completed_response_item_with_finalized_facts(
     } else {
         record_stage1_output_usage_and_detect_memory_citation(memory_usage_db.as_ref(), item).await
     };
-    if has_memory_citation {
-        sess.record_memory_citation_for_turn(&turn_context.sub_id)
-            .await;
+    if has_memory_citation && let Some(state) = sess.turn_state_for(turn_context).await {
+        state.lock().await.has_memory_citation = true;
     }
 }
 
@@ -288,20 +292,14 @@ pub(crate) async fn finalize_non_tool_response_item(
     sess: &Session,
     contributor_policy: TurnItemContributorPolicy<'_>,
     item: &ResponseItem,
-    plan_mode: bool,
+    step_context: &StepContext,
 ) -> Option<FinalizedTurnItem> {
     let turn_item =
-        handle_non_tool_response_item(sess, contributor_policy, item, plan_mode).await?;
+        handle_non_tool_response_item(sess, contributor_policy, item, step_context).await?;
     let (memory_citation, last_agent_message, defers_mailbox_delivery_to_next_turn) =
         match &turn_item {
             TurnItem::AgentMessage(agent_message) => {
-                let combined = agent_message
-                    .content
-                    .iter()
-                    .map(|entry| match entry {
-                        codex_protocol::items::AgentMessageContent::Text { text } => text.as_str(),
-                    })
-                    .collect::<String>();
+                let combined = agent_message.source_text();
                 let has_text = !combined.trim().is_empty();
                 let is_final_answer =
                     assistant_message_is_final(agent_message.phase.as_ref(), || has_text);
@@ -360,9 +358,8 @@ pub(crate) async fn handle_output_item_done(
     moderation: Option<&codex_protocol::protocol::TargetedAnswerModeration>,
 ) -> Result<OutputItemResult> {
     let mut output = OutputItemResult::default();
-    let plan_mode = ctx.step_context.turn.mode() == ModeKind::Plan;
 
-    match ctx.step_context.tool_router.build_tool_call(item.clone()) {
+    match ctx.step_context.tool_router.build_tool_call(&item) {
         // The model emitted a tool call; log it, persist the item immediately, and queue the tool execution.
         Ok(Some(call)) => {
             call_trace::received(
@@ -372,11 +369,7 @@ pub(crate) async fn handle_output_item_done(
                 call_trace::Receipt::ModelTurn(&ctx.step_context.turn.sub_id),
             );
             ctx.sess
-                .input_queue
-                .accept_mailbox_delivery_for_current_turn(
-                    &ctx.sess.active_turn,
-                    &ctx.step_context.turn.sub_id,
-                )
+                .accept_mailbox_delivery_for_current_turn(&ctx.step_context.turn)
                 .await;
 
             tracing::info!(
@@ -407,17 +400,13 @@ pub(crate) async fn handle_output_item_done(
                     == codex_config::config_toml::ResponseProcessMode::AfterCompleteResponse
                     && let Some(preempt) = &ctx.step_context.preempt
                 {
-                    if let Some(state) = ctx
-                        .sess
-                        .input_queue
-                        .turn_state_for_sub_id(&ctx.sess.active_turn, &ctx.step_context.turn.sub_id)
-                        .await
-                    {
-                        let state = state.lock().await;
-                        dispatch(!state.pending_input.has_user_input() && !preempt.is_cancelled())
-                    } else {
-                        dispatch(false)
-                    }
+                    let active = ctx.sess.active_turn.lock().await;
+                    let task = active
+                        .as_ref()
+                        .and_then(|turn| turn.task_for(&ctx.step_context.turn));
+                    dispatch(task.is_some_and(|task| {
+                        !task.pending_input.has_user_input() && !preempt.is_cancelled()
+                    }))
                 } else {
                     dispatch(true)
                 },
@@ -435,7 +424,7 @@ pub(crate) async fn handle_output_item_done(
                 ctx.sess.as_ref(),
                 TurnItemContributorPolicy::Run(ctx.turn_store.as_ref()),
                 &item,
-                plan_mode,
+                &ctx.step_context,
             )
             .await;
             let finalized_facts = finalized_turn_item
@@ -458,6 +447,7 @@ pub(crate) async fn handle_output_item_done(
                         finalized_turn_item.turn_item,
                         finalized_turn_item.content_token_count,
                         /*user_input_extension_data*/ None,
+                        ctx.step_context.message_renderer(),
                     )
                     .await;
             }
@@ -515,7 +505,7 @@ pub(crate) async fn handle_non_tool_response_item(
     sess: &Session,
     contributor_policy: TurnItemContributorPolicy<'_>,
     item: &ResponseItem,
-    plan_mode: bool,
+    step_context: &StepContext,
 ) -> Option<TurnItem> {
     debug!(
         item_type = item.item_type(),
@@ -528,7 +518,10 @@ pub(crate) async fn handle_non_tool_response_item(
         | ResponseItem::Reasoning { .. }
         | ResponseItem::WebSearchCall { .. } => {
             let mut turn_item = parse_turn_item(item)?;
-            finalize_turn_item(sess, contributor_policy, &mut turn_item, plan_mode).await;
+            finalize_turn_item(sess, contributor_policy, &mut turn_item, step_context).await;
+            if let TurnItem::AgentMessage(message) = &mut turn_item {
+                message.file_environment = step_context.environments.message_file_environment();
+            }
             Some(turn_item)
         }
         ResponseItem::FunctionCallOutput { .. }
@@ -545,19 +538,15 @@ pub(crate) async fn finalize_turn_item(
     sess: &Session,
     contributor_policy: TurnItemContributorPolicy<'_>,
     turn_item: &mut TurnItem,
-    plan_mode: bool,
+    step_context: &StepContext,
 ) {
     if let TurnItemContributorPolicy::Run(turn_store) = contributor_policy {
         apply_turn_item_contributors(sess, turn_store, turn_item).await;
     }
     if let TurnItem::AgentMessage(agent_message) = &mut *turn_item {
-        let combined = agent_message
-            .content
-            .iter()
-            .map(|entry| match entry {
-                codex_protocol::items::AgentMessageContent::Text { text } => text.as_str(),
-            })
-            .collect::<String>();
+        agent_message.content_format = step_context.message_renderer_format();
+        let plan_mode = step_context.turn.mode() == ModeKind::Plan;
+        let combined = agent_message.source_text();
         let (stripped, memory_citation) =
             strip_hidden_assistant_markup_and_parse_memory_citation(&combined, plan_mode);
         agent_message.content =
@@ -635,7 +624,7 @@ pub(crate) fn response_input_to_response_item(input: &ResponseInputItem) -> Opti
             internal_chat_message_metadata_passthrough: None,
         }),
         ResponseInputItem::McpToolCallOutput { call_id, output } => {
-            let output = output.as_function_call_output_payload();
+            let output = output.as_function_call_output_payload(McpOutputMode::PreferStructured);
             Some(ResponseItem::FunctionCallOutput {
                 id: None,
                 call_id: Some(call_id.clone()),

@@ -165,6 +165,7 @@ use codex_git_utils::SanitizedGitUrl;
 use codex_git_utils::get_git_origin_url;
 use codex_git_utils::get_git_repo_root;
 use codex_login::default_client::originator;
+use codex_protocol::approvals::SANDBOX_RETRY_APPROVAL_PREFIX;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
@@ -173,6 +174,7 @@ use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::items::is_safe_plugin_relative_path;
 use codex_protocol::mcp::is_node_repl_backed_connector;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SkillScope;
 use codex_protocol::protocol::ThreadSource;
@@ -391,6 +393,7 @@ type ThreadContext<'a> = (
 
 enum MissingAnalyticsContext {
     ThreadConnection,
+    TurnConnection,
     Connection { connection_id: u64 },
     ThreadMetadata,
 }
@@ -498,6 +501,7 @@ enum TurnDictation {
 #[derive(Default)]
 struct TurnState {
     connection_id: Option<u64>,
+    initiating_connection_id: Option<u64>,
     thread_id: Option<String>,
     voice_session_id: Option<String>,
     num_input_images: Option<usize>,
@@ -759,6 +763,48 @@ impl AnalyticsReducer {
                 }
                 CustomAnalyticsFact::Goal(input) => {
                     self.ingest_goal(*input, out);
+                }
+                CustomAnalyticsFact::ModelFallback {
+                    event,
+                    occurred_at_ms,
+                } => {
+                    let turn_connection_id = self
+                        .turns
+                        .get(&event.turn_id)
+                        .filter(|turn| turn.thread_id.as_ref() == Some(&event.thread_id))
+                        .and_then(|turn| turn.initiating_connection_id);
+                    let drop_site = AnalyticsDropSite {
+                        event_name: crate::model_fallback::EVENT_TYPE,
+                        ..AnalyticsDropSite::turn(&event.thread_id, &event.turn_id)
+                    };
+                    // A skipped decision can precede the start response. Retry phases always
+                    // follow it. After eviction, never attribute them to a resumed client.
+                    if turn_connection_id.is_none()
+                        && !matches!(event.phase, crate::ModelFallbackPhase::Evaluated { .. })
+                    {
+                        warn_missing_analytics_context(
+                            &drop_site,
+                            MissingAnalyticsContext::TurnConnection,
+                        );
+                        return;
+                    }
+                    if let Some((connection, thread, metadata)) =
+                        self.context_or_warn(drop_site, turn_connection_id)
+                    {
+                        out.push(TrackEventRequest::ModelFallback(Box::new(
+                            crate::model_fallback::ModelFallbackEventRequest {
+                                event_type: crate::model_fallback::EVENT_TYPE,
+                                event_params: crate::model_fallback::ModelFallbackEventParams {
+                                    schema_version: 1,
+                                    occurred_at_ms,
+                                    session_id: metadata.session_id.clone(),
+                                    app_server_client: thread.app_server_client(connection),
+                                    runtime: connection.runtime.clone(),
+                                    event: *event,
+                                },
+                            },
+                        )));
+                    }
                 }
                 CustomAnalyticsFact::ThreadHintStatus(input) => {
                     if let Some((connection, thread, metadata)) =
@@ -1386,7 +1432,9 @@ impl AnalyticsReducer {
         &self,
         input: &McpRuntimeRefreshEvent,
     ) -> Option<TrackEventRequest> {
-        let (connection, thread, metadata) = self.thread_context(&input.thread_id).ok()?;
+        let (connection, thread, metadata) = self
+            .thread_context(&input.thread_id, /*turn_connection_id*/ None)
+            .ok()?;
         Some(TrackEventRequest::McpRuntimeRefresh(Box::new(
             McpRuntimeRefreshEventRequest {
                 event_type: "codex_mcp_runtime_refresh_event",
@@ -1799,6 +1847,10 @@ impl AnalyticsReducer {
                     return;
                 };
                 let turn_state = self.turn_state(turn_id.clone());
+                // A second turn/start can steer the same turn without owning its fallback.
+                turn_state
+                    .initiating_connection_id
+                    .get_or_insert(connection_id);
                 turn_state.connection_id = Some(connection_id);
                 turn_state.thread_id = Some(pending_request.thread_id);
                 turn_state.num_input_images = Some(pending_request.num_input_images);
@@ -1850,15 +1902,20 @@ impl AnalyticsReducer {
                         .and_then(|network| network.enabled)
                         .unwrap_or(false);
                 let requested_additional_permissions = params.additional_permissions.is_some();
+                let is_retry = params
+                    .approval_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(SANDBOX_RETRY_APPROVAL_PREFIX));
                 let trigger = if is_stdin_review {
                     ReviewTrigger::Initial
                 } else if params.kind != CommandExecutionApprovalKind::HumanCommand
                     && params.approval_id.is_some()
+                    && !is_retry
                 {
                     ReviewTrigger::ExecveIntercept
                 } else if requested_network_access {
                     ReviewTrigger::NetworkPolicyDenial
-                } else if requested_additional_permissions {
+                } else if is_retry || requested_additional_permissions {
                     ReviewTrigger::SandboxDenial
                 } else {
                     ReviewTrigger::Initial
@@ -2885,26 +2942,9 @@ impl AnalyticsReducer {
             return;
         };
         let drop_site = AnalyticsDropSite::turn(thread_id, turn_id);
-        let connection_id = turn_state
-            .connection_id
-            .or_else(|| self.thread_connection_id(drop_site.thread_id));
-        let Some(connection_id) = connection_id else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadConnection);
-            return;
-        };
-        let Some(connection_state) = self.connections.get(&connection_id) else {
-            warn_missing_analytics_context(
-                &drop_site,
-                MissingAnalyticsContext::Connection { connection_id },
-            );
-            return;
-        };
-        let Some(thread_state) = self.threads.get(drop_site.thread_id) else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
-            return;
-        };
-        let Some(thread_metadata) = thread_state.metadata.as_ref() else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
+        let Some((connection_state, thread_state, thread_metadata)) =
+            self.context_or_warn(drop_site, turn_state.connection_id)
+        else {
             return;
         };
         let turn_event = TrackEventRequest::TurnEvent(Box::new(CodexTurnEventRequest {
@@ -2956,7 +2996,15 @@ impl AnalyticsReducer {
         &self,
         drop_site: AnalyticsDropSite<'_>,
     ) -> Option<ThreadContext<'_>> {
-        match self.thread_context(drop_site.thread_id) {
+        self.context_or_warn(drop_site, /*turn_connection_id*/ None)
+    }
+
+    fn context_or_warn(
+        &self,
+        drop_site: AnalyticsDropSite<'_>,
+        turn_connection_id: Option<u64>,
+    ) -> Option<ThreadContext<'_>> {
+        match self.thread_context(drop_site.thread_id, turn_connection_id) {
             Ok(context) => Some(context),
             Err(missing) => {
                 warn_missing_analytics_context(&drop_site, missing);
@@ -2968,9 +3016,10 @@ impl AnalyticsReducer {
     fn thread_context(
         &self,
         thread_id: &str,
+        turn_connection_id: Option<u64>,
     ) -> Result<ThreadContext<'_>, MissingAnalyticsContext> {
-        let connection_id = self
-            .thread_connection_id(thread_id)
+        let connection_id = turn_connection_id
+            .or_else(|| self.thread_connection_id(thread_id))
             .ok_or(MissingAnalyticsContext::ThreadConnection)?;
         let connection = self
             .connections
@@ -2979,7 +3028,7 @@ impl AnalyticsReducer {
         let thread = self
             .threads
             .get(thread_id)
-            .ok_or(MissingAnalyticsContext::ThreadConnection)?;
+            .ok_or(MissingAnalyticsContext::ThreadMetadata)?;
         let metadata = thread
             .metadata
             .as_ref()
@@ -2994,6 +3043,7 @@ fn warn_missing_analytics_context(
 ) {
     let (missing_context, connection_id) = match missing {
         MissingAnalyticsContext::ThreadConnection => ("thread_connection", None),
+        MissingAnalyticsContext::TurnConnection => ("turn_connection", None),
         MissingAnalyticsContext::Connection { connection_id } => {
             ("connection", Some(connection_id))
         }
@@ -3176,6 +3226,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
         ThreadItemPayload::CommandExecution {
             id,
             sandbox_type,
+            executor_environment_id,
             plugin_id,
             script_path,
             source,
@@ -3210,6 +3261,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 CodexCommandExecutionEventRequest {
                     event_type: "codex_command_execution_event",
                     event_params: CodexCommandExecutionEventParams {
+                        executor_environment_id: executor_environment_id.clone(),
                         sandbox_backend: sandbox_type
                             .map(|sandbox| sandbox.as_metric_tag().to_string()),
                         model_slug: model_context.map(|context| context.model_slug.clone()),
@@ -3490,7 +3542,8 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                     event_params: CodexImageGenerationEventParams {
                         base,
                         revised_prompt_present: item.revised_prompt.is_some(),
-                        saved_path_present: item.saved_path.is_some(),
+                        saved_path_present: item.saved_path.is_some()
+                            || item.saved_path_uri.is_some(),
                         transparent_background: item.transparent_background,
                         imagegen_request_id: item.imagegen_request_id.clone(),
                         generation_id: item.generation_id.clone(),
@@ -3922,8 +3975,12 @@ fn file_change_counts(changes: &[codex_app_server_protocol::FileUpdateChange]) -
         match &change.kind {
             PatchChangeKind::Add => counts.add += 1,
             PatchChangeKind::Delete => counts.delete += 1,
-            PatchChangeKind::Update { move_path: Some(_) } => counts.move_ += 1,
-            PatchChangeKind::Update { move_path: None } => counts.update += 1,
+            PatchChangeKind::Update {
+                move_path: Some(_), ..
+            } => counts.move_ += 1,
+            PatchChangeKind::Update {
+                move_path: None, ..
+            } => counts.update += 1,
         }
     }
     counts
@@ -4052,6 +4109,7 @@ fn codex_turn_event_params(
         guardian_v2_enabled,
         multi_agent_version,
         sandbox_network_access,
+        windows_mxc_opt_out,
         collaboration_mode,
         personality,
         workspace_kind,
@@ -4132,10 +4190,17 @@ fn codex_turn_event_params(
             .map(|value| value.to_string())
             .unwrap_or_else(|| "default".to_string()),
         approval_policy: approval_policy.to_string(),
+        granular_approval_config: match approval_policy {
+            AskForApproval::Granular(config) => Some(config),
+            AskForApproval::UnlessTrusted | AskForApproval::OnRequest | AskForApproval::Never => {
+                None
+            }
+        },
         approvals_reviewer: approvals_reviewer.to_string(),
         guardian_v2_enabled,
         multi_agent_version,
         sandbox_network_access,
+        windows_mxc_opt_out,
         collaboration_mode: Some(collaboration_mode_mode(collaboration_mode)),
         personality: personality_mode(personality),
         workspace_kind,
@@ -4322,6 +4387,7 @@ mod tests {
     use codex_protocol::permissions::FileSystemSandboxPolicy;
     use codex_protocol::permissions::NetworkSandboxPolicy;
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn pending_classifications_evict_oldest_and_clean_up() {
@@ -4500,7 +4566,7 @@ mod tests {
                 text: "ok".to_string(),
             },
             DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),

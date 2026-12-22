@@ -42,9 +42,13 @@ async fn queued_model_choice_expires_when_the_default_provider_changes() -> Resu
     while events.try_recv().is_ok() {}
     // An old row may arrive after a local switch, or after a different chat became active.
     for (origin, switched) in [(thread_id, true), (ThreadId::new(), false)] {
-        *app.model_catalog.provider_write.lock().await = switched;
+        let provider_revision = app.model_catalog.provider_revision();
+        if switched {
+            app.model_catalog.select_default_for_test("alternate");
+        }
         let queued = AppEvent::ScopedModelPicker {
             backend: server.backend_id(),
+            provider_revision,
             thread_id: Some(origin),
             event: Box::new(AppEvent::SelectSessionModel {
                 model: "foreign-only".into(),
@@ -71,6 +75,7 @@ async fn queued_model_choice_expires_when_the_default_provider_changes() -> Resu
 async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()> {
     let (mut app, mut rx, _op_rx) = make_test_app_with_channels().await;
     let mut app_server = start_config_write_test_app_server(&app).await?;
+    app_server.catalogs = app.chat_widget.model_catalog().catalogs.clone();
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let fast = Some(ServiceTier::Fast.request_value());
     let thread_id = ThreadId::new();
@@ -135,6 +140,7 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
         model.available_access_programs =
             Some(codex_protocol::openai_models::ModelAccessPrograms {
                 daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
                 cyber: vec![codex_protocol::turn_input::CyberAccessProgram::Standard],
             });
     }
@@ -223,10 +229,34 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
     assert_eq!(app.model_catalog.models(), vec![alternate]);
 
     Arc::make_mut(&mut app.model_catalog).backend = Some(app_server.backend_id());
-    let defaults = serde_json::from_value(serde_json::json!({"model_provider": "alternate"}))?;
+    let cfg = serde_json::from_value(serde_json::json!({"config":{"model_provider":"alternate"}}))?;
     let mut destination = app.config.clone();
-    let choices = app.new_session_execution(&mut destination, &app_server, Some(&defaults));
+    let prefs = &app.local_settings;
+    let choices = app
+        .new_session_execution(&mut destination, &app_server, prefs, Some(&cfg))
+        .await?;
     assert!(choices.persistent_available);
+
+    // Neither a different file catalog nor an unscoped picker can establish
+    // that the destination provider supports Persistent.
+    let mut changed = destination.clone();
+    changed.model_catalog = Some(Default::default());
+    assert!(!app_server.persistent_available_for_new_chat(
+        &changed,
+        "alternate",
+        changed.model.as_deref(),
+    ));
+    let mut unscoped = app_server.request_view();
+    unscoped.catalogs = crate::model_catalog::ProviderCatalogs::new(
+        /*provider*/ None,
+        app.model_catalog.models().to_vec(),
+        /*definition*/ None,
+    );
+    assert!(!unscoped.persistent_available_for_new_chat(
+        &destination,
+        "alternate",
+        destination.model.as_deref(),
+    ));
 
     let mut config = app.config.clone();
     config.service_tier = None;
@@ -463,12 +493,27 @@ async fn prepare_startup_tooltip_override_persists_model_availability_nux_count(
     });
 
     let mut local_settings = crate::test_support::client_settings(&config);
+    let stored = std::fs::read(&local_settings.user_config_path).ok();
+    let hidden = prepare_startup_tooltip_override(
+        &mut local_settings,
+        &presets,
+        /*is_first_run*/ false,
+        /*owned_screen*/ true,
+        /*selected*/ None,
+    )
+    .await;
+    let counts = &local_settings.tui.model_availability_nux.shown_count;
+    assert!(counts.is_empty());
+    assert_eq!(std::fs::read(&local_settings.user_config_path).ok(), stored);
     let tooltip = prepare_startup_tooltip_override(
         &mut local_settings,
         &presets,
         /*is_first_run*/ false,
+        /*owned_screen*/ false,
+        /*selected*/ None,
     )
     .await;
+    assert_eq!(hidden, tooltip);
 
     assert_eq!(tooltip.as_deref(), Some("gpt-5.6-terra is available"));
     assert_eq!(
@@ -775,4 +820,239 @@ async fn model_migration_prompt_shows_for_hidden_model() {
         "model_migration_prompt_shows_for_hidden_model",
         model_migration_copy_to_plain_text(&copy)
     );
+}
+
+fn set_cached_chatgpt_model(app: &mut App) {
+    use codex_app_server_protocol::AuthMode;
+    use codex_protocol::account::PlanType;
+
+    app.chat_widget.update_account_state(
+        crate::app_server_session::status_account_display_from_auth_mode(
+            Some(AuthMode::Chatgpt),
+            Some(PlanType::Plus),
+        ),
+        Some(PlanType::Plus),
+        /*has_chatgpt_account*/ true,
+        /*has_codex_backend_auth*/ true,
+    );
+    let cached = all_model_presets()
+        .into_iter()
+        .filter(|preset| preset.model == "gpt-5.5")
+        .collect();
+    crate::chatwidget::tests::helpers::set_test_model_catalog(&mut app.chat_widget, cached);
+    app.model_catalog = app.chat_widget.model_catalog();
+}
+
+#[tokio::test]
+async fn routing_ready_catalog_enables_reasoning_before_first_prompt() -> Result<()> {
+    use codex_app_server_client::AppServerEvent;
+    use codex_app_server_protocol::AccountUpdateReason;
+    use codex_app_server_protocol::AccountUpdatedNotification;
+    use codex_app_server_protocol::AuthMode;
+    use codex_protocol::account::PlanType;
+    use codex_protocol::openai_models::ReasoningEffort;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+
+    for (routing_first, cached) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+        let mut server = start_config_write_test_app_server(&app).await?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let mut session = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());
+        session.model = "gpt-5.5".into();
+        session.reasoning_effort = Some(ReasoningEffort::Medium);
+
+        set_cached_chatgpt_model(&mut app);
+        if !cached {
+            app.chat_widget
+                .clear_account_models(/*except_provider*/ None);
+            app.model_catalog = app.chat_widget.model_catalog();
+        }
+        if !routing_first {
+            app.configure_test_session(session.clone());
+        }
+        let shared = app.model_catalog.default_models();
+        while events.try_recv().is_ok() {}
+        app.handle_app_server_event(
+            &server,
+            AppServerEvent::ServerNotification(Box::new(ServerNotification::AccountUpdated(
+                AccountUpdatedNotification {
+                    reason: Some(AccountUpdateReason::WorkspaceRoutingReady),
+                    auth_mode: Some(AuthMode::Chatgpt),
+                    plan_type: Some(PlanType::Plus),
+                },
+            ))),
+        )
+        .await;
+        let request_id = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                AppEvent::FetchModels { request_id } => Some(request_id),
+                _ => None,
+            })
+            .expect("routing update requests the model catalog");
+        assert_eq!(app.model_catalog.default_models(), shared);
+
+        if routing_first {
+            app.configure_test_session(session);
+        }
+        let request_id = if routing_first && !cached {
+            assert!(!app.chat_widget.model_popup_request_is_current(request_id));
+            std::iter::from_fn(|| events.try_recv().ok())
+                .find_map(|event| match event {
+                    AppEvent::FetchModels { request_id } => Some(request_id),
+                    _ => None,
+                })
+                .expect("empty startup catalog gets a replacement request")
+        } else {
+            request_id
+        };
+        assert!(app.chat_widget.model_popup_request_is_current(request_id));
+        let shortcut =
+            |app: &mut App, events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>, key| {
+                app.chat_widget
+                    .handle_key_event(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT));
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .find(|event| matches!(event, AppEvent::UpdateReasoningEffort(_)))
+                    .expect("reasoning shortcut before the first prompt")
+            };
+        let mut models = all_model_presets();
+        if cached {
+            let update = shortcut(&mut app, &mut events, '.');
+            Box::pin(app.handle_event(&mut tui, &mut server, update)).await?;
+            assert_eq!(
+                app.chat_widget.current_reasoning_effort(),
+                Some(ReasoningEffort::High)
+            );
+
+            let model = models
+                .iter_mut()
+                .find(|preset| preset.model == "gpt-5.5")
+                .unwrap();
+            model.default_reasoning_effort = ReasoningEffort::Medium;
+            model
+                .supported_reasoning_efforts
+                .retain(|option| option.effort != ReasoningEffort::High);
+        }
+        Box::pin(app.handle_event(
+            &mut tui,
+            &mut server,
+            AppEvent::ModelsLoaded {
+                request_id,
+                result: Ok(models.clone()),
+            },
+        ))
+        .await?;
+        assert_eq!(app.model_catalog.models(), models);
+        let (key, expected) = if cached {
+            // Refresh preserves the explicit selection. With High no longer
+            // advertised, the next shortcut steps down from the new default.
+            assert_eq!(
+                app.chat_widget.current_reasoning_effort(),
+                Some(ReasoningEffort::High)
+            );
+            (',', ReasoningEffort::Low)
+        } else {
+            ('.', ReasoningEffort::High)
+        };
+        let update = shortcut(&mut app, &mut events, key);
+        Box::pin(app.handle_event(&mut tui, &mut server, update)).await?;
+        assert_eq!(app.chat_widget.current_reasoning_effort(), Some(expected));
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_catalog_reply_expires_on_account_or_provider_change() -> Result<()> {
+    use codex_app_server_client::AppServerEvent;
+    use codex_app_server_protocol::AccountUpdateReason;
+    use codex_app_server_protocol::AccountUpdatedNotification;
+    use codex_app_server_protocol::AuthMode;
+    use codex_protocol::account::PlanType;
+
+    for switch_provider in [false, true] {
+        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+        let mut server = start_config_write_test_app_server(&app).await?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        set_cached_chatgpt_model(&mut app);
+        if switch_provider {
+            let catalog = Arc::make_mut(&mut app.model_catalog);
+            let initial_provider = catalog.provider().unwrap().to_owned();
+            catalog.select_provider("alternate".into());
+            catalog.set_models(all_model_presets());
+            catalog.select_provider(initial_provider);
+            let catalog = app.model_catalog.clone();
+            app.chat_widget.refresh_retained_model_catalog(catalog);
+        }
+        let account_updated = |reason| {
+            AppServerEvent::ServerNotification(Box::new(ServerNotification::AccountUpdated(
+                AccountUpdatedNotification {
+                    reason,
+                    auth_mode: Some(AuthMode::Chatgpt),
+                    plan_type: Some(PlanType::Plus),
+                },
+            )))
+        };
+        while events.try_recv().is_ok() {}
+        app.handle_app_server_event(
+            &server,
+            account_updated(Some(AccountUpdateReason::WorkspaceRoutingReady)),
+        )
+        .await;
+        let stale = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                AppEvent::FetchModels { request_id } => Some(request_id),
+                _ => None,
+            })
+            .expect("initial account catalog request");
+
+        let mut session = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());
+        if switch_provider {
+            session.model_provider_id = "alternate".into();
+        } else {
+            // Account identity can change while the display fields remain identical.
+            app.handle_app_server_event(&server, account_updated(/*reason*/ None))
+                .await;
+        }
+        app.configure_test_session(session);
+
+        let current = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                AppEvent::FetchModels { request_id }
+                    if app.chat_widget.model_popup_request_is_current(request_id) =>
+                {
+                    Some(request_id)
+                }
+                _ => None,
+            })
+            .expect("new catalog request for the changed account or provider");
+        assert!(!app.chat_widget.model_popup_request_is_current(stale));
+        assert!(app.chat_widget.model_popup_request_is_current(current));
+
+        Box::pin(app.handle_event(
+            &mut tui,
+            &mut server,
+            AppEvent::ModelsLoaded {
+                request_id: stale,
+                result: Ok(all_model_presets()),
+            },
+        ))
+        .await?;
+        assert!(app.chat_widget.model_catalog().models().is_empty());
+
+        let fresh = all_model_presets();
+        Box::pin(app.handle_event(
+            &mut tui,
+            &mut server,
+            AppEvent::ModelsLoaded {
+                request_id: current,
+                result: Ok(fresh.clone()),
+            },
+        ))
+        .await?;
+        assert_eq!(app.chat_widget.model_catalog().models(), fresh);
+        server.shutdown().await?;
+    }
+    Ok(())
 }

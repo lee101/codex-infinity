@@ -301,6 +301,7 @@ impl ChatWidget {
         self.backend_banner_state.dismissed |= self.reserve_notice_already_shown();
         // The task list can use a different local provider from the chat whose quota it inherits.
         self.inherited_quota_provider = Some(previous.quota_provider_id().to_owned());
+        self.sync_usage_command_enabled();
         self.rate_limit_snapshots_by_limit_id =
             std::mem::take(&mut previous.rate_limit_snapshots_by_limit_id);
         self.quota_plan = previous.quota_plan.take();
@@ -451,6 +452,7 @@ impl ChatWidget {
         }
         self.bottom_pane
             .dismiss_view_by_id(LUNA_RESERVE_RECOVERY_VIEW_ID);
+        self.retire_year_recap();
         self.clear_security_setup_banner();
         match (is_reserve, content) {
             (true, Some(content)) => {
@@ -521,6 +523,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn clear_backend_banner(&mut self) {
+        self.retire_year_recap();
         self.clear_security_setup_banner();
         self.backend_banner_state = BackendBannerState::default();
         self.backend_banner_notice_model = None;

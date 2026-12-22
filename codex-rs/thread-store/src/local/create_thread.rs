@@ -11,6 +11,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 pub(super) async fn create_thread(
     store: &LocalThreadStore,
     params: CreateThreadParams,
+    git_info: codex_rollout::RolloutGitInfo,
     writer_lock: super::WriterLockGuard,
 ) -> ThreadStoreResult<RolloutRecorder> {
     let cwd = params
@@ -44,6 +45,7 @@ pub(super) async fn create_thread(
             params.creator_account_id,
             /*account_scoped*/ true,
         )
+        .with_git_info(git_info)
         .with_session_id(params.session_id)
         .with_attached_thread(params.attached_thread)
         .with_selected_capability_roots(params.selected_capability_roots)
@@ -63,7 +65,8 @@ pub(super) async fn create_thread(
                 .map(|base| base.end_ordinal_exclusive),
         )
         .with_subagent_history_start_ordinal(params.subagent_history_start_ordinal)
-        .with_initial_window_id(params.initial_window_id),
+        .with_initial_window_id(params.initial_window_id)
+        .with_image_mode(params.metadata.rollout_image_mode),
         writer_lock,
     )
     .await

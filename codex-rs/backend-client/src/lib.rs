@@ -1,9 +1,6 @@
-mod analytics_session;
 mod client;
 pub(crate) mod types;
 
-pub use analytics_session::AnalyticsAccount;
-pub use analytics_session::AnalyticsSession;
 pub use client::AddCreditsNudgeCreditType;
 pub use client::ChatgptThreadTurnCosts;
 pub use client::ChatgptTurnCost;
@@ -60,3 +57,6 @@ pub use client::task_usage::TaskUsageResponse;
 pub use client::task_usage::TaskUsageStatus;
 pub use client::task_usage::TaskUsageThread;
 pub use codex_backend_openapi_models::models::analytics as analytics_models;
+
+pub use client::gateway_organization_messages::GatewayOrganizationMessage;
+pub use client::gateway_organization_messages::GatewayOrganizationMessages;

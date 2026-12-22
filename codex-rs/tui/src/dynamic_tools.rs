@@ -2,6 +2,9 @@
 
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
+use crate::app_server_session::AppServerSession;
+use crate::app_server_session::ResumeClaim;
+use crate::task_mentions::cloud_login_is_current;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::Account;
@@ -14,12 +17,12 @@ use codex_app_server_protocol::DynamicToolFunctionSpec;
 use codex_app_server_protocol::DynamicToolNamespaceSpec;
 use codex_app_server_protocol::DynamicToolNamespaceTool;
 use codex_app_server_protocol::DynamicToolSpec;
+use codex_app_server_protocol::FunctionCallOutputKind;
 use codex_app_server_protocol::GeneratedImageRef;
 use codex_app_server_protocol::GetAccountParams;
 use codex_app_server_protocol::GetAccountResponse;
 use codex_app_server_protocol::ImageReference;
-use codex_app_server_protocol::ModelListParams;
-use codex_app_server_protocol::ModelListResponse;
+use codex_app_server_protocol::PatchChangeKind;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::Thread;
@@ -47,6 +50,8 @@ use codex_app_server_protocol::ThreadStatusChangedNotification;
 use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadUnarchiveParams;
 use codex_app_server_protocol::ThreadUnarchiveResponse;
+use codex_app_server_protocol::ThreadUnsubscribeParams;
+use codex_app_server_protocol::ThreadUnsubscribeResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
@@ -58,14 +63,20 @@ use codex_features::Feature;
 use codex_features::Features;
 use codex_protocol::ThreadId;
 use codex_protocol::models::FunctionCallOutputBody;
+use codex_protocol::openai_models::ModelAccessPrograms;
+use codex_utils_path_uri::EnvironmentPathUri;
+use codex_utils_path_uri::LegacyAppPathString;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -290,25 +301,69 @@ pub(crate) fn failure_response(message: impl Into<String>) -> DynamicToolCallRes
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ToolOrigin<'a> {
+    AppServer(&'a AppEventSender),
+    Mcp(&'a AppEventSender, &'a crate::dynamic_tools_mcp::McpConfig),
+}
+
 pub(crate) async fn execute(
-    request_handle: AppServerRequestHandle,
+    caller: AppServerRequestHandle,
     params: DynamicToolCallParams,
     thread_start_params: ThreadStartParams,
     features: Features,
     status_updates: broadcast::Receiver<ThreadStatusChangedNotification>,
-    app_event_tx: Option<&AppEventSender>,
+    origin: Option<ToolOrigin<'_>>,
 ) -> DynamicToolCallResponse {
-    match execute_inner(
-        request_handle,
+    let mut cloud_read = None;
+    if params.tool == "read_thread"
+        && let Some(ToolOrigin::AppServer(sender) | ToolOrigin::Mcp(sender, _)) = origin
+        && sender
+            .cloud_task_routing
+            .load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(backend) = sender.backend_id
+        && let Ok(source) = ThreadId::from_string(&params.thread_id)
+        && let Some(target) = params.arguments.get("threadId").and_then(Value::as_str)
+        && let Ok(target) = ThreadId::from_string(target)
+    {
+        let (reply, route) = tokio::sync::oneshot::channel();
+        sender.send(AppEvent::ResolveCloudTaskRead {
+            caller: backend.thread(source),
+            target,
+            cloud_epoch: None,
+            reply,
+        });
+        // A modal can suspend the app loop. Without an affirmative route only
+        // the caller's original same-host tool is available.
+        if let Ok(Ok(route)) = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), route).await {
+            match route {
+                Ok(target) => cloud_read = target,
+                Err(reason) => return failure_response(reason),
+            }
+        }
+    }
+    let (target, login) = cloud_read.unzip();
+    let call = execute_inner(
+        target.map_or_else(|| caller.clone(), |cloud| cloud.0),
+        &caller,
         params,
         thread_start_params,
         features,
         status_updates,
-        app_event_tx,
-    )
-    .await
-    .and_then(success_response)
-    {
+        origin,
+    );
+    let result = if let Some(login) = login {
+        let result = tokio::time::timeout(Duration::from_secs(/*secs*/ 30), call)
+            .await
+            .unwrap_or_else(|_| Err("Timed out reading this Cloud chat.".into()));
+        if login.strong_count() == 0 {
+            return failure_response("Cloud sign-in changed. Reopen Cloud and try again.");
+        }
+        result
+    } else {
+        call.await
+    };
+    match result.and_then(success_response) {
         Ok(response) => response,
         Err(error) => failure_response(error),
     }
@@ -324,18 +379,20 @@ fn success_response(value: Value) -> Result<DynamicToolCallResponse, String> {
 
 async fn execute_inner(
     handle: AppServerRequestHandle,
+    caller: &AppServerRequestHandle,
     params: DynamicToolCallParams,
     mut thread_start_params: ThreadStartParams,
     features: Features,
     mut status_updates: broadcast::Receiver<ThreadStatusChangedNotification>,
-    app_event_tx: Option<&AppEventSender>,
+    origin: Option<ToolOrigin<'_>>,
 ) -> Result<Value, String> {
-    let mcp_config = thread_start_params.config.as_ref().and_then(|overrides| {
-        let key = format!("mcp_servers.{NAMESPACE}");
-        overrides
-            .get(&key)
-            .map(|server| HashMap::from([(key, server.clone())]))
-    });
+    let (app_event_tx, mcp) = match origin {
+        Some(ToolOrigin::AppServer(events)) => (Some(events), None),
+        Some(ToolOrigin::Mcp(events, server)) => (Some(events), Some(server)),
+        None => (None, None),
+    };
+    let supports_selector = !matches!(handle, AppServerRequestHandle::Remote(_))
+        || app_event_tx.is_some_and(|tx| tx.supports_model_provider_selector);
     match params.tool.as_str() {
         "list_threads" | "list_archived_threads" => {
             let arguments: ListArguments = parse_arguments(params.arguments)?;
@@ -409,27 +466,56 @@ async fn execute_inner(
                     "maxOutputCharsPerItem must not exceed {MAX_OUTPUT_CHARS}"
                 ));
             }
-            let thread = read_thread(&handle, &arguments.thread_id).await?;
+            // Cloud's ordinary thread/read requires an active attachment. A mention
+            // must not open the target or replace the user's current Cloud session.
+            let thread = if let AppServerRequestHandle::Cloud(cloud) = &handle {
+                if !cloud_login_is_current(caller, cloud).await {
+                    return Err("Cloud sign-in changed. Reopen Cloud and try again.".into());
+                }
+                cloud
+                    .read_native_thread_for_viewing(&arguments.thread_id)
+                    .await
+                    .ok_or("Cloud thread reading is unavailable.")?
+                    .map_err(|error| error.to_string())?
+            } else {
+                read_thread(&handle, &arguments.thread_id).await?
+            };
             let paginated = thread.history_mode == ThreadHistoryMode::Paginated;
-            let page: Result<TurnsPage, TypedRequestError> = handle
-                .request_typed(ClientRequest::ThreadTurnsList {
-                    request_id: RequestId::String(format!("tui-dynamic-{}", Uuid::new_v4())),
-                    params: ThreadTurnsListParams {
-                        thread_id: arguments.thread_id.clone(),
-                        defer_images: false,
-                        cursor: arguments.cursor.clone(),
-                        limit: Some(turn_limit),
-                        sort_direction: Some(SortDirection::Desc),
-                        items_view: Some(if paginated {
-                            TurnItemsView::NotLoaded
-                        } else {
-                            TurnItemsView::Full
-                        }),
-                    },
-                })
-                .await;
+            let page: Result<TurnsPage, TypedRequestError> =
+                if let AppServerRequestHandle::Cloud(cloud) = &handle {
+                    Ok(cloud
+                        .read_native_thread_turns(
+                            &arguments.thread_id,
+                            arguments.cursor.clone(),
+                            turn_limit,
+                            READ_ITEMS_PER_TURN,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?)
+                } else {
+                    handle
+                        .request_typed(ClientRequest::ThreadTurnsList {
+                            request_id: RequestId::String(format!(
+                                "tui-dynamic-{}",
+                                Uuid::new_v4()
+                            )),
+                            params: ThreadTurnsListParams {
+                                thread_id: arguments.thread_id.clone(),
+                                defer_images: false,
+                                cursor: arguments.cursor.clone(),
+                                limit: Some(turn_limit),
+                                sort_direction: Some(SortDirection::Desc),
+                                items_view: Some(if paginated {
+                                    TurnItemsView::NotLoaded
+                                } else {
+                                    TurnItemsView::Full
+                                }),
+                            },
+                        })
+                        .await
+                };
             let (turns, next_cursor) = match page {
-                Ok(page) if paginated => {
+                Ok(page) if paginated && !matches!(&handle, AppServerRequestHandle::Cloud(_)) => {
                     let turns =
                         futures::future::try_join_all(page.data.into_iter().map(|mut turn| {
                             let handle = &handle;
@@ -498,8 +584,18 @@ async fn execute_inner(
                 }
                 Err(error) => return Err(error.to_string()),
             };
+            if let AppServerRequestHandle::Cloud(cloud) = &handle
+                && !cloud_login_is_current(caller, cloud).await
+            {
+                return Err("Cloud sign-in changed. Reopen Cloud and try again.".into());
+            }
+            let mut owners = HashMap::new();
             Ok(json!({
                 "schemaVersion": 1,
+                // Another chat can reuse the same machine name. This covers all
+                // returned paths, including attachments and older records.
+                "pathScope": "source chat only",
+                "ownerGroupScope": "this response only",
                 "thread": {
                     "id": thread.id,
                     "kind": "codex",
@@ -516,7 +612,7 @@ async fn execute_inner(
                     "hasMore": next_cursor.is_some(),
                     "nextCursor": next_cursor
                 },
-                "turns": turns.iter().map(|turn| turn_summary(turn, arguments.include_outputs == Some(true), output_chars)).collect::<Vec<_>>(),
+                "turns": turns.iter().map(|turn| summarize_turn(turn, arguments.include_outputs == Some(true), output_chars, &mut owners)).collect::<Vec<_>>(),
             }))
         }
         "create_thread" => {
@@ -541,6 +637,7 @@ async fn execute_inner(
             thread_start_params.cwd = Some(source_thread.cwd.as_str().to_owned());
             thread_start_params.project_id = source_thread.project_id.clone();
             thread_start_params.ephemeral = Some(source_thread.ephemeral);
+            let mut config = BackgroundConfig::Current;
             if features.enabled(Feature::CliDaybreak)
                 && thread_start_params.daybreak_enabled.is_none()
             {
@@ -550,6 +647,9 @@ async fn execute_inner(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
+                if defaults.is_none() {
+                    config = BackgroundConfig::Legacy;
+                }
                 thread_start_params.daybreak_enabled = defaults.and_then(|defaults| {
                     defaults
                         .config
@@ -582,6 +682,10 @@ async fn execute_inner(
             if let Some(model) = arguments.model {
                 thread_start_params.model = Some(model);
             }
+            let requested_daybreak = thread_start_params.daybreak_enabled;
+            let mcp_registration = mcp.and_then(|mcp| {
+                mcp.install(&mut thread_start_params.config, /*thread*/ None)
+            });
             let (started, _, task_tools_available) =
                 crate::app_server_session::request_thread_start_with_history_fallback(
                     &handle,
@@ -591,17 +695,33 @@ async fn execute_inner(
                 .await
                 .map_err(|error| error.to_string())?;
             let thread_id = started.thread.id.clone();
-            let daybreak_enabled = started.thread.daybreak_enabled.unwrap_or(false);
-            register_background_thread(app_event_tx, started.thread, task_tools_available).await?;
-            let cyber_access_program = background_turn_program(
+            let mut subscription = PendingSubscription {
+                handle: handle.clone(),
+                target: Some(PendingTarget::New(thread_id.clone())),
+                registration: None,
+            };
+            let validation = background_turn_program(
                 &features,
                 &handle,
-                &thread_id,
-                &started.model,
-                &started.model_provider,
-                daybreak_enabled,
-            )
-            .await?;
+                &started.thread,
+                BackgroundModel {
+                    model: &started.model,
+                    provider: &started.model_provider,
+                    supports_selector,
+                },
+                started.thread.daybreak_enabled.or(requested_daybreak),
+                config,
+            );
+            let cyber_access_program =
+                subscription.validate(validation).await.map_err(|error| {
+                    format!("Could not start background thread {thread_id}: {error}")
+                })?;
+            if let Some(registration) = mcp_registration {
+                registration.bind(ThreadId::from_string(&thread_id).map_err(|e| e.to_string())?);
+            }
+            let registration =
+                register_background_thread(app_event_tx, started.thread, task_tools_available);
+            let _subscription = subscription.acknowledge(registration).await?;
             if let Some(title) = arguments.title
                 && let Err(error) = request::<ThreadSetNameResponse>(&handle, |request_id| {
                     ClientRequest::ThreadSetName {
@@ -685,6 +805,9 @@ async fn execute_inner(
                 None
             };
             let exclude_turns = thread.history_mode == ThreadHistoryMode::Paginated;
+            let mut mcp_config = None;
+            let registration =
+                mcp.and_then(|mcp| mcp.install(&mut mcp_config, /*thread*/ None));
             let response: ThreadForkResponse = request_with_history_fallback(
                 &handle,
                 exclude_turns,
@@ -702,6 +825,10 @@ async fn execute_inner(
             )
             .await?;
             let forked_thread_id = response.thread.id.clone();
+            if let Some(registration) = registration {
+                registration
+                    .bind(ThreadId::from_string(&forked_thread_id).map_err(|e| e.to_string())?);
+            }
             register_background_thread(
                 app_event_tx,
                 response.thread,
@@ -723,9 +850,29 @@ async fn execute_inner(
             validate_prompt(&arguments.prompt, MAX_INPUT_BYTES)?;
             let prompt = delegated_prompt(&params.thread_id, &arguments.prompt);
             validate_prompt(&prompt, MAX_DELEGATED_INPUT_BYTES)?;
+            // The connection has one subscription per thread. Serialize this
+            // resume through registration with other sends and saved-chat releases.
+            let thread_id =
+                ThreadId::from_string(&arguments.thread_id).map_err(|error| error.to_string())?;
+            let registration = if let Some(tx) = app_event_tx {
+                Some(
+                    tx.background_resumes
+                        .for_thread(thread_id)
+                        .lock_owned()
+                        .await,
+                )
+            } else {
+                None
+            };
             let thread = read_thread(&handle, &arguments.thread_id).await?;
+            AppServerSession::validate_thread_response(&thread, thread_id)
+                .map_err(|error| error.to_string())?;
             let exclude_turns = thread.history_mode == ThreadHistoryMode::Paginated;
-            let resumed: ThreadResumeResponse = request_with_history_fallback(
+            let mut mcp_config = None;
+            if let Some(mcp) = mcp {
+                mcp.install(&mut mcp_config, Some(thread_id));
+            }
+            let mut resumed: ThreadResumeResponse = request_with_history_fallback(
                 &handle,
                 exclude_turns,
                 |request_id, exclude_turns| ClientRequest::ThreadResume {
@@ -739,22 +886,42 @@ async fn execute_inner(
                 },
             )
             .await?;
-            let daybreak_enabled = thread.daybreak_enabled.unwrap_or(false);
-            register_background_thread(
+            let mut subscription = PendingSubscription {
+                handle: handle.clone(),
+                target: app_event_tx.map(|tx| PendingTarget::Resumed(tx.clone(), thread_id)),
+                registration,
+            };
+            let validation = async {
+                AppServerSession::validate_thread_response(&resumed.thread, thread_id)
+                    .map_err(|error| error.to_string())?;
+                // Preserve attachment and pending preference metadata if omitted
+                // from the stored summary returned by thread/resume.
+                resumed.thread.attached_to_thread_id = resumed
+                    .thread
+                    .attached_to_thread_id
+                    .take()
+                    .or(thread.attached_to_thread_id);
+                background_turn_program(
+                    &features,
+                    &handle,
+                    &resumed.thread,
+                    BackgroundModel {
+                        model: arguments.model.as_deref().unwrap_or(&resumed.model),
+                        provider: &resumed.model_provider,
+                        supports_selector,
+                    },
+                    resumed.thread.daybreak_enabled.or(thread.daybreak_enabled),
+                    BackgroundConfig::Resumed(&resumed.cwd),
+                )
+                .await
+            };
+            let cyber_access_program = subscription.validate(validation).await?;
+            let registration = register_background_thread(
                 app_event_tx,
                 resumed.thread,
                 /*task_tools_available*/ false,
-            )
-            .await?;
-            let cyber_access_program = background_turn_program(
-                &features,
-                &handle,
-                &arguments.thread_id,
-                arguments.model.as_deref().unwrap_or(&resumed.model),
-                &resumed.model_provider,
-                daybreak_enabled,
-            )
-            .await?;
+            );
+            let _subscription = subscription.acknowledge(registration).await?;
             start_turn(
                 &handle,
                 &arguments.thread_id,
@@ -1175,17 +1342,47 @@ fn parse_delegated_prompt(prompt: &str) -> Option<(String, String)> {
     Some((unescape(source), unescape(delegated)))
 }
 
-pub(crate) fn parse_delegated_tool_output(
-    name: &str,
-    namespace: Option<&str>,
-    output: &FunctionCallOutputBody,
-) -> Option<(String, String)> {
-    if !matches!(namespace, Some(NAMESPACE | "codex_app"))
-        || !matches!(name, "create_thread" | "send_message_to_thread")
+pub(crate) fn parse_delegated_tool_output(item: &ThreadItemPayload) -> Option<(String, String)> {
+    let ThreadItemPayload::FunctionCallOutput {
+        name,
+        namespace,
+        output,
+        kind,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    if !matches!(namespace.as_deref(), Some(NAMESPACE | "codex_app"))
+        || !matches!(name.as_str(), "create_thread" | "send_message_to_thread")
     {
         return None;
     }
-    parse_delegated_prompt(output.to_text().as_deref()?)
+    match (kind, output) {
+        (Some(FunctionCallOutputKind::Delegation), FunctionCallOutputBody::Text(text)) => {
+            parse_delegated_prompt(text)
+        }
+        (None, _) => parse_delegated_prompt(output.to_text().as_deref()?),
+        (Some(FunctionCallOutputKind::Delegation), FunctionCallOutputBody::ContentItems(_))
+        | (Some(FunctionCallOutputKind::Automation | FunctionCallOutputKind::ToolResult), _) => {
+            None
+        }
+    }
+}
+
+pub(crate) fn marked_delegation_text(item: &ThreadItemPayload) -> Option<Cow<'_, str>> {
+    let ThreadItemPayload::FunctionCallOutput {
+        kind: Some(FunctionCallOutputKind::Delegation),
+        output: FunctionCallOutputBody::Text(text),
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let prompt = codex_state::delegation_input(text)
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(text.as_str()));
+    (!prompt.trim().is_empty()).then_some(prompt)
 }
 
 fn same_thread_id(first: &str, second: &str) -> bool {
@@ -1195,12 +1392,109 @@ fn same_thread_id(first: &str, second: &str) -> bool {
         .is_some_and(|(first, second)| first == second)
 }
 
-async fn register_background_thread(
+enum PendingTarget {
+    New(String),
+    Resumed(AppEventSender, ThreadId),
+}
+
+/// A cancelled tool drops its future, even while discovery is in flight.
+/// Until the UI accepts registration, we own the subscription.
+struct PendingSubscription {
+    handle: AppServerRequestHandle,
+    target: Option<PendingTarget>,
+    registration: Option<OwnedMutexGuard<bool>>,
+}
+
+impl PendingSubscription {
+    async fn validate<T>(
+        &mut self,
+        validation: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let result = validation.await;
+        if result.is_err()
+            && let Some(cleanup) = self.release()
+        {
+            let _ = cleanup.await;
+        }
+        result
+    }
+
+    async fn acknowledge(
+        mut self,
+        registration: impl Future<Output = Result<(), String>> + Send + 'static,
+    ) -> Result<Self, String> {
+        // The event is queued. Even if the tool is cancelled now, finish the
+        // ownership transfer before a concurrent saved-chat discard can run.
+        tokio::spawn(async move {
+            self.validate(registration).await?;
+            self.target = None;
+            if let Some(registered) = self.registration.as_deref_mut() {
+                *registered = true;
+            }
+            Ok(self)
+        })
+        .await
+        .map_err(|error| format!("Failed to register background task: {error}"))?
+    }
+
+    fn release(&mut self) -> Option<JoinHandle<()>> {
+        let target = self.target.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let handle = self.handle.clone();
+        let registration = self.registration.take();
+        Some(runtime.spawn(async move {
+            // Keep concurrent sends serialized even if the caller goes away.
+            let _registration = registration;
+            match target {
+                PendingTarget::New(id) => release_unused_thread(&handle, &id).await,
+                PendingTarget::Resumed(tx, thread_id) => {
+                    // Only the originating TUI knows whether this connection
+                    // already had a subscriber.
+                    let (release, unclaimed) = tokio::sync::oneshot::channel();
+                    tx.send(AppEvent::DynamicToolResumeFailed {
+                        backend_id: tx.backend_id,
+                        thread_id,
+                        release,
+                    });
+                    if let Ok(lock) = unclaimed.await {
+                        let subscribed = lock.lock_owned().await;
+                        if *subscribed == ResumeClaim::Unclaimed {
+                            release_unused_thread(&handle, &thread_id.to_string()).await;
+                        }
+                    }
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for PendingSubscription {
+    fn drop(&mut self) {
+        drop(self.release());
+    }
+}
+
+async fn release_unused_thread(handle: &AppServerRequestHandle, thread_id: &str) {
+    if let Err(cleanup) = request::<ThreadUnsubscribeResponse>(handle, |request_id| {
+        ClientRequest::ThreadUnsubscribe {
+            request_id,
+            params: ThreadUnsubscribeParams {
+                thread_id: thread_id.to_owned(),
+            },
+        }
+    })
+    .await
+    {
+        tracing::warn!(thread_id, %cleanup, "failed to release unused background thread");
+    }
+}
+
+fn register_background_thread(
     app_event_tx: Option<&AppEventSender>,
     mut thread: Thread,
     task_tools_available: bool,
-) -> Result<(), String> {
-    if let Some(app_event_tx) = app_event_tx {
+) -> impl Future<Output = Result<(), String>> + use<> {
+    let registration = app_event_tx.map(|app_event_tx| {
         thread.turns.clear();
         let (registered, registration) = tokio::sync::oneshot::channel();
         app_event_tx.send(AppEvent::DynamicToolThreadStarted {
@@ -1210,10 +1504,15 @@ async fn register_background_thread(
             registered,
         });
         registration
-            .await
-            .map_err(|error| format!("Failed to register background task: {error}"))?;
+    });
+    async move {
+        if let Some(registration) = registration {
+            registration
+                .await
+                .map_err(|error| format!("Failed to register background task: {error}"))?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 async fn request<T: DeserializeOwned>(
@@ -1282,6 +1581,7 @@ async fn start_turn(
             // preserving tool authority takes precedence over legacy fallback.
             tool_output: Some(Box::new(TurnToolOutput {
                 retain: true,
+                kind: Some(FunctionCallOutputKind::Delegation),
                 name: tool.to_string(),
                 namespace: Some(NAMESPACE.to_string()),
                 output: FunctionCallOutputBody::Text(prompt),
@@ -1294,78 +1594,175 @@ async fn start_turn(
     .await
 }
 
+enum BackgroundConfig<'a> {
+    Current,
+    Legacy,
+    Resumed(&'a LegacyAppPathString),
+}
+
+struct BackgroundModel<'a> {
+    model: &'a str,
+    provider: &'a str,
+    supports_selector: bool,
+}
+
 async fn background_turn_program(
     features: &Features,
     handle: &AppServerRequestHandle,
-    thread_id: &str,
-    model: &str,
-    provider: &str,
-    enabled: bool,
+    thread: &Thread,
+    target: BackgroundModel<'_>,
+    enabled: Option<bool>,
+    config: BackgroundConfig<'_>,
 ) -> Result<Option<codex_app_server_protocol::CyberAccessProgram>, String> {
-    if !features.enabled(Feature::CliDaybreak) {
+    let BackgroundModel {
+        model,
+        provider,
+        supports_selector,
+    } = target;
+    let side_chat = thread.attached_to_thread_id.is_some();
+    let check_account = features.enabled(Feature::CliDaybreak) && provider == "openai";
+    // Attached chats still need the catalog to verify Standard access.
+    if !side_chat && !check_account {
         return Ok(None);
     }
-    let (account, models) = tokio::join!(
-        request::<GetAccountResponse>(handle, |request_id| ClientRequest::GetAccount {
+    // Discovery holds the per-thread resume lock. Bound both concurrent
+    // lookups, including the first catalog page, even if the host stays connected.
+    let discovery_timeout = Duration::from_secs(/*secs*/ 5);
+    let account = async {
+        if !check_account {
+            return Ok(None);
+        }
+        let read = request::<GetAccountResponse>(handle, |request_id| ClientRequest::GetAccount {
             request_id,
             params: GetAccountParams {
-                refresh_token: false
+                refresh_token: false,
             },
-        }),
-        request::<ModelListResponse>(handle, |request_id| ClientRequest::ModelList {
-            request_id,
-            params: ModelListParams {
-                cursor: None,
-                limit: None,
-                include_hidden: Some(true),
-                model_provider: None,
+        });
+        tokio::time::timeout(discovery_timeout, read)
+            .await
+            .map_err(|_| "Account discovery timed out".to_string())?
+            .map(|response| response.account)
+    };
+    let (account, models) = tokio::join!(
+        account,
+        crate::app_server_session::list_models(
+            handle,
+            RequestId::String(format!("tui-dynamic-{}", Uuid::new_v4())),
+            (!matches!(handle, AppServerRequestHandle::Cloud(_))).then(|| provider.to_owned()),
+            crate::app_server_session::ModelQuery::Background {
+                target: model,
+                supports_selector,
             },
-        }),
+            Some(discovery_timeout),
+        ),
     );
     let account = match account {
-        Ok(response) => response.account,
-        Err(error) if enabled && provider == "openai" => {
+        Ok(account) => account,
+        Err(error) if !side_chat && enabled == Some(true) => {
             return Err(format!(
                 "Could not determine Daybreak account eligibility: {error}"
             ));
         }
         Err(_) => None,
     };
-    let eligible = provider == "openai"
-        && match account {
-            Some(Account::Chatgpt { .. }) => true,
-            Some(Account::ApiKey { .. }) => {
-                // Only the target thread can establish its forwarding policy, including
-                // project opt-outs. Older servers that cannot report it keep omission.
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                crate::experimental_features::fetch(
-                    handle.clone(),
-                    Some(ThreadId::from_string(thread_id).map_err(|error| error.to_string())?),
-                    format!("tui-dynamic-{}", Uuid::new_v4()),
-                    tx,
-                );
-                if !rx.await.ok().and_then(Result::ok).is_some_and(|features| {
-                    features.into_iter().any(|feature| {
-                        feature.name == Feature::ApiKeyCyberAccessPrograms.key() && feature.enabled
-                    })
-                }) {
-                    return Ok(None);
+    let eligible = match account {
+        Some(Account::Chatgpt { .. }) => true,
+        Some(Account::ApiKey { .. }) => {
+            // Read the target thread's refreshed config, including project opt-outs.
+            // Older servers that cannot report it keep omission.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            crate::experimental_features::fetch_with_options(
+                handle.clone(),
+                Some(ThreadId::from_string(&thread.id).map_err(|error| error.to_string())?),
+                format!("tui-dynamic-{}", Uuid::new_v4()),
+                /*allow_unsupported*/ true,
+                tx,
+            );
+            match rx.await {
+                Ok(Ok(features)) => features.into_iter().any(|feature| {
+                    feature.name == Feature::ApiKeyCyberAccessPrograms.key() && feature.enabled
+                }),
+                _ if !side_chat && enabled == Some(true) => {
+                    return Err(
+                        "Could not verify Daybreak API-key forwarding for this thread.".into(),
+                    );
                 }
-                true
+                _ => false,
             }
-            Some(Account::AmazonBedrock { .. } | Account::Gcp {}) | None => false,
-        };
+        }
+        Some(Account::AmazonBedrock { .. } | Account::Gcp {}) | None => false,
+    };
+    let models = match models {
+        Ok(models) => models,
+        // A host without model/list has no discovery protocol. Other
+        // failures cannot establish Standard access for an attached chat.
+        Err(error) if crate::app_server_session::is_method_not_found(&error) => Vec::new(),
+        Err(error) if side_chat => {
+            return Err(format!(
+                "Could not verify Standard access for side chat model {model}: {error}"
+            ));
+        }
+        // Eligibility can be unknown when account and catalog discovery
+        // fail together. A failed lookup cannot validate a saved choice.
+        Err(error) if provider == "openai" && enabled.is_some() => {
+            return Err(format!(
+                "Could not verify the saved Daybreak choice for {model}: {error}"
+            ));
+        }
+        Err(_) => Vec::new(),
+    };
+    if side_chat {
+        return crate::daybreak::side_chat_program_for_turn(&models, model, eligible)
+            .map(|program| program.map(Into::into));
+    }
+    let requires_daybreak = models
+        .first()
+        .and_then(|model| model.available_access_programs.as_ref())
+        .is_some_and(ModelAccessPrograms::requires_daybreak);
+    // Omission can select Daybreak on a required model. Account or API-key
+    // discovery cannot make that model compatible with a saved Off choice.
+    if provider == "openai" && requires_daybreak && enabled == Some(false) {
+        return Err(format!(
+            "{model} requires Daybreak. Choose a model with Standard access."
+        ));
+    }
     // Retain saved metadata while suppressing it for accounts that cannot use Daybreak.
-    let enabled = enabled && eligible;
-    let models = models
-        .map(|response| {
-            response
-                .data
-                .into_iter()
-                .map(crate::app_server_session::model_preset_from_api_model)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let enabled = enabled.filter(|_| eligible);
+    // An unavailable preference on an old host is not a confirmed automatic
+    // choice. Never infer Daybreak from a required model in that case.
+    if eligible && enabled.is_none() && requires_daybreak {
+        // A refreshed API-key setting can differ from Core's startup policy.
+        // Keep automatic selection with the host when that snapshot is unknown.
+        if matches!(account, Some(Account::ApiKey { .. })) {
+            return Ok(None);
+        }
+        // The live Daybreak metadata field was introduced after saved
+        // preferences. Its presence matters here, regardless of enrollment.
+        // Older hosts can support config/read while omitting both fields.
+        if thread.daybreak_program_propagation_enrolled.is_none() {
+            return Ok(None);
+        }
+        // On resume only probe host support. A failed probe leaves the program
+        // unset, and new-thread defaults never replace the thread's preference.
+        let supported = match config {
+            BackgroundConfig::Legacy => false,
+            BackgroundConfig::Current => true,
+            BackgroundConfig::Resumed(cwd) => matches!(
+                tokio::time::timeout(
+                    discovery_timeout,
+                    crate::config_update::read_effective_config_if_supported(
+                        handle.clone(),
+                        cwd.as_path(),
+                    ),
+                )
+                .await,
+                Ok(Ok(Some(_)))
+            ),
+        };
+        if !supported {
+            return Ok(None);
+        }
+    }
     crate::daybreak::program_for_turn(&models, model, eligible, enabled)
         .map(|program| program.map(Into::into))
 }
@@ -1388,7 +1785,20 @@ fn thread_summary(thread: &Thread) -> Value {
     })
 }
 
-fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Value {
+fn summarize_turn(
+    turn: &Turn,
+    include_outputs: bool,
+    output_chars: usize,
+    owners: &mut HashMap<String, usize>,
+) -> Value {
+    // Compare owners within this response without exporting another chat's selectors.
+    let mut note_owner = |item: &mut Value, file: Option<&EnvironmentPathUri>| {
+        if let Some(file) = file {
+            let next = owners.len() + 1;
+            let owner = file.environment_id().to_owned();
+            item["ownerGroup"] = json!(owners.entry(owner).or_insert(next));
+        }
+    };
     let mut items: Vec<Value> = turn
         .item_payloads()
         .rev()
@@ -1434,25 +1844,27 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                 name,
                 namespace,
                 output,
+                ..
             } => {
-                let mut item = json!({
+                let mut summary = json!({
                     "type": "functionCallOutput", "id": id, "name": name, "namespace": namespace
                 });
-                if let Some((source_thread_id, delegated)) =
-                    parse_delegated_tool_output(name, namespace.as_deref(), output)
+                if let Some((source_thread_id, delegated)) = parse_delegated_tool_output(item)
                 {
-                    item["codexDelegation"] = json!({
+                    summary["codexDelegation"] = json!({
                         "sourceThreadId": source_thread_id,
                         "input": truncate(&delegated, DEFAULT_OUTPUT_CHARS)
                     });
+                } else if let Some(prompt) = marked_delegation_text(item) {
+                    summary["prompt"] = json!(truncate(&prompt, DEFAULT_OUTPUT_CHARS));
                 }
                 if include_outputs {
-                    item["output"] = output_summary(
+                    summary["output"] = output_summary(
                         output.to_text().as_deref().unwrap_or("[non-text output]"),
                         output_chars,
                     );
                 }
-                item
+                summary
             }
             ThreadItemPayload::AgentMessage { id, text, phase, .. } => json!({
                 "type": "agentMessage", "id": id, "text": text, "phase": phase
@@ -1510,7 +1922,14 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                 "id": id,
                 "status": status,
                 "changes": changes.iter().map(|change| {
-                    let mut item = json!({"path": change.path, "kind": change.kind});
+                    // Link the two sides of a rename without exporting the source chat's selector.
+                    let kind = match &change.kind {
+                        PatchChangeKind::Update { move_path, .. } => json!({"type": "update", "move_path": move_path}),
+                        kind => json!(kind),
+                    };
+                    let mut item = json!({"path": change.path, "kind": kind});
+                    let owner = change.path_uri.as_ref().or(change.move_path_uri());
+                    note_owner(&mut item, owner);
                     if include_outputs {
                         item["diff"] = output_summary(&change.diff, output_chars);
                     }
@@ -1573,9 +1992,17 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                 "type": "webSearch", "id": item.id,
                 "query": truncate(&item.query, DEFAULT_OUTPUT_CHARS), "action": item.action
             }),
-            ThreadItemPayload::ImageView { id, path } => json!({
-                "type": "imageView", "id": id, "path": path
-            }),
+            ThreadItemPayload::ImageView { id, path, path_uri } => {
+                let mut image = json!({"type": "imageView", "id": id});
+                // A display label or byte-escaped URL is not a native tool argument.
+                if path.infer_absolute_path_convention().is_some() {
+                    image["path"] = json!(path);
+                } else {
+                    image["displayPath"] = json!(path);
+                }
+                note_owner(&mut image, path_uri.as_ref());
+                image
+            }
             ThreadItemPayload::Sleep(item) => json!({
                 "type": "sleep", "id": item.id, "durationMs": item.duration_ms
             }),
@@ -1585,6 +2012,15 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                     "revisedPrompt": item.revised_prompt.as_deref().map(|prompt| truncate(prompt, DEFAULT_OUTPUT_CHARS)),
                     "savedPath": item.saved_path
                 });
+                // Keep native spellings, not a different chat's registered owner label.
+                if let Some(display) = item.saved_path_display.as_deref()
+                    && LegacyAppPathString::from_string(display).infer_absolute_path_convention().is_some()
+                {
+                    image["savedPathDisplay"] = json!(display);
+                } else if item.saved_path.is_none() && let Some(uri) = &item.saved_path_uri {
+                    image["savedPathDisplay"] = json!(uri.path());
+                }
+                note_owner(&mut image, item.saved_path_uri.as_deref());
                 if include_outputs {
                     match &item.image {
                         GeneratedImageRef::Inline { result } => {

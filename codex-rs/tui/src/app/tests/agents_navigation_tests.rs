@@ -245,11 +245,59 @@ async fn agents_navigation_opens_the_command_center_on_every_target() -> Result<
         )
         .await?;
         let event = events.try_recv()?;
-        assert_matches!(event, AppEvent::OpenAgentsOverview);
+        assert_matches!(event, AppEvent::OpenAgentsOverviewFromKey(_));
         app.handle_event(&mut tui, &mut app_server, event).await?;
         assert!(app.agents_overview_has_focus());
         app_server.shutdown().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_vim_open_key_cannot_trigger_a_remapped_stop() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    let config: codex_config::types::TuiKeymap =
+        toml::from_str("[agents]\nstop = 'h'\n[vim_normal]\nmove_left = ['h', 'z x']")?;
+    app.keymap = crate::keymap::RuntimeKeymap::from_config(&config)
+        .map_err(|err| color_eyre::eyre::eyre!(err))?;
+    let init = app.chatwidget_init_for_forked_or_resumed_thread(
+        &mut tui,
+        app.config.clone(),
+        /*initial_user_message*/ None,
+    );
+    app.replace_chat_widget(ChatWidget::new_with_app_event(init));
+    app.update_chat_keymap(config);
+    app.chat_widget.toggle_vim_mode_and_notify();
+    let mut route = |ch| app.route_key_chord_event(&mut tui, KeyCode::Char(ch).into());
+    assert!(route('z').is_none());
+    let motion = route('x').expect("completed Vim motion");
+    assert!(crate::keymap::is_dispatch_token_event(motion));
+    app.chat_widget.handle_key_event(motion);
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::OpenAgentsOverviewFromKey(_)))
+    );
+    let key = KeyCode::Char('h');
+    assert_eq!(app.keymap.agents.stop, [crate::key_hint::plain(key)]);
+    app.chat_widget.handle_key_event(key.into());
+    let event = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|event| matches!(event, AppEvent::OpenAgentsOverviewFromKey(_)))
+        .expect("Vim h opens agents");
+    app.handle_event(&mut tui, &mut server, event).await?;
+    assert!(app.agents_overview_has_focus());
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Press] {
+        let held = KeyEvent::new_with_kind(key, KeyModifiers::NONE, kind);
+        assert!(app.chat_widget.consume_view_transition_key_event(held));
+    }
+    for next in [KeyCode::Down, key] {
+        assert!(
+            !app.chat_widget
+                .consume_view_transition_key_event(next.into())
+        );
+    }
+    server.shutdown().await?;
     Ok(())
 }
 
@@ -593,12 +641,10 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
         let mut tui = crate::tui::test_support::make_test_tui()?;
         while events.try_recv().is_ok() {}
 
-        if scenario == "cloud child" {
+        let root_key = app_server.backend_id().thread(root);
+        if matches!(scenario, "root" | "child" | "cloud child") {
             app.chat_widget.apply_external_edit("keep my draft".into());
-            app.threads.overview.pending_archives.insert(
-                root,
-                tokio::sync::oneshot::channel().1,
-            );
+            let _outcome = app.threads.overview.start_archive(root_key, [root].into());
             Box::pin(thread_links::open_thread_link(&mut app, &mut tui, &mut app_server, target)).await?;
             assert_eq!(
                 (
@@ -608,7 +654,7 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
                 ),
                 (None, None, "keep my draft".to_string()),
             );
-            app.threads.overview.pending_archives.remove(&root);
+            app.threads.overview.pending_archives.remove(&root_key);
             while events.try_recv().is_ok() {}
         }
 
@@ -786,6 +832,12 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
         }
         if scenario == "grandchild" {
             let closed = ThreadBufferedEvent::Notification(Box::new(thread_closed_notification(target)));
+            let _outcome = app.threads.overview.start_archive(root_key, [root].into());
+            app.ensure_thread_channel(target).pending_events.push_front(closed);
+            assert!(app.has_queued_thread_events());
+            assert!(app.pop_active_thread_event().is_none());
+            app.threads.overview.pending_archives.remove(&root_key);
+            let closed = app.pop_active_thread_event().expect("return to the live root");
             Box::pin(app.handle_active_thread_event(&mut tui, &mut app_server, closed)).await?;
             assert_eq!(app.thread_views.current_key(), Some(app_server.backend_id().thread(root)));
         }

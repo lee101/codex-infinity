@@ -214,6 +214,55 @@ async fn guardian_reused_reviewer_avoids_stale_catalog_lookup(with_cache: bool) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_etag_mismatch_refreshes_the_catalog_before_turn_completion() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = MockServer::start().await;
+    let mut model = test_remote_model(REMOTE_MODEL, /*priority*/ 1);
+    model.model_etag = Some("old".into());
+    let initial = responses::mount_models_once(
+        &server,
+        ModelsResponse {
+            models: vec![model.clone()],
+        },
+    )
+    .await;
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_model(REMOTE_MODEL)
+        .build_with_auto_env(&server)
+        .await?;
+    assert_eq!(initial.requests().len(), 1);
+
+    let manager = test.thread_manager.get_models_manager();
+    model.model_etag = Some("new".into());
+    let refreshed = responses::mount_models_once(
+        &server,
+        ModelsResponse {
+            models: vec![model.clone()],
+        },
+    )
+    .await;
+    let response = sse(vec![
+        ev_response_created("resp-1"),
+        ev_assistant_message("msg-1", "done"),
+        ev_completed("resp-1"),
+    ]);
+    responses::mount_response_once(
+        &server,
+        sse_response(response).insert_header("X-Model-Etag", "new"),
+    )
+    .await;
+
+    test.submit_text_turn("hi").await?;
+    assert_eq!(refreshed.requests().len(), 1);
+    assert_eq!(
+        manager.refreshed_model_catalog().as_deref(),
+        Some([model].as_slice())
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn renews_cache_ttl_on_matching_models_etag() -> Result<()> {
     let server = MockServer::start().await;
 
@@ -703,9 +752,11 @@ fn test_remote_model(slug: &str, priority: i32) -> ModelInfo {
         model_messages: Some(ModelMessages {
             apps: None,
             plugins: None,
+            async_compaction: None,
             content_filter_guidance: None,
             persistent_instructions: None,
             persistent_turn_budget: None,
+            persistent_cost_budget: None,
             tools: None,
             instructions_template: Some("base instructions".into()),
             approvals: None,
@@ -716,8 +767,11 @@ fn test_remote_model(slug: &str, priority: i32) -> ModelInfo {
             token_budget: None,
             confirmation_policies: None,
             guardian_v2: None,
+            intelligent_ui_instructions: None,
         }),
         skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,
@@ -739,6 +793,7 @@ fn test_remote_model(slug: &str, priority: i32) -> ModelInfo {
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
         deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -753,6 +808,8 @@ fn test_remote_model(slug: &str, priority: i32) -> ModelInfo {
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
+        model_etag: None,
         pathless_host_skills: None,
+        injected_additional_context_keys: None,
     }
 }

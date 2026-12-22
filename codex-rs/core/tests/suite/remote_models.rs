@@ -6,6 +6,10 @@ use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::built_in_model_providers;
+use codex_models_manager::CatalogModel;
+use codex_models_manager::EtagHint;
+use codex_models_manager::ModelOrigin;
+use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::bundled_models_response;
 use codex_models_manager::cache::ModelsCache;
 use codex_models_manager::cache::ModelsCacheEntry;
@@ -15,6 +19,7 @@ use codex_models_manager::manager::ModelCatalogSettings;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_models_manager::model_info::BASE_INSTRUCTIONS;
+use codex_models_manager::model_info::model_info_from_slug;
 use codex_prompts::render_model_instructions;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::PermissionProfile;
@@ -343,6 +348,135 @@ async fn disabled_update_plan_preserves_custom_catalog_instructions() -> Result<
     let request = response.single_request().body_json();
     assert_eq!(response.single_request().instructions_text(), INSTRUCTIONS);
     assert!(!request["tools"].to_string().contains("update_plan"));
+    Ok(())
+}
+
+async fn manager_with_omitted_model(
+    auth: CodexAuth,
+) -> Result<(TempDir, SharedModelsManager, ModelInfo)> {
+    let home = TempDir::new()?;
+    let provider = ModelProviderInfo::create_openai_provider(/*base_url*/ None);
+    let offered = ModelInfo {
+        visibility: ModelVisibility::List,
+        ..model_info_from_slug("offered")
+    };
+    let cache = codex_model_provider::test_support::models_cache_entry(
+        &provider,
+        Some(&auth),
+        vec![offered.clone()],
+    );
+    std::fs::write(
+        home.path().join("models_cache.json"),
+        serde_json::to_vec(&cache)?,
+    )?;
+    let manager = codex_core::test_support::models_manager_with_provider(
+        home.path().to_path_buf(),
+        codex_core::test_support::auth_manager_from_auth(auth),
+        provider,
+    );
+    manager.set_api_key_model_discovery_enabled(/*enabled*/ true);
+    manager
+        .list_models(
+            RefreshStrategy::Offline,
+            codex_core::test_support::default_http_client_factory(),
+        )
+        .await;
+
+    Ok((home, manager, offered))
+}
+
+#[test_case(CodexAuth::create_dummy_chatgpt_auth_for_testing(); "chatgpt")]
+#[test_case(CodexAuth::from_api_key("test-key"); "api_key")]
+#[tokio::test]
+async fn omitted_model_uses_bundled_settings_without_rejoining_the_picker(
+    auth: CodexAuth,
+) -> Result<()> {
+    let (_home, manager, offered) = manager_with_omitted_model(auth).await?;
+    let config = ModelsManagerConfig::default();
+    for bundled in bundled_models_response()?
+        .models
+        .into_iter()
+        .filter(|model| model.supported_in_api)
+    {
+        assert_eq!(
+            manager.get_model_info(&bundled.slug, &config).await,
+            CatalogModel {
+                model: bundled.into(),
+                origin: ModelOrigin::Bundled,
+            }
+        );
+    }
+    assert_eq!(manager.get_remote_models().await, vec![offered]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_chatgpt_model_uses_bundled_defaults_and_keeps_its_name() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+    let (_home, manager, _) = manager_with_omitted_model(auth.clone()).await?;
+    let slug = "future-chat-model";
+    let config = ModelsManagerConfig::default();
+    let default = manager
+        .get_model_info(&bundled_default_model_slug(), &config)
+        .await;
+    assert_eq!(
+        manager.get_model_info(slug, &config).await,
+        CatalogModel {
+            model: ModelInfo {
+                slug: slug.to_owned(),
+                display_name: slug.to_owned(),
+                ..default.model.as_ref().clone()
+            }
+            .into(),
+            origin: ModelOrigin::Synthetic,
+        }
+    );
+
+    let server = start_mock_server().await;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+    )
+    .await;
+    let test = test_codex()
+        .with_auth(auth)
+        .with_models_manager(manager)
+        .with_model(slug)
+        .with_config(|config| config.update_plan_enabled = true)
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_turn("hello").await?;
+    let request = response.single_request();
+    let body = request.body_json();
+    assert_eq!(body["model"], slug);
+    assert_eq!(
+        request.instructions_text(),
+        render_model_instructions(&default)
+    );
+    assert_eq!(
+        request
+            .header("x-openai-internal-codex-responses-lite")
+            .as_deref(),
+        default.use_responses_lite.then_some("true")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_api_key_model_keeps_generic_settings() -> Result<()> {
+    let slug = "future-chat-model";
+    let (_home, manager, _) =
+        manager_with_omitted_model(CodexAuth::from_api_key("test-key")).await?;
+    assert_eq!(
+        manager
+            .get_model_info(slug, &ModelsManagerConfig::default())
+            .await,
+        CatalogModel {
+            model: model_info_from_slug(slug).into(),
+            origin: ModelOrigin::Synthetic,
+        }
+    );
     Ok(())
 }
 
@@ -827,6 +961,7 @@ async fn remote_models_remote_model_uses_unified_exec() -> Result<()> {
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
         deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -841,7 +976,9 @@ async fn remote_models_remote_model_uses_unified_exec() -> Result<()> {
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
+        model_etag: None,
         pathless_host_skills: None,
+        injected_additional_context_keys: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -850,6 +987,8 @@ async fn remote_models_remote_model_uses_unified_exec() -> Result<()> {
         upgrade: None,
         model_messages: None,
         skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,
@@ -1107,6 +1246,7 @@ async fn remote_models_apply_legacy_instructions(auth: CodexAuth) -> Result<()> 
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
         deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1121,7 +1261,9 @@ async fn remote_models_apply_legacy_instructions(auth: CodexAuth) -> Result<()> 
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
+        model_etag: None,
         pathless_host_skills: None,
+        injected_additional_context_keys: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1133,6 +1275,8 @@ async fn remote_models_apply_legacy_instructions(auth: CodexAuth) -> Result<()> 
             ..Default::default()
         }),
         skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,
@@ -1701,6 +1845,7 @@ fn test_remote_model_with_policy(
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
         deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1715,7 +1860,9 @@ fn test_remote_model_with_policy(
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
+        model_etag: None,
         pathless_host_skills: None,
+        injected_additional_context_keys: None,
         priority,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1724,6 +1871,8 @@ fn test_remote_model_with_policy(
         upgrade: None,
         model_messages: None,
         skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,
@@ -1912,7 +2061,7 @@ async fn failed_catalog_refresh_preserves_tool_search_on_the_next_turn() -> Resu
     let manager = test.thread_manager.get_models_manager();
     manager
         .refresh_if_new_etag(
-            "changed-etag".into(),
+            EtagHint::Catalog("changed-etag".into()),
             codex_core::test_support::default_http_client_factory(),
         )
         .await;

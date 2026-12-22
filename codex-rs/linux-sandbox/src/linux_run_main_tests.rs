@@ -25,6 +25,28 @@ fn read_only_file_system_policy() -> FileSystemSandboxPolicy {
     read_only_permission_profile().file_system_sandbox_policy()
 }
 
+#[test]
+fn reports_install_path_changes_only_for_fd_exec_with_system_bwrap() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let installed = dir.path().join("codex");
+    let system_fd_route = || inner_route_marker(Some(&installed), /*system_bwrap*/ true);
+    std::os::unix::fs::symlink("/proc/self/exe", &installed)?;
+    assert_eq!(system_fd_route(), b'F');
+    fs::remove_file(&installed)?;
+    assert_eq!(system_fd_route(), b'R');
+    fs::write(&installed, b"replacement")?;
+    assert_eq!(system_fd_route(), b'R');
+    assert_eq!(
+        inner_route_marker(Some(&installed), /*system_bwrap*/ false),
+        b'F'
+    );
+    assert_eq!(
+        inner_route_marker(/*fd_install_path*/ None, /*system_bwrap*/ true),
+        b'P'
+    );
+    Ok(())
+}
+
 #[test_case::test_case("/newroot/proc"; "older bubblewrap")]
 #[test_case::test_case("/proc"; "bubblewrap 0.12")]
 fn detects_proc_mount_failures(destination: &str) {
@@ -195,6 +217,8 @@ fn masks_wsl_interop_with_full_network_and_restricted_filesystem() {
         },
     )
     .expect("build bwrap argv")
+    .render(/*native_fd_binds*/ true)
+    .unwrap()
     .args;
 
     assert!(argv.windows(2).any(|args| args == ["--tmpfs", "/run/WSL"]));
@@ -216,6 +240,8 @@ fn masks_inherited_procfs_when_wsl_interop_is_masked_without_fresh_proc() {
         },
     )
     .expect("build bwrap argv")
+    .render(/*native_fd_binds*/ true)
+    .unwrap()
     .args;
 
     assert!(argv.windows(2).any(|args| args == ["--tmpfs", "/run/WSL"]));
@@ -306,6 +332,8 @@ fn managed_proxy_preflight_argv_unshares_network() {
 fn proc_mount_preflight_does_not_bind_the_full_filesystem() {
     let argv = build_preflight_bwrap_argv(BwrapOptions::default())
         .expect("build preflight argv")
+        .render(/*native_fd_binds*/ true)
+        .unwrap()
         .args;
 
     assert!(argv.windows(2).any(|window| window == ["--tmpfs", "/"]));
@@ -326,6 +354,8 @@ fn proc_mount_preflight_preserves_wsl_masks() {
         ..Default::default()
     })
     .expect("build WSL preflight argv")
+    .render(/*native_fd_binds*/ true)
+    .unwrap()
     .args;
 
     assert!(argv.windows(2).any(|window| window == ["--proc", "/proc"]));
@@ -346,6 +376,13 @@ fn proc_mount_preflight_preserves_wsl_masks() {
     }));
 }
 
+fn register_synthetic_mount_targets(
+    targets: &[SyntheticMountTarget],
+) -> io::Result<Vec<SyntheticMountTargetRegistration>> {
+    let _lock = lock_registry()?;
+    register_mounts(targets, &[])
+}
+
 #[test]
 fn cleanup_synthetic_mount_targets_removes_only_empty_mount_targets() {
     let temp_dir = tempfile::TempDir::new().expect("tempdir");
@@ -353,10 +390,6 @@ fn cleanup_synthetic_mount_targets_removes_only_empty_mount_targets() {
     let empty_dir = temp_dir.path().join(".agents");
     let non_empty_file = temp_dir.path().join("non-empty");
     let missing_file = temp_dir.path().join(".missing");
-    std::fs::write(&empty_file, "").expect("write empty file");
-    std::fs::create_dir(&empty_dir).expect("create empty dir");
-    std::fs::write(&non_empty_file, "keep").expect("write nonempty file");
-
     let registrations = register_synthetic_mount_targets(&[
         crate::bwrap::SyntheticMountTarget::missing(&empty_file),
         crate::bwrap::SyntheticMountTarget::missing_empty_directory(&empty_dir),
@@ -364,6 +397,7 @@ fn cleanup_synthetic_mount_targets_removes_only_empty_mount_targets() {
         crate::bwrap::SyntheticMountTarget::missing(&missing_file),
     ])
     .expect("register targets");
+    fs::write(&non_empty_file, "keep").unwrap();
     cleanup_synthetic_mount_targets(&registrations);
 
     assert!(!empty_file.exists());
@@ -380,7 +414,7 @@ fn synthetic_mount_registry_root_is_unique_to_effective_user() {
     let effective_uid = unsafe { libc::geteuid() };
     assert_eq!(
         synthetic_mount_registry_root(),
-        std::env::temp_dir()
+        Path::new("/tmp")
             .canonicalize()
             .expect("resolve temp directory")
             .join(format!(
@@ -390,26 +424,59 @@ fn synthetic_mount_registry_root_is_unique_to_effective_user() {
 }
 
 #[test]
-fn cleanup_synthetic_mount_targets_waits_for_other_active_registrations() {
-    let temp_dir = tempfile::TempDir::new().expect("tempdir");
-    let empty_dir = temp_dir.path().join(".git");
-    std::fs::create_dir(&empty_dir).expect("create empty dir");
-    let target = crate::bwrap::SyntheticMountTarget::missing_empty_directory(&empty_dir);
+fn cleanup_follows_the_original_parent_and_preserves_replacements() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    let moved = temp.path().join("old");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let target = work.join("private");
+    let regs = register_synthetic_mount_targets(&[SyntheticMountTarget::missing(&target)]).unwrap();
+    fs::rename(&work, &moved).unwrap();
+    std::os::unix::fs::symlink(&outside, &work).unwrap();
+    fs::write(&target, "").unwrap();
+    cleanup_synthetic_mount_targets(&regs);
+    assert!(!moved.join("private").exists());
+    assert!(outside.join("private").is_file());
+}
 
-    let registrations =
-        register_synthetic_mount_targets(std::slice::from_ref(&target)).expect("register targets");
-    let active_marker = registrations[0].marker_dir.join("1");
-    std::fs::write(&active_marker, "").expect("write active marker");
+#[test]
+fn stale_directory_plans_cannot_adopt_replacements() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings");
+    let regs =
+        register_synthetic_mount_targets(&[SyntheticMountTarget::missing_empty_directory(&path)])
+            .unwrap();
+    let stale = active_synthetic_target(&path).unwrap();
+    assert_eq!(
+        fs::read(&regs[0].marker_file).unwrap(),
+        SYNTHETIC_MOUNT_MARKER_SYNTHETIC
+    );
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, "").unwrap();
+    assert!(active_synthetic_target(&path).is_none());
+    assert!(register_synthetic_mount_targets(&[stale]).is_err());
+    cleanup_synthetic_mount_targets(&regs);
+    assert!(path.is_file());
+}
 
-    cleanup_synthetic_mount_targets(&registrations);
-    assert!(empty_dir.exists());
-
-    std::fs::remove_file(active_marker).expect("remove active marker");
-    let registrations =
-        register_synthetic_mount_targets(std::slice::from_ref(&target)).expect("register targets");
-    cleanup_synthetic_mount_targets(&registrations);
-
-    assert!(!empty_dir.exists());
+#[test]
+fn older_directory_markers_hold_a_lease_without_proving_cleanup_ownership() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".agents");
+    fs::create_dir(&dir).unwrap();
+    for contents in [SYNTHETIC_DIRECTORY_MARKER, SYNTHETIC_MOUNT_MARKER_SYNTHETIC] {
+        let marker = synthetic_mount_marker_dir(&dir);
+        fs::create_dir_all(&marker).unwrap();
+        fs::write(marker.join("1"), contents).unwrap();
+        let target = active_synthetic_target(&dir).unwrap();
+        assert_eq!(target.kind(), SyntheticMountTargetKind::EmptyDirectory);
+        let regs = register_synthetic_mount_targets(&[target]).unwrap();
+        fs::remove_file(marker.join("1")).unwrap();
+        cleanup_synthetic_mount_targets(&regs);
+        assert!(dir.is_dir());
+    }
 }
 
 #[test]
@@ -439,12 +506,7 @@ fn cleanup_synthetic_mount_targets_removes_transient_file_after_concurrent_owner
     assert!(!empty_file.exists());
 
     // A third launch planned the same bind before the last owner exited.
-    assert!(
-        register_after_validation(&[second_target], || {
-            panic!("a stale plan must not consume the credential projection")
-        })
-        .is_err()
-    );
+    assert!(register_synthetic_mount_targets(&[second_target]).is_err());
 }
 
 #[test]
@@ -707,15 +769,6 @@ fn apply_seccomp_then_exec_with_legacy_landlock_panics() {
         )
     });
     assert!(result.is_err());
-}
-
-#[test]
-#[should_panic(expected = "filesystem-restricted execution requires bubblewrap")]
-fn legacy_landlock_cannot_bypass_daemon_socket_isolation() {
-    ensure_legacy_landlock_mode_supports_policy(
-        /*use_legacy_landlock*/ true,
-        &read_only_file_system_policy(),
-    );
 }
 
 #[test]

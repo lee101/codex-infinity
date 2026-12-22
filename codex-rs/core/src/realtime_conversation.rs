@@ -673,6 +673,7 @@ struct RealtimeStart {
     codex_response_handoff_channel_prefixes: Option<BTreeMap<String, Vec<String>>>,
     realtime_call_api_provider: Option<ApiProvider>,
     session_config: RealtimeSessionConfig,
+    should_include_local_history: bool,
     model_client: ModelClient,
     sdp: Option<String>,
     existing_call_id: Option<String>,
@@ -711,6 +712,13 @@ impl RealtimeConversationManager {
             active: state.context_active,
             mode_instructions: state.mode_instructions.clone(),
         }
+    }
+
+    /// Exclude realtime startup while publishing a model switch. The caller
+    /// already holds the turn locks, so a busy conversation must fail closed.
+    pub(crate) fn try_hold_inactive(&self) -> Option<impl Drop + '_> {
+        let state = self.state.try_lock().ok()?;
+        (state.conversation.is_none() && !state.context_active).then_some(state)
     }
 
     #[tracing::instrument(
@@ -928,6 +936,7 @@ impl RealtimeConversationManager {
             codex_response_handoff_channel_prefixes,
             realtime_call_api_provider,
             session_config,
+            should_include_local_history,
             model_client,
             sdp,
             existing_call_id,
@@ -1056,6 +1065,7 @@ impl RealtimeConversationManager {
                 http_client_factory,
                 sideband_base_url,
                 session_config,
+                should_include_local_history,
                 call_id,
                 extra_headers: extra_headers.unwrap_or_default(),
                 input_channels,
@@ -1738,14 +1748,25 @@ struct PreparedRealtimeConversationStart {
     requested_realtime_session_id: Option<String>,
     version: RealtimeWsVersion,
     session_config: RealtimeSessionConfig,
+    should_include_local_history: bool,
     transport: ConversationStartTransport,
     auth_context: codex_model_provider::ProviderAuthContext,
+}
+
+/// Keep app-server admission and Core's choice of credentials on the same exact routes.
+pub fn is_voice_backend_url(url: &str) -> bool {
+    url == "https://chatgpt.com/backend-api/codex-voice/live"
 }
 
 async fn prepare_realtime_start(
     sess: &Arc<Session>,
     params: ConversationStartParams,
 ) -> CodexResult<PreparedRealtimeConversationStart> {
+    if sess.isolation == codex_extension_api::SessionIsolation::Explicit {
+        return Err(CodexErr::InvalidRequest(
+            "Realtime startup can inherit workspace context and is unavailable with explicit isolation.".into(),
+        ));
+    }
     sess.services
         .model_client
         .validate_required_cyber_access_program(/*programs*/ None)?;
@@ -1756,6 +1777,36 @@ async fn prepare_realtime_start(
         .auth_manager()
         .unwrap_or_else(|| Arc::clone(&sess.services.auth_manager));
     let config = sess.get_config().await;
+    let transport = params
+        .transport
+        .clone()
+        .unwrap_or(ConversationStartTransport::Websocket);
+    let realtime_sideband_base_url = match &transport {
+        ConversationStartTransport::ExistingCall {
+            sideband_base_url, ..
+        } => sideband_base_url
+            .clone()
+            .or_else(|| config.experimental_realtime_ws_base_url.clone()),
+        ConversationStartTransport::Websocket | ConversationStartTransport::Webrtc { .. } => {
+            config.experimental_realtime_ws_base_url.clone()
+        }
+    };
+    // Desktop creates the call with its ChatGPT login, independently of the inference gateway.
+    let (provider, auth_manager) =
+        if matches!(&transport, ConversationStartTransport::ExistingCall { .. })
+            && realtime_sideband_base_url
+                .as_deref()
+                .is_some_and(is_voice_backend_url)
+        {
+            (
+                ModelProviderInfo::create_openai_provider(realtime_sideband_base_url.clone()),
+                Arc::clone(&sess.services.auth_manager),
+            )
+        } else {
+            (provider, auth_manager)
+        };
+    // Sideband authentication and the HTTP client's account binding must use
+    // the same credential source, even when inference uses a different provider.
     let auth_context = codex_model_provider::ProviderAuthContext {
         credentials: Arc::clone(&auth_manager),
         runtime_auth: if config.features.enabled(Feature::RuntimeAgentInstances) {
@@ -1785,10 +1836,6 @@ async fn prepare_realtime_start(
         Some((auth, _)) => (Some(auth), config.http_client_factory()),
         None => (None, config.http_client_factory()),
     };
-    let transport = params
-        .transport
-        .clone()
-        .unwrap_or(ConversationStartTransport::Websocket);
     // Direct Realtime WebSockets build auth from an API key. The gateway needs both credentials.
     if matches!(&transport, ConversationStartTransport::Websocket)
         && provider
@@ -1801,16 +1848,6 @@ async fn prepare_realtime_start(
         ));
     }
     let mut api_provider = provider.to_api_provider(Some(AuthMode::ApiKey))?;
-    let realtime_sideband_base_url = match &transport {
-        ConversationStartTransport::ExistingCall {
-            sideband_base_url, ..
-        } => sideband_base_url
-            .clone()
-            .or_else(|| config.experimental_realtime_ws_base_url.clone()),
-        ConversationStartTransport::Websocket | ConversationStartTransport::Webrtc { .. } => {
-            config.experimental_realtime_ws_base_url.clone()
-        }
-    };
     if let Some(realtime_ws_base_url) = &realtime_sideband_base_url {
         api_provider.base_url = realtime_ws_base_url.clone();
     }
@@ -1827,6 +1864,14 @@ async fn prepare_realtime_start(
         ConversationStartTransport::Webrtc { .. }
         | ConversationStartTransport::ExistingCall { .. } => RealtimeWsVersion::V1,
     });
+    // Require the observer selected explicitly by the private app-server.
+    // A configured provider URL alone must never opt an existing call into history.
+    let should_include_local_history = version == RealtimeWsVersion::V3
+        && matches!(
+            &transport,
+            ConversationStartTransport::ExistingCall { call_id, sideband_base_url: Some(_) }
+                if call_id.starts_with("live_")
+        );
     match &transport {
         ConversationStartTransport::Webrtc { .. } => {
             validate_avas_webrtc_start(version, config.realtime.session_type)?;
@@ -1839,7 +1884,7 @@ async fn prepare_realtime_start(
             }
             if params.include_startup_context
                 || params.prompt.is_some()
-                || !params.initial_items.is_empty()
+                || (!params.initial_items.is_empty() && !should_include_local_history)
                 || params.model.is_some()
                 || params.delegation_ack_filler.is_some()
             {
@@ -1945,6 +1990,7 @@ async fn prepare_realtime_start(
         requested_realtime_session_id,
         version,
         session_config,
+        should_include_local_history,
         transport,
     })
 }
@@ -2132,6 +2178,7 @@ async fn handle_start_inner(
         requested_realtime_session_id,
         version,
         session_config,
+        should_include_local_history,
         transport,
     } = prepared_start;
     let frames_enabled = sess
@@ -2181,6 +2228,7 @@ async fn handle_start_inner(
         codex_response_handoff_channel_prefixes,
         realtime_call_api_provider,
         session_config,
+        should_include_local_history,
         model_client: sess.services.model_client.clone(),
         sdp,
         existing_call_id,
@@ -2447,13 +2495,15 @@ async fn handle_start_inner(
             let abort_sess = Arc::clone(&timeout_sess);
             tokio::spawn(async move {
                 for turn_id in turn_ids {
-                    abort_sess
-                        .abort_turn_if_active(
-                            &turn_id,
-                            codex_protocol::protocol::TurnAbortReason::Replaced,
-                            /*error*/ None,
-                        )
-                        .await;
+                    if let Some(turn) = abort_sess.turn_context_for_sub_id(&turn_id).await {
+                        abort_sess
+                            .abort_turn_if_active(
+                                &turn,
+                                codex_protocol::protocol::TurnAbortReason::Replaced,
+                                /*error*/ None,
+                            )
+                            .await;
+                    }
                 }
             });
             let notify = {

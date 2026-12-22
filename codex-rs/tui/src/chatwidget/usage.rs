@@ -14,11 +14,37 @@ const RATE_LIMIT_RESET_VIEW_ID: &str = "rate-limit-reset";
 const RATE_LIMIT_RESET_CONFIRMATION_VIEW_ID: &str = "rate-limit-reset-confirmation";
 
 impl ChatWidget {
+    pub(super) fn usage_command_available(&self) -> bool {
+        self.has_codex_backend_auth
+            && self.rate_limit_source() == Some(RateLimitSource::Account)
+            && (self.usage_menu_supports_resets() || !crate::analytics::member_usage_hidden())
+    }
+
+    // A gateway can use ChatGPT sign-in, but account resets don't apply to gateway spend.
+    fn usage_menu_supports_resets(&self) -> bool {
+        self.thread_params_mode == crate::ThreadParamsMode::Cloud
+            || self
+                .config
+                .model_providers
+                .get(self.quota_provider_id())
+                .is_some_and(|provider| provider.usage_url.is_none())
+    }
+
+    pub(super) fn sync_usage_command_enabled(&mut self) {
+        let enabled = self.usage_command_available();
+        self.bottom_pane.set_token_activity_command_enabled(enabled);
+        if !enabled {
+            self.clear_pending_rate_limit_reset_hint();
+            self.bottom_pane.dismiss_view_by_id(USAGE_MENU_VIEW_ID);
+        }
+    }
+
     pub(super) fn open_usage_menu(&mut self) {
         self.clear_pending_rate_limit_reset_hint();
-        let should_refresh_reset_availability = self.available_rate_limit_reset_credits == Some(0);
+        let should_refresh_reset_availability =
+            self.available_rate_limit_reset_credits == Some(0) && self.usage_menu_supports_resets();
         self.bottom_pane
-            .show_selection_view(self.usage_menu_params());
+            .show_selection_view(self.usage_menu_params(chrono::Local::now().date_naive()));
         if should_refresh_reset_availability {
             let request_id = self.take_next_rate_limit_reset_request_id();
             self.pending_usage_menu_rate_limit_request_id = Some(request_id);
@@ -29,45 +55,57 @@ impl ChatWidget {
         self.request_redraw();
     }
 
-    fn usage_menu_params(&self) -> SelectionViewParams {
-        let reset_eligible = self.has_chatgpt_account;
-        let (reset_action_enabled, reset_description) =
-            match (reset_eligible, self.available_rate_limit_reset_credits) {
-                (true, Some(available_count)) if available_count > 0 => {
-                    (true, format!("{available_count} available"))
-                }
-                (true, None) => (true, "Check availability".to_string()),
-                (true, Some(_)) | (false, _) => (false, "None available".to_string()),
-            };
-
-        SelectionViewParams {
+    pub(super) fn usage_menu_params(&self, today: chrono::NaiveDate) -> SelectionViewParams {
+        let show_analytics = !crate::analytics::member_usage_hidden();
+        let show_resets = self.usage_menu_supports_resets();
+        let subtitle = if show_resets {
+            "Account usage and resets."
+        } else {
+            "ChatGPT account analytics. Use /status for gateway spend."
+        };
+        let mut menu = SelectionViewParams {
             view_id: Some(USAGE_MENU_VIEW_ID),
             title: Some("Usage".to_string()),
-            subtitle: Some("Account usage and resets.".to_string()),
+            subtitle: show_analytics.then(|| subtitle.to_string()),
             footer_hint: Some(usage_hint_line(&self.bottom_pane.list_keymap(), "open")),
-            items: vec![
-                SelectionItem {
-                    name: "View analytics".to_string(),
-                    description: Some("Usage history".to_string()),
-                    actions: vec![Box::new(|tx| {
-                        tx.send(AppEvent::OpenAnalytics { view: None });
-                    })],
-                    dismiss_on_select: true,
-                    ..Default::default()
-                },
-                SelectionItem {
-                    name: "Redeem reset".to_string(),
-                    description: Some(reset_description),
-                    is_disabled: !reset_action_enabled,
-                    actions: vec![Box::new(|tx| {
-                        tx.send(AppEvent::OpenRateLimitResetCredits);
-                    })],
-                    dismiss_on_select: true,
-                    ..Default::default()
-                },
-            ],
             ..SelectionViewParams::picker()
+        };
+        if show_analytics {
+            let description = if self.has_local_app_server {
+                "Usage history"
+            } else {
+                "Requires a local app server"
+            };
+            menu.items.push(SelectionItem {
+                name: "View analytics".to_string(),
+                description: Some(description.into()),
+                is_disabled: !self.has_local_app_server,
+                actions: vec![Box::new(|tx| {
+                    tx.send(AppEvent::OpenAnalytics { view: None });
+                })],
+                dismiss_on_select: true,
+                ..Default::default()
+            });
         }
+        if show_resets {
+            let (enabled, description) = match self.available_rate_limit_reset_credits {
+                Some(count) if count > 0 => (true, format!("{count} available")),
+                None => (true, "Check availability".to_string()),
+                Some(_) => (false, "None available".to_string()),
+            };
+            menu.items.push(SelectionItem {
+                name: "Redeem reset".to_string(),
+                description: Some(description),
+                is_disabled: !enabled,
+                actions: vec![Box::new(|tx| {
+                    tx.send(AppEvent::OpenRateLimitResetCredits);
+                })],
+                dismiss_on_select: true,
+                ..Default::default()
+            });
+        }
+        menu.items.extend(self.year_recap_usage_item(today));
+        menu
     }
 
     pub(crate) fn finish_usage_menu_rate_limit_refresh(
@@ -86,7 +124,7 @@ impl ChatWidget {
         if let Ok(response) = result {
             self.available_rate_limit_reset_credits = Some(response.available_count);
         }
-        let params = self.usage_menu_params();
+        let params = self.usage_menu_params(chrono::Local::now().date_naive());
         if self
             .bottom_pane
             .replace_selection_view_if_present(USAGE_MENU_VIEW_ID, params)
@@ -519,7 +557,6 @@ impl ChatWidget {
         self.rate_limit_reset_picker_request_id = None;
         self.pending_usage_menu_rate_limit_request_id = None;
         self.available_rate_limit_reset_credits = None;
-        self.rate_limit_snapshots_by_limit_id.clear();
         self.clear_pending_rate_limit_reset_hint();
         self.bottom_pane.dismiss_view_by_id(USAGE_MENU_VIEW_ID);
         self.bottom_pane
@@ -548,7 +585,7 @@ impl ChatWidget {
     }
 
     fn set_rate_limit_reset_available_hint(&mut self, available_count: i64) {
-        if available_count <= 0 {
+        if available_count <= 0 || !self.usage_menu_supports_resets() {
             return;
         }
         self.pending_rate_limit_reset_hint = Some(history_cell::new_info_event(

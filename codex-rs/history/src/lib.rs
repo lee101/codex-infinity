@@ -105,6 +105,12 @@ pub struct CodexHarnessMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_replay_sources: Vec<ImageReplaySource>,
 
+    /// Trusted prepared dimensions keyed by the upload result, local to this envelope.
+    /// Only used until server usage arrives. Replayed references without dimensions
+    /// retain the conservative estimate.
+    #[serde(skip)]
+    pub prepared_file_image_dimensions: BTreeMap<String, (u32, u32)>,
+
     /// Completed file-audio transcripts keyed by the final upload file ID.
     /// Persisted with the item and never model-visible.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -221,6 +227,10 @@ pub struct CodexHarnessMetadata {
     /// Sender context captured by the host when this task message was accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_user_messages: Option<Box<SenderUserMessages>>,
+    /// Format of the original assistant text, before rendering.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub content_format: Option<codex_protocol::items::AgentMessageFormat>,
 }
 
 /// Facts that connect an ordinary accepted input to its originating realtime frames.
@@ -247,7 +257,7 @@ pub struct RealtimeSessionInputMetadata {
 pub struct ImageReplaySource {
     pub prepared_url_digest: Vec<u8>,
     pub detail: Option<codex_protocol::models::ImageDetail>,
-    pub original_data_url: Arc<String>,
+    pub original_data_url: Arc<str>,
 }
 
 impl std::fmt::Debug for ImageReplaySource {

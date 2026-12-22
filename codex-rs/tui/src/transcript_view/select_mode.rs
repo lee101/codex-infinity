@@ -2,29 +2,42 @@
 //!
 //! An empty `Selection` is the caret. Marking only records its fixed and active anchors here;
 //! copying, retained revisions, serialization, and asynchronous completion remain owned by
-//! `Selection`.
+//! `Selection`. A numeric prefix applies to the next relative motion, with or without a mark.
 
 use super::*;
+use crate::bottom_pane::VimCounts;
 use crate::key_hint::KeyBindingListExt;
+use crate::terminal_hyperlinks::ReaderLink;
 use crate::text_selection::SelectionUnit;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use ratatui::buffer::Buffer;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use unicode_segmentation::UnicodeSegmentation;
 
 mod blocks;
 mod motion;
 pub(super) mod table;
+mod yank;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct SelectMode {
+    count: VimCounts,
     pub(super) mark: Option<Mark>,
+    pub(super) yank: Option<PendingYank>,
     pub(super) preferred_column: Option<u16>,
     pub(super) table_caret: Option<table::CellPosition>,
     pub(super) search_origin: Option<SelectSearchOrigin>,
+}
+
+/// Only an unmarked caret may wait for a motion or for `yg` to reach the oldest page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingYank {
+    Motion,
+    Beginning,
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +130,11 @@ fn pager_motion(
 }
 
 impl SelectMode {
+    pub(super) fn cancel_pending(&mut self) {
+        self.count = VimCounts::default();
+        self.yank = None;
+    }
+
     pub(super) fn clear_mark(&mut self) {
         self.table_caret = self
             .mark
@@ -129,6 +147,16 @@ impl SelectMode {
 
     pub(super) fn cursor(self, selection: &Selection) -> Anchor {
         self.mark.map_or(selection.end, |mark| mark.active)
+    }
+
+    fn cursor_position(self, cursor: Anchor, layout: &TextLayout) -> (usize, u16) {
+        let row = layout
+            .row_for_offset(cursor.offset)
+            .saturating_add_signed(cursor.row_bias.saturating_neg());
+        let column = self
+            .padding_column(layout.width)
+            .unwrap_or_else(|| layout.column_for_offset_on_row(row, cursor.offset));
+        (row, column)
     }
 
     fn padding_column(self, width: u16) -> Option<u16> {
@@ -173,6 +201,7 @@ impl TranscriptView {
                 return false;
             };
             let snapshot = self.capture_snapshot(cells);
+            self.held_reading = None;
             self.selection = Some(Selection::keyboard(snapshot, cursor));
         }
         if self.position == Position::Latest {
@@ -195,17 +224,36 @@ impl TranscriptView {
         self.select_mode.is_some()
     }
 
-    /// Finish an explicit beginning traversal after the last older page is installed.
-    pub(crate) fn finish_jump_to_beginning(&mut self, cells: &[Arc<dyn HistoryCell>]) {
+    pub(crate) fn cancel_vim_count(&mut self) {
+        if let Some(mode) = &mut self.select_mode {
+            mode.count = VimCounts::default();
+        }
+    }
+
+    pub(crate) fn is_yanking_history(&self) -> bool {
+        self.select_mode
+            .is_some_and(|mode| mode.yank == Some(PendingYank::Beginning))
+    }
+
+    /// Finish the original operator only after the oldest page has joined the snapshot.
+    pub(crate) fn finish_jump_to_beginning(
+        &mut self,
+        cells: &[Arc<dyn HistoryCell>],
+    ) -> ViewAction {
         if self.has_dot_focus() && self.select_mode.is_none() {
             self.focus_first_dot_message(cells);
-            return;
-        }
-        if self.select_mode.is_some() {
-            self.move_select_cursor(cells, CursorMotion::Beginning);
+        } else if let Some(mode) = &mut self.select_mode {
+            if mode.yank == Some(PendingYank::Beginning) {
+                mode.yank = None;
+                return self
+                    .yank_motion(CursorMotion::Beginning, /*count*/ 1)
+                    .unwrap_or(ViewAction::Changed);
+            }
+            self.move_select_cursor(cells, CursorMotion::Beginning, /*count*/ 1);
         } else {
             self.jump_to_beginning(cells);
         }
+        ViewAction::Changed
     }
 
     /// Leave the mode while retaining its displayed revision at the paused reading position.
@@ -227,25 +275,96 @@ impl TranscriptView {
         key: KeyEvent,
         cells: &[Arc<dyn HistoryCell>],
     ) -> Option<ViewAction> {
-        if self.dot_focus.is_some()
-            && key.kind != KeyEventKind::Release
-            && let Some(action) = self.dot_key(key, cells)
-        {
-            return Some(action);
-        }
-        if self.select_mode.is_none() || key.kind == KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release {
             return None;
         }
         let (code, modifiers) = crate::key_hint::normalize_key_parts(key.code, key.modifiers);
         let pressed = key.kind == KeyEventKind::Press;
+        let yank = code == KeyCode::Char('y') && modifiers == KeyModifiers::NONE;
+        if !pressed && (yank || self.select_mode.is_some_and(|mode| mode.yank.is_some())) {
+            return Some(ViewAction::Changed);
+        }
+        let keymap = &self.disclosure.keymap;
+        let mut count = VimCounts::default();
+        if let Some(mode) = &mut self.select_mode {
+            let bound_digit = matches!(code, KeyCode::Char('1'..='9'))
+                && (keymap.app.find_transcript.is_pressed(key)
+                    || keymap.pager.find.is_pressed(key)
+                    || pager_motion(keymap, key, self.area.height).is_some());
+            if mode.yank != Some(PendingYank::Beginning)
+                && !bound_digit
+                && !keymap.pager.mark_markdown.is_pressed(key)
+                && mode.count.push_digit(key)
+            {
+                if mode.yank.is_some() {
+                    mode.count.freeze();
+                }
+                return Some(ViewAction::Changed);
+            }
+            count = std::mem::take(&mut mode.count);
+        }
+        let pending = self.select_mode.as_mut().and_then(|mode| mode.yank.take());
+        if pending == Some(PendingYank::Beginning) {
+            self.cancel_beginning();
+        }
+        if code == KeyCode::Esc && modifiers.is_empty() && (pending.is_some() || count.active()) {
+            return Some(ViewAction::Changed);
+        }
+        let pending_yank = pending == Some(PendingYank::Motion);
+        if self.dot_focus.is_some()
+            && let Some(action) = self.dot_key(key, cells)
+        {
+            return Some(action);
+        }
+        let yank_lines = (pending_yank && yank)
+            || (pressed
+                && code == KeyCode::Char('y')
+                && modifiers == KeyModifiers::SHIFT
+                && self.can_yank_lines());
+        let mode = self.select_mode.as_mut()?;
+        if yank && !pending_yank && mode.mark.is_none() {
+            count.start_operator();
+            mode.count = count;
+            mode.yank = Some(PendingYank::Motion);
+            self.cancel_beginning();
+            return Some(ViewAction::Changed);
+        }
+        let count = count.value();
+        if yank_lines
+            && mode.mark.is_none_or(|mark| {
+                matches!(mark.scope, Scope::Text) && mark.unit != SelectionUnit::Line
+            })
+            && !self
+                .selection
+                .as_ref()
+                .is_some_and(Selection::has_table_scope)
+        {
+            // yy and Y include the current line in their count, unlike yj.
+            if mode.mark.is_none()
+                && count > 1
+                && let Some(action) = self.yank_motion(CursorMotion::Rows(1), count - 1)
+            {
+                return Some(action);
+            }
+            // V toggles an existing line mark off. Keep whole lines and structured
+            // Markdown/table marks intact so their clipboard payload survives.
+            self.start_select_mark(cells, SelectionUnit::Line);
+            return Some(self.copy_yank(cells));
+        }
         if crate::text_selection::is_copy_key(key)
-            || (code == KeyCode::Char('y') && modifiers == KeyModifiers::NONE)
-            || (code == KeyCode::Enter
-                && modifiers == KeyModifiers::NONE
-                && key.kind == KeyEventKind::Press)
+            || yank
+            || yank_lines
+            || (pressed && code == KeyCode::Enter && modifiers == KeyModifiers::NONE)
         {
             let Some(text) = self.selected_text(cells).filter(|text| !text.is_empty()) else {
                 if code == KeyCode::Enter {
+                    // Motion can take the caret outside the last painted rows before Enter.
+                    if let Some(selection) = &self.selection
+                        && let Some(layout) = self.layout(cells, self.resolve(cells, selection.end))
+                        && let Some(link) = self.select_cursor_link_in(&layout)
+                    {
+                        return Some(ViewAction::from(link));
+                    }
                     return Some(self.exit_select_mode());
                 }
                 return Some(ViewAction::Changed);
@@ -364,7 +483,31 @@ impl TranscriptView {
             }
             _ => return None,
         };
-        self.move_select_cursor(cells, motion);
+        if pending_yank && !shift_arrow {
+            return Some(
+                self.yank_motion(motion, count)
+                    .unwrap_or(ViewAction::Changed),
+            );
+        }
+        // Tables step cell by cell. Dot row motions must stay in the same message.
+        let step_by_step = self.table_mark().is_some()
+            || matches!(motion, CursorMotion::Character(_))
+            || (self.has_dot_focus() && matches!(motion, CursorMotion::Rows(_)));
+        if count > 1 && step_by_step {
+            let mut previous = None;
+            for _ in 0..count {
+                self.move_select_cursor(cells, motion, /*count*/ 1);
+                let mode = self.select_mode?;
+                let anchor = mode.cursor(self.selection.as_ref()?);
+                let cursor = (anchor, mode.padding_column(self.area.width));
+                if previous == Some(cursor) {
+                    break;
+                }
+                previous = Some(cursor);
+            }
+        } else {
+            self.move_select_cursor(cells, motion, count);
+        }
         Some(ViewAction::Changed)
     }
 
@@ -519,30 +662,54 @@ impl TranscriptView {
             return;
         };
         let cursor = mode.cursor(selection);
-        let Some((y, visible)) = self.visible.iter().enumerate().find(|(_, visible)| {
-            visible.key == cursor.key
-                && visible.row
-                    == visible
-                        .layout
-                        .row_for_offset(cursor.offset)
-                        .saturating_add_signed(cursor.row_bias.saturating_neg())
-        }) else {
+        let Some(visible) = self.visible.iter().find(|line| line.key == cursor.key) else {
             return;
         };
-        let column = mode.padding_column(self.area.width).unwrap_or_else(|| {
-            visible
-                .layout
-                .column_for_offset_on_row(visible.row, cursor.offset)
-        });
+        let (row, column) = mode.cursor_position(cursor, &visible.layout);
+        let Some(y) = self
+            .visible
+            .iter()
+            .position(|line| line.key == cursor.key && line.row == row)
+        else {
+            return;
+        };
         if column < self.area.width {
             let area = Rect::new(
                 self.area.x + column,
-                self.area.y + y as u16,
+                self.rows_area.y + y as u16,
                 /*width*/ 1,
                 /*height*/ 1,
             );
-            buf.set_style(area, crate::style::selection_style().not_underlined());
+            let mut cursor = crate::style::selection_style();
+            if !self.is_search_editing() && self.select_cursor_link_in(&visible.layout).is_some() {
+                let point = area.as_position();
+                let areas = self.link_areas_at(point);
+                Self::paint_link_hover(buf, &areas);
+                // The fallback cursor is itself reversed. Keep it opposite its neighbors.
+                if !matches!(areas.as_slice(), [only] if only.width == buf[point].cell_width()) {
+                    cursor = buf[point].style().bold().not_dim().not_reversed();
+                }
+            }
+            buf.set_style(area, cursor.not_underlined());
         }
+    }
+
+    fn select_cursor_link_in(&self, layout: &TextLayout) -> Option<ReaderLink> {
+        let mode = self.select_mode?;
+        if mode.mark.is_some() || matches!(self.content, RenderContent::Document) {
+            return None;
+        }
+        let (row, column) = mode.cursor_position(self.selection.as_ref()?.end, layout);
+        if column >= self.area.width {
+            return None;
+        }
+        self.reader_destination(layout.raw_link_at(row, column)?)
+    }
+
+    pub(super) fn select_cursor_link(&self) -> Option<ReaderLink> {
+        let key = self.selection.as_ref()?.end.key;
+        let visible = self.visible.iter().find(|row| row.key == key)?;
+        self.select_cursor_link_in(&visible.layout)
     }
 
     pub(super) fn adopt_select_mouse_range(&mut self) {
@@ -597,6 +764,7 @@ impl TranscriptView {
             }
         });
         if let Some(mode) = &mut self.select_mode {
+            mode.cancel_pending();
             mode.preferred_column = None;
             mode.mark = mark;
             mode.table_caret = None;

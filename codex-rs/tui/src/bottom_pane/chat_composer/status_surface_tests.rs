@@ -431,7 +431,7 @@ fn thumbnails_fit_after_basic_footer_rows_and_before_extra_status() {
     let search = TranscriptFooter {
         text: "Find: abc".into(),
         cursor_column: Some(9),
-        is_interactive: true,
+        focus: TranscriptFocus::Keyboard,
     };
     for separate_status_line in [false, true] {
         let options = ComposerRenderOptions {
@@ -701,7 +701,7 @@ fn passive_activity_keeps_shortcuts_only_when_the_complete_hint_fits() {
     let mut footer = TranscriptFooter {
         text: line.into(),
         cursor_column: None,
-        is_interactive: false,
+        focus: TranscriptFocus::Passive,
     };
     for (width, expected) in [
         (80, "ctrl+o t/f4 inspect activity · ? shortcuts"),
@@ -710,19 +710,51 @@ fn passive_activity_keeps_shortcuts_only_when_the_complete_hint_fits() {
         let (text, _) = render(&composer, width, Some(&footer));
         assert_eq!(text.lines().last().map(str::trim), Some(expected));
     }
-    footer.is_interactive = true;
+    footer.focus = TranscriptFocus::Keyboard;
     let (text, _) = render(&composer, /*width*/ 80, Some(&footer));
     assert_eq!(
         text.lines().last().map(str::trim),
         Some("ctrl+o t/f4 inspect activity")
     );
-    footer.is_interactive = false;
+    footer.focus = TranscriptFocus::Passive;
     composer.footer.toggle_shortcuts_key = None;
     let (text, _) = render(&composer, /*width*/ 80, Some(&footer));
     assert_eq!(
         text.lines().last().map(str::trim),
         Some("ctrl+o t/f4 inspect activity")
     );
+}
+
+#[test]
+fn paging_keeps_the_persistent_timer_on_one_row() {
+    let mut composer = composer();
+    composer.set_ide_context_active(/*active*/ true);
+    let footer = TranscriptFooter {
+        text: Line::from(vec!["New activity · ".dim(), "enter/esc latest".into()]).into(),
+        cursor_column: None,
+        focus: TranscriptFocus::Passive,
+    };
+    let width = 83;
+    for seconds in [292, 293] {
+        composer.set_goal_status_indicator(Some(GoalStatusIndicator::Persistent {
+            elapsed_secs: Some(seconds),
+        }));
+        let (text, _) = render(&composer, width, Some(&footer));
+        let row = text.lines().last().unwrap();
+        assert_eq!(
+            crate::width::AmbiguousWidth::Wide.measure(row),
+            usize::from(width)
+        );
+        if seconds == 292 {
+            insta::assert_snapshot!(row, @"  New activity | enter/esc latest | ? shortcuts   Persistent (4m 52s) | IDE context");
+        } else {
+            assert!(row.ends_with("Persistent (4m 53s) | IDE context"), "{row}");
+        }
+    }
+    let (latest, _) = render(&composer, width, /*footer*/ None);
+    let row = latest.lines().last().unwrap();
+    assert!(row.ends_with("Persistent (4m 53s) | IDE context"), "{row}");
+    assert_eq!(crate::width::AmbiguousWidth::Wide.measure(row), row.len());
 }
 
 #[test]
@@ -761,7 +793,7 @@ fn fullscreen_plan_indicator_keeps_the_cycle_hint_when_it_fits() {
     let footer = TranscriptFooter {
         text: "Search: verify".into(),
         cursor_column: Some(8),
-        is_interactive: true,
+        focus: TranscriptFocus::Keyboard,
     };
     let (search, _) = render(&composer, /*width*/ 100, Some(&footer));
     assert!(search.contains("Search: verify"), "{search}");
@@ -895,6 +927,42 @@ fn active_side_action_keeps_plan_expanded_on_the_other_row() {
 }
 
 #[test]
+fn saved_side_shortcuts_follow_input_availability() {
+    let mut composer = composer();
+    composer.set_side_conversation_active(/*active*/ true);
+    let saved = "Side 1/1 from main · ctrl+/ to cycle · ctrl+c to stop & leave";
+    composer.set_side_conversation_context_label(Some(saved.to_string()));
+    composer.set_restricted_input_mode(Some(RestrictedInputMode::Disconnected));
+    composer.set_footer_hint_override(Some(vec![("ctrl+c".into(), "quit".into())]));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("quit"));
+    assert!(text.contains("Side 1/1 from main"));
+    assert!(!text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+
+    composer.set_restricted_input_mode(/*mode*/ None);
+    composer.set_footer_hint_override(Some(vec![("Connecting to Cloud…".into(), String::new())]));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("Side 1/1 from main"));
+    assert!(!text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+
+    composer.set_footer_hint_override(/*items*/ None);
+    composer.set_restricted_input_mode(Some(RestrictedInputMode::UnavailableThread));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains(saved));
+
+    composer.set_restricted_input_mode(/*mode*/ None);
+    composer.set_disable_paste_burst(/*disabled*/ false);
+    let now = std::time::Instant::now();
+    composer.handle_input_basic_with_time(KeyCode::Char('x').into(), now);
+    assert!(composer.prepare_typing_preview(now));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+}
+
+#[test]
 fn oversized_goal_yields_to_an_eligible_whole_hint_with_status_disabled() {
     let mut composer = composer();
     composer.set_status_line_enabled(/*enabled*/ false);
@@ -936,7 +1004,13 @@ fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
         (80, Some(12), 0, None),
     ] {
         if height == Some(24) {
-            assert!(composer.handle_shortcut_view_key(KeyCode::Tab.into()));
+            assert_eq!(
+                composer.handle_shortcut_guide_event(
+                    &crate::tui::TuiEvent::Key(KeyCode::Tab.into()),
+                    /*guide_owns_input*/ true,
+                ),
+                (true, true)
+            );
         }
         let (text, cursor) = render_with_height(&composer, width, /*footer*/ None, height);
         let rows: Vec<_> = text.lines().collect();
@@ -1119,7 +1193,7 @@ fn transcript_search_keeps_status_and_query_cursor() {
         ]
         .into(),
         cursor_column: Some(8),
-        is_interactive: true,
+        focus: TranscriptFocus::Keyboard,
     };
     let options = ComposerRenderOptions {
         separate_status_line: true,
@@ -1226,7 +1300,7 @@ fn slash_popup_preserves_footer_and_selection_style() {
     let footer = TranscriptFooter {
         text: "transcript status".into(),
         cursor_column: None,
-        is_interactive: false,
+        focus: TranscriptFocus::Passive,
     };
     let options = composer.resolve_render_options(ComposerRenderOptions {
         footer: Some(&footer),

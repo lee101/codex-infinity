@@ -25,6 +25,8 @@ mod settings;
 pub mod telemetry;
 mod thread_recovery;
 mod update_loop;
+pub use update_loop::CliUpdate;
+pub use update_loop::request_background_update_check;
 mod update_policy;
 
 use std::collections::BTreeMap;
@@ -348,11 +350,16 @@ fn ensure_supported_platform() -> Result<()> {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum Caller {
+    LifecycleCommand,
+    FeatureAwareCommand,
+    TuiAutoStart,
+}
+
 #[derive(Clone)]
 struct Daemon {
-    // Feature-aware TUI startup owns a live terminal. Direct lifecycle commands
-    // must still report their diagnostics to stderr.
-    log_diagnostics: bool,
+    caller: Caller,
     socket_path: PathBuf,
     pid_file: PathBuf,
     update_pid_file: PathBuf,
@@ -377,7 +384,7 @@ impl Daemon {
                 (DAEMON_PID_FILE_NAME, DAEMON_UPDATE_PID_FILE_NAME)
             };
         Ok(Self {
-            log_diagnostics: false,
+            caller: Caller::LifecycleCommand,
             socket_path,
             pid_file: state_dir.join(pid_file),
             update_pid_file: state_dir.join(update_pid_file),
@@ -388,10 +395,9 @@ impl Daemon {
     }
 
     fn diagnostic(&self, message: std::fmt::Arguments<'_>) {
-        if self.log_diagnostics {
-            tracing::info!("{message}");
-        } else {
-            eprintln!("{message}");
+        match self.caller {
+            Caller::LifecycleCommand => eprintln!("{message}"),
+            Caller::FeatureAwareCommand | Caller::TuiAutoStart => tracing::info!("{message}"),
         }
     }
 
@@ -1035,14 +1041,11 @@ impl Daemon {
 
     async fn ensure_managed_updater(&self, settings: &DaemonSettings) -> Result<bool> {
         let updater = backend::pid_update_loop_backend(self.backend_paths(settings));
-        let allowed = if settings.auto_update_enabled {
-            crate::update_policy::allowed(self).await
-        } else {
-            Ok(false)
-        };
-        if !matches!(&allowed, Ok(true)) {
+        // On a policy read error leave the worker alive. Its scheduled check
+        // retries policy loading before it can install anything.
+        if !settings.auto_update_enabled || !crate::update_policy::allowed(self).await? {
             updater.stop().await?;
-            return allowed;
+            return Ok(false);
         }
         if !self.is_stable_standalone_release()? {
             // An installer publishes current and the latest marker separately.
@@ -1222,7 +1225,15 @@ impl Daemon {
         pid: Option<u32>,
         app_server_version: Option<String>,
     ) -> LifecycleOutput {
-        let managed_codex_version = self.managed_codex_version_best_effort().await;
+        // The TUI uses the connected server's version. Avoid launching the installed
+        // binary just to fill unused metadata on every warm automatic start.
+        let managed_codex_version = if matches!(self.caller, Caller::TuiAutoStart)
+            && status == LifecycleStatus::AlreadyRunning
+        {
+            None
+        } else {
+            self.managed_codex_version_best_effort().await
+        };
         LifecycleOutput {
             status,
             backend,
@@ -1441,7 +1452,7 @@ mod tests {
         let legacy = home.path().join("packages/standalone/current");
         std::fs::create_dir_all(&legacy).expect("legacy selection");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             socket_path: home.path().join("server.sock"),
             pid_file: state.join(super::LEGACY_PID_FILE_NAME),
             update_pid_file: state.join(super::LEGACY_UPDATE_PID_FILE_NAME),
@@ -1475,7 +1486,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let state = temp.path().join("missing-home").join("daemon-state");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             socket_path: state.join("server.sock"),
             pid_file: state.join("server.pid"),
             update_pid_file: state.join("updater.pid"),
@@ -1501,7 +1512,7 @@ mod tests {
             .await
             .expect("private state directory");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             socket_path: home.path().join("server.sock"),
             pid_file: state.join("server.pid"),
             update_pid_file: state.join("updater.pid"),
@@ -1553,7 +1564,7 @@ mod tests {
             .expect("current local build");
         let state = home.path().join("app-server-daemon");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             socket_path: home
                 .path()
                 .join("app-server-control/app-server-control.sock"),
@@ -1581,7 +1592,7 @@ mod tests {
     async fn readiness_reports_stderr_promptly_when_daemon_is_gone() {
         let temp_dir = TempDir::new().expect("temp dir");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             socket_path: temp_dir.path().join("app-server-control.sock"),
             pid_file: temp_dir.path().join("app-server.pid"),
             update_pid_file: temp_dir.path().join("app-server-updater.pid"),

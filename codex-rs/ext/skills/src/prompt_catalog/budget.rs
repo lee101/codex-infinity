@@ -65,7 +65,7 @@ pub(super) fn render(
     let mut header = String::from(concat!(
         "\n## Skills\n",
         "Skills provide instructions in SKILL.md. Plugins group related skills.\n",
-        "To discover and read skills, use the listed filesystem paths or `skills.list` and `skills.read` for cloud and executor skills.\n",
+        "To discover and read skills, use the listed filesystem paths or `skills.list` and `skills.read`.\n",
     ));
     let (capacity, size) = body_budget(budget);
     let footer = if include_usage {
@@ -196,11 +196,19 @@ impl<'a> Row<'a> {
         routes: impl Iterator<Item = &'a str>,
         omitted_children: usize,
     ) -> Self {
-        let routes = routes.collect::<Vec<_>>().join(", ");
+        let routes = routes
+            .filter(|route| super::show_route(route, entry.ambiguous_name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let locations = if routes.is_empty() {
+            String::new()
+        } else {
+            format!(" [{routes}]")
+        };
         let label = super::plugin_label(children.len() + omitted_children);
         Self {
             entry,
-            minimum: format!("- {} [{routes}]{label}\n", entry.name),
+            minimum: format!("- {}{locations}{label}\n", entry.name),
             description_chars: entry.description.chars().count(),
             names_bytes: children.iter().map(|name| name.len() + 2).sum::<usize>() + 1,
             children,

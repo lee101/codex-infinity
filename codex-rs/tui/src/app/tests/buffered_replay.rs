@@ -15,6 +15,7 @@ fn delta(thread: &str, turn: &str, item: &str) -> ServerNotification {
         turn_id: turn.into(),
         item_id: item.into(),
         delta: "Partial **answer**\n".into(),
+        delta_encoded: None,
     })
 }
 
@@ -23,6 +24,7 @@ fn completed(thread: &str) -> ServerNotification {
         thread.into(),
         "turn".into(),
         ThreadItemPayload::AgentMessage {
+            file_environment: None,
             moderation: None,
             id: "answer".into(),
             text: "Final **answer**".into(),
@@ -30,6 +32,7 @@ fn completed(thread: &str) -> ServerNotification {
             memory_citation: None,
             delivery: None,
             questions: None,
+            intelligent_ui: None,
         },
         /*started_at_ms*/ None,
         /*completed_at_ms*/ 0,
@@ -252,6 +255,7 @@ fn evicted_voice_delegation_marker_still_suppresses_private_replay() {
         "thread".into(),
         "voice-turn".into(),
         ThreadItemPayload::AgentMessage {
+            file_environment: None,
             moderation: None,
             id: "reasoning".into(),
             text: "[ANALYSIS] private".into(),
@@ -259,6 +263,7 @@ fn evicted_voice_delegation_marker_still_suppresses_private_replay() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            intelligent_ui: None,
         },
         /*started_at_ms*/ None,
         /*completed_at_ms*/ 0,
@@ -390,6 +395,7 @@ fn saved_voice_turn_suppresses_reasoning_without_hiding_typed_reasoning() {
 #[test]
 fn snapshot_keeps_typed_output_before_voice_handoff_in_the_same_turn() {
     let commentary = |id: &str, text: &str| ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: id.into(),
         text: text.into(),
@@ -397,6 +403,7 @@ fn snapshot_keeps_typed_output_before_voice_handoff_in_the_same_turn() {
         questions: None,
         memory_citation: None,
         delivery: None,
+        intelligent_ui: None,
     };
     let marker = ThreadItemPayload::UserMessage {
         id: "voice".into(),
@@ -465,6 +472,7 @@ fn snapshot_keeps_typed_output_before_voice_handoff_in_the_same_turn() {
 #[test]
 fn snapshot_keeps_typed_item_completed_after_voice_handoff() {
     let typed = ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "typed".into(),
         text: "Typed commentary completed late".into(),
@@ -472,8 +480,10 @@ fn snapshot_keeps_typed_item_completed_after_voice_handoff() {
         questions: None,
         memory_citation: None,
         delivery: None,
+        intelligent_ui: None,
     };
     let private = ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "private".into(),
         text: "Voice-private commentary".into(),
@@ -481,6 +491,7 @@ fn snapshot_keeps_typed_item_completed_after_voice_handoff() {
         questions: None,
         memory_citation: None,
         delivery: None,
+        intelligent_ui: None,
     };
     let marker = ThreadItemPayload::UserMessage {
         id: "voice".into(),
@@ -648,6 +659,7 @@ async fn voice_handoff_replay_keeps_public_reasoning_and_hides_private_reasoning
             thread_id.to_string(),
             "voice-turn".into(),
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "private-commentary".into(),
                 text: "[COMMENTARY] private after switch".into(),
@@ -655,6 +667,7 @@ async fn voice_handoff_replay_keeps_public_reasoning_and_hides_private_reasoning
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -695,7 +708,7 @@ async fn switching_back_to_a_long_running_turn_preserves_steering() {
     before_switch.handle_key_event(KeyEvent::from(KeyCode::Tab));
     store.input_state = before_switch.capture_thread_input_state();
     store.push_notification(agent_message_delta_notification(
-        thread_id, "running", "answer", "Working",
+        thread_id, "running", "answer", "Checking",
     ));
     app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ true);
 
@@ -716,7 +729,7 @@ async fn switching_back_to_a_long_running_turn_preserves_steering() {
     }
     insta::assert_snapshot!(
         "steers_after_returning_to_a_running_turn",
-        normalize_snapshot_paths(render_bottom_popup(&app.chat_widget, /*width*/ 80))
+        normalize_working_snapshot(render_bottom_popup(&app.chat_widget, /*width*/ 80))
     );
 }
 

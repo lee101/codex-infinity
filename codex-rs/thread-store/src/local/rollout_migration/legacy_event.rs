@@ -43,7 +43,7 @@ pub(super) fn user_message_item(
     let mut content = Vec::new();
     let has_image_order = event.has_complete_image_order();
     let has_audio_order = event.has_complete_audio_order();
-    if !event.message.trim().is_empty() {
+    if !event.text_elements.is_empty() || !event.message.trim().is_empty() {
         content.push(UserInput::Text {
             text: event.message,
             text_elements: event.text_elements,
@@ -158,6 +158,7 @@ pub(super) fn completed_item(
     let result = match event {
         EventMsg::AgentMessage(event) if !event.message.is_empty() => Some((
             TurnItem::AgentMessage(AgentMessageItem {
+                file_environment: event.file_environment.clone(),
                 moderation: event.moderation.as_ref().map(|decision| {
                     codex_protocol::items::AgentMessageModeration {
                         prompt_wellbeing_results: decision.prompt_wellbeing_results.clone(),
@@ -176,11 +177,14 @@ pub(super) fn completed_item(
                 memory_citation: event.memory_citation.clone(),
                 delivery: event.delivery,
                 questions: event.questions.clone(),
+                content_format: None,
+                rendering: None,
             }),
             None,
         )),
         EventMsg::PatchApplyEnd(event) => Some((
             TurnItem::FileChange(FileChangeItem {
+                environment_cwd: event.environment_cwd.clone(),
                 id: event.call_id.clone(),
                 changes: event.changes.clone(),
                 status: Some(event.status.clone()),
@@ -249,6 +253,8 @@ pub(super) fn completed_item(
                 transparent_background: event.transparent_background,
                 failure: event.failure.clone(),
                 saved_path: event.saved_path.clone(),
+                saved_path_display: None,
+                saved_path_uri: event.saved_path_uri.clone(),
                 input_images: event.input_images.clone(),
                 imagegen_request_id: None,
                 generation_id: event.generation_id.clone(),
@@ -301,6 +307,7 @@ pub(super) fn completed_item(
             TurnItem::CommandExecution(CommandExecutionItem {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: event.call_id.clone(),
                 plugin_id: event.plugin_id.clone(),
                 script_path: event.script_path.clone(),

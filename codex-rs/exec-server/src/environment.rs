@@ -36,6 +36,7 @@ use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT;
 use crate::client_api::ExecServerTransportParams;
 use crate::environment_bootstrap::PreparedEnvironmentManager;
 use crate::environment_bootstrap::PreparedEnvironmentSource;
+use crate::environment_config::DISCOVERY_TIMEOUT;
 use crate::environment_config::read_environment_config;
 use crate::environment_provider::DefaultEnvironmentProvider;
 use crate::environment_provider::EnvironmentDefault;
@@ -336,16 +337,7 @@ impl EnvironmentManager {
             skills,
         } in environments
         {
-            if id.is_empty() {
-                return Err(ExecServerError::Protocol(
-                    "environment id cannot be empty".to_string(),
-                ));
-            }
-            if id == LOCAL_ENVIRONMENT_ID {
-                return Err(ExecServerError::Protocol(format!(
-                    "environment id `{LOCAL_ENVIRONMENT_ID}` is reserved for EnvironmentManager"
-                )));
-            }
+            validate_environment_id(&id)?;
             let environment = Environment::remote_with_transport(
                 transport,
                 /*local_runtime_paths*/ None,
@@ -681,6 +673,11 @@ fn validate_environment_id(environment_id: &str) -> Result<(), ExecServerError> 
             "environment id `{LOCAL_ENVIRONMENT_ID}` is reserved for EnvironmentManager"
         )));
     }
+    if !codex_utils_path_uri::EnvironmentPathUri::supports_remote_owner(environment_id) {
+        tracing::warn!(
+            "This environment ID cannot be used in env:// file links. Use a lowercase UUID or a lowercase name outside the reserved namespaces."
+        );
+    }
     Ok(())
 }
 
@@ -1003,6 +1000,23 @@ impl Environment {
     pub async fn info(&self) -> Result<EnvironmentInfo, ExecServerError> {
         match &self.remote_client {
             Some(client) => client.environment_info().await,
+            None => Ok(EnvironmentInfo::local()),
+        }
+    }
+
+    /// Bound connection setup and legacy metadata lookup together for discovery.
+    #[tracing::instrument(
+        name = "exec_server.environment.info",
+        skip_all,
+        fields(remote = self.is_remote())
+    )]
+    pub async fn info_for_discovery(&self) -> Result<EnvironmentInfo, ExecServerError> {
+        match &self.remote_client {
+            Some(client) => {
+                client
+                    .environment_info_with_timeout(DISCOVERY_TIMEOUT)
+                    .await
+            }
             None => Ok(EnvironmentInfo::local()),
         }
     }

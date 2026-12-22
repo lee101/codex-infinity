@@ -5,10 +5,14 @@
 //! Discovery merges into retained membership without evicting rows.
 
 use super::App;
+use super::agents_overview::BlankRelease;
+use super::agents_overview::has_task_content;
+use super::agents_overview::has_task_status;
 use super::agents_overview_details::preview_agent_message;
 use super::agents_overview_discovery::AgentsOverviewDiscovery;
 use super::agents_overview_discovery::is_overview_root;
 use super::agents_overview_discovery::list_pinned_threads;
+use super::agents_overview_pins::SharedPins;
 use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
 use crate::app_event::AgentsOverviewThreadRefresh;
@@ -59,6 +63,20 @@ fn detail_thread_ids<'a>(threads: impl Iterator<Item = &'a Thread>) -> Vec<Threa
         .collect()
 }
 
+pub(super) fn establishes_task(notification: &ServerNotification) -> bool {
+    match notification {
+        ServerNotification::ThreadStarted(n) => !n.thread.ephemeral && has_task_content(&n.thread),
+        ServerNotification::TurnStarted(_)
+        | ServerNotification::TurnCompleted(_)
+        | ServerNotification::ThreadGoalUpdated(_)
+        | ServerNotification::ThreadUnarchived(_) => true,
+        ServerNotification::ThreadNameUpdated(n) => n.thread_name.is_some(),
+        ServerNotification::ThreadSectionChanged(n) => n.section_id.is_some(),
+        ServerNotification::ThreadStatusChanged(n) => has_task_status(&n.status),
+        _ => false,
+    }
+}
+
 impl App {
     /// Hand off the draft highlight to a real row even if thread/started is still queued.
     pub(super) fn show_started_task(&mut self, thread_id: ThreadId, thread: Thread) {
@@ -92,6 +110,9 @@ impl App {
         if let Some(Some(thread)) = self.threads.overview.threads.remove(&thread_id)
             && is_overview_root(&thread)
             && !self.threads.overview.hidden_threads.contains(&thread_id)
+            && (has_task_content(&thread)
+                || self.threads.overview.established_tasks.contains(&thread_id)
+                || self.agents_overview.visible_thread_ids.contains(&thread_id))
             && let Some(owner) = self.backend_registry.owner(thread_id)
         {
             *self
@@ -119,7 +140,7 @@ impl App {
         }
     }
 
-    /// Returns whether a hidden startup task needs a metadata read to reappear.
+    /// Returns whether to refresh task metadata or the shared pin order.
     pub(super) fn track_agents_overview_notification(
         &mut self,
         notification: &ServerNotification,
@@ -130,27 +151,38 @@ impl App {
             return false;
         };
         let owner = self.backend_registry.owner(thread_id);
-        let mut startup_restored = false;
         let overview = &mut self.threads.overview;
-        if overview.is_unused_startup(thread_id) {
+        let mut newly_visible = false;
+        if let ServerNotification::ThreadStarted(n) = notification
+            && !overview.should_retain(thread_id, &n.thread)
+        {
+            return false;
+        }
+        if establishes_task(notification) {
+            if let Some(owner) = owner
+                && let Some(BlankRelease::Unsubscribing(_)) = overview
+                    .pending_blank_releases
+                    .remove(&owner.thread(thread_id))
+            {
+                // The server may already have detached us. Keep the task but resume it on selection.
+                overview.blank_sessions.remove(&thread_id);
+            }
             // Another client can start work while the server awaits idle unload.
-            if matches!(
-                notification,
-                ServerNotification::TurnStarted(_)
-                    | ServerNotification::ThreadGoalUpdated(_)
-                    | ServerNotification::ThreadNameUpdated(_)
-                    | ServerNotification::ThreadUnarchived(_)
-            ) || matches!(notification, ServerNotification::ThreadStatusChanged(n) if matches!(n.status, ThreadStatus::Active { .. }))
+            let restored = overview.clear_unused_startup(thread_id);
+            // Activity can belong to a temporary helper. Confirm the source before retaining it.
+            let probe = !overview.threads.contains_key(&thread_id)
+                && matches!(
+                    notification,
+                    ServerNotification::ThreadStatusChanged(_)
+                        | ServerNotification::TurnStarted(_)
+                        | ServerNotification::TurnCompleted(_)
+                );
+            if !overview.removed_threads.contains(&thread_id)
+                && !overview.archived_threads.contains(&thread_id)
+                && (probe || overview.established_tasks.insert(thread_id) || restored)
             {
-                if overview.clear_unused_startup(thread_id) {
-                    overview.threads.entry(thread_id).or_default();
-                    overview.refresh_thread_ids.insert(thread_id);
-                    startup_restored = true;
-                }
-            } else if matches!(notification, ServerNotification::ThreadStarted(_))
-                && overview.removed_threads.contains(&thread_id)
-            {
-                return false;
+                overview.refresh_thread_ids.insert(thread_id);
+                newly_visible = true;
             }
         }
         if matches!(
@@ -346,7 +378,9 @@ impl App {
                         .clone_from(&settings.thread_settings.model_provider);
                 }
             }
-            _ => return startup_restored,
+            // Moving or removing a shared pin can reorder tasks already in the list.
+            ServerNotification::ThreadSectionChanged(_) => return true,
+            _ => return newly_visible,
         }
         if !matches!(
             notification,
@@ -371,7 +405,7 @@ impl App {
             });
             pending.push(notification.clone());
         }
-        startup_restored
+        newly_visible
     }
 
     pub(super) fn refresh_agents_overview_threads(&mut self, app_server: &AppServerSession) {
@@ -443,7 +477,7 @@ impl App {
             .discovery
             .get(&backend_id)
             .is_none_or(AgentsOverviewDiscovery::has_more);
-        if !visible && initialized {
+        if overview.cloud_rows.sign_in_required(backend_id) || (!visible && initialized) {
             return;
         }
         if overview.active_refresh.is_some() {
@@ -484,6 +518,16 @@ impl App {
         if page_requested && overview.refresh_recent_backends.contains(&backend_id) {
             overview.pending_refresh_backends.push_back(backend_id);
         }
+        // Don't probe disabled sections or resolve old device pins on every inventory tick.
+        let refresh_older_pins = overview.pin_refresh_requested || !initialized;
+        let mut pins = overview
+            .pins_by_backend
+            .get(&backend_id)
+            .cloned()
+            .unwrap_or_default();
+        let refresh_pins = refresh_older_pins
+            || !matches!(pins.shared, SharedPins::Disabled)
+            || pins.device_file().is_none();
         let mut unread_rows = Vec::new();
         if std::mem::take(&mut self.agents_overview.pin_refresh_requested) {
             unread_rows.extend(
@@ -535,13 +579,24 @@ impl App {
             .refresh_thread_ids
             .extend(foreign_thread_ids);
         self.agents_overview.active_refresh_thread_ids = thread_ids.clone();
+        let retries = self.agents_overview.retry_reads.get(&backend_id);
+        thread_ids.extend(retries.into_iter().flatten());
+        let established = &thread_ids & &self.threads.overview.established_tasks;
         let mut retained = HashMap::new();
+        let mut known = HashSet::new();
         if cloud {
             for (&id, row) in &self.threads.overview.threads {
                 let Some(thread) = row else { continue };
-                if (!initialized || thread_ids.contains(&id))
-                    && self.backend_registry.owner(id) == Some(backend_id)
+                if self.backend_registry.owner(id) != Some(backend_id) {
+                    continue;
+                }
+                if initialized
+                    && !self.threads.overview.archived_threads.contains(&id)
+                    && super::agents_overview_discovery::supports_pinning(thread, cloud)
                 {
+                    known.insert(id);
+                }
+                if !initialized || thread_ids.contains(&id) {
                     retained.insert(
                         id,
                         (
@@ -568,13 +623,18 @@ impl App {
             .overview
             .unused_startup_thread
             .map(|(_, id)| id);
+        let codex_home = self.local_settings.codex_home.clone();
         let refresh_task = tokio::spawn(async move {
             let result = async {
                 let mut threads = HashMap::new();
                 let mut last_messages = HashMap::new();
                 let mut recent_seed_complete = true;
-                let pins = list_pinned_threads(&request_handle, /*archived*/ false).await;
-                let pinned_thread_ids = match pins {
+                let sections = if refresh_pins {
+                    list_pinned_threads(&request_handle, /*archived*/ false).await
+                } else {
+                    Ok(None)
+                };
+                match sections {
                     Ok(Some(pinned_threads)) => {
                         let mut ids = Vec::with_capacity(pinned_threads.len());
                         for (thread, is_unread) in pinned_threads {
@@ -583,14 +643,11 @@ impl App {
                                 threads.insert(thread_id, Some((thread, is_unread, None)));
                             }
                         }
-                        Some(Some(ids))
+                        pins.shared = SharedPins::Listed(ids);
                     }
-                    Ok(None) => Some(None),
-                    Err(error) => {
-                        tracing::warn!(%error, "failed to list pinned agent threads");
-                        None
-                    }
-                };
+                    Ok(None) => pins.shared = SharedPins::Disabled,
+                    Err(error) => tracing::warn!(%error, "failed to list pinned agent threads"),
+                }
                 if let Some(discovery) = &mut discovery {
                     let loaded = async {
                         if initialized {
@@ -627,7 +684,27 @@ impl App {
                             threads.insert(thread_id, Some((thread, is_unread, None)));
                         }
                     }
-                    discovery.listed_startup = startup.filter(|id| threads.contains_key(id));
+                }
+
+                pins.load_device(
+                    &request_handle,
+                    &codex_home,
+                    known,
+                    &mut threads,
+                    discovery
+                        .as_mut()
+                        .filter(|_| refresh_older_pins || refresh_recent),
+                    refresh_older_pins,
+                )
+                .await;
+
+                if let Some(page) = &mut discovery {
+                    page.listed_startup = startup.filter(|id| threads.contains_key(id));
+                    if cloud {
+                        page.fresh_cloud_page_ids = threads.keys().copied().collect();
+                    } else {
+                        page.listed_local_tasks = threads.keys().copied().collect();
+                    }
                 }
 
                 // Recheck dots on older rows without fetching their transcript previews.
@@ -652,13 +729,14 @@ impl App {
                     .await;
                 let mut reads = tokio::task::JoinSet::new();
                 for thread_id in thread_ids {
+                    let fresh = threads.contains_key(&thread_id);
+                    let known_task = fresh || established.contains(&thread_id);
                     let listed = threads
                         .get(&thread_id)
                         .filter(|_| cloud)
                         .cloned()
                         .flatten()
                         .or_else(|| retained.remove(&thread_id));
-                    threads.entry(thread_id).or_default();
                     let request_handle = request_handle.clone();
                     reads.spawn(async move {
                         match request_handle
@@ -674,8 +752,12 @@ impl App {
                             Ok(mut response) => {
                                 let mut latest_prompt = None;
                                 let mut last_message = None;
-                                // Legacy turn listing replays the entire rollout, even for one turn.
+                                // Only fetch previews for tasks we can already show. Even a
+                                // one-turn page would replay an entire legacy rollout.
                                 if response.thread.history_mode == ThreadHistoryMode::Paginated
+                                    && (known_task
+                                        || has_task_content(&response.thread)
+                                        || !is_overview_root(&response.thread))
                                     && let Ok(turns) = request_handle
                                         .request_typed::<TurnsPage>(
                                             ClientRequest::ThreadTurnsList {
@@ -722,17 +804,31 @@ impl App {
                                     response.thread.name = thread.name;
                                     response.thread.updated_at = thread.updated_at;
                                     response.thread.recency_at = thread.recency_at;
+                                    if fresh {
+                                        response.thread.section = thread.section;
+                                        response.thread.section_entered_at =
+                                            thread.section_entered_at;
+                                    }
                                     unread = listed_unread;
                                 }
                                 Some((
                                     thread_id,
-                                    (response.thread, unread, latest_prompt),
+                                    Some((response.thread, unread, latest_prompt)),
                                     last_message,
                                 ))
                             }
+                            Err(error)
+                                if cloud
+                                    && crate::app_server_session::is_detached_cloud_thread_read(
+                                        &error,
+                                    ) =>
+                            {
+                                None
+                            }
                             Err(error) => {
                                 tracing::warn!(%thread_id, %error, "failed to read agent thread");
-                                None
+                                (!fresh && !Self::is_terminal_thread_read_error(&error.into()))
+                                    .then_some((thread_id, None, None))
                             }
                         }
                     });
@@ -740,7 +836,7 @@ impl App {
                         && let Some(Ok(Some((thread_id, thread, last_message)))) =
                             reads.join_next().await
                     {
-                        threads.insert(thread_id, Some(thread));
+                        threads.insert(thread_id, thread);
                         if let Some(message) = last_message {
                             last_messages.insert(thread_id, message);
                         }
@@ -748,7 +844,7 @@ impl App {
                 }
                 while let Some(result) = reads.join_next().await {
                     if let Ok(Some((thread_id, thread, last_message))) = result {
-                        threads.insert(thread_id, Some(thread));
+                        threads.insert(thread_id, thread);
                         if let Some(message) = last_message {
                             last_messages.insert(thread_id, message);
                         }
@@ -760,7 +856,7 @@ impl App {
                     last_messages,
                     recent_seed_complete,
                     discovery,
-                    pinned_thread_ids,
+                    pinned_thread_ids: Some(pins),
                 })
             }
             .await;

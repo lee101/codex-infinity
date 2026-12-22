@@ -6,13 +6,13 @@ expression: "format!(\"{SKILLS_INSTRUCTIONS_OPEN_TAG}{body}{SKILLS_INSTRUCTIONS_
 <skills_instructions>
 ## Skills
 Skills provide instructions in SKILL.md. Plugins group related skills.
-To discover and read skills, use the listed filesystem paths or `skills.list` and `skills.read` for cloud and executor skills.
+To discover and read skills, use the listed filesystem paths or `skills.list` and `skills.read`.
 
 ### Skill roots
 - `r0` = `/skills`
 
 ### Available plugins and skills
-- notes [cloud, executor via skills.installations, r0/notes:find/SKILL.md] (plugin, 1 skill) - Organize notes. | find
+- notes [executor via skills.installations, r0/notes:find/SKILL.md] (plugin, 1 skill) - Organize notes. | find
 - search [cloud skill://cloud/search]
 - search [executor skill://executor/search]
 - search [r0/search/SKILL.md]

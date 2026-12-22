@@ -21,6 +21,7 @@ use codex_protocol::protocol::SubAgentActivityKind;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 use test_case::test_case;
 use uuid::Uuid;
 
@@ -62,6 +63,7 @@ fn assistant_delta(item_id: &str, delta: &str) -> EventMsg {
         turn_id: "turn-1".to_string(),
         item_id: item_id.to_string(),
         delta: delta.to_string(),
+        content_format: None,
     })
 }
 
@@ -230,6 +232,7 @@ fn promotes_backing_agent_artifacts_once_without_a_client_request() {
     );
 
     let completed = completed_item(TurnItem::AgentMessage(AgentMessageItem {
+        file_environment: None,
         moderation: None,
         id: "message-1".to_string(),
         content: vec![AgentMessageContent::Text {
@@ -239,6 +242,8 @@ fn promotes_backing_agent_artifacts_once_without_a_client_request() {
         memory_citation: None,
         delivery: None,
         questions: None,
+        content_format: None,
+        rendering: None,
     }));
     assert!(state.observe(&completed).items.is_empty());
 
@@ -259,7 +264,7 @@ fn promotes_backing_agent_artifacts_once_without_a_client_request() {
             id: "image-1".to_string(),
             status: "in_progress".to_string(),
             revised_prompt: None,
-            result: String::new(),
+            result: Arc::default(),
             saved_path: None,
         }),
         started_at_ms: 0,
@@ -310,6 +315,7 @@ fn promotes_distinct_visualizations_once_and_ignores_markdown_fences() {
     );
 
     let completed = completed_item(TurnItem::AgentMessage(AgentMessageItem {
+        file_environment: None,
         moderation: None,
         id: "message-1".to_string(),
         content: vec![AgentMessageContent::Text {
@@ -319,6 +325,8 @@ fn promotes_distinct_visualizations_once_and_ignores_markdown_fences() {
         memory_citation: None,
         delivery: None,
         questions: None,
+        content_format: None,
+        rendering: None,
     }));
     assert!(state.observe(&completed).items.is_empty());
 }

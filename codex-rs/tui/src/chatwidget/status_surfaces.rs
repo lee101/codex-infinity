@@ -16,6 +16,7 @@ use crate::status::format_credit_micros;
 use crate::status::format_estimated_usd_micros;
 use crate::status::format_tokens_compact;
 use crate::terminal_program_status::ProgramStatus;
+use crate::terminal_program_status::ProgramStatusKind;
 use crate::thread_label::ThreadLabelStyle;
 use codex_config::ConfigLayerSource;
 use codex_config::os_host_name;
@@ -325,8 +326,12 @@ impl ChatWidget {
         self.refresh_terminal_title_from_selections(&selections);
     }
 
+    fn has_actionable_question(&self) -> bool {
+        self.bottom_pane.has_pending_questions() && self.can_show_question_editor()
+    }
+
     fn terminal_title_requires_action(&self) -> bool {
-        self.bottom_pane.terminal_title_requires_action()
+        self.has_actionable_question() || self.bottom_pane.terminal_title_requires_action()
     }
 
     /// Reports the displayed thread's actual state independently of terminal
@@ -334,6 +339,8 @@ impl ChatWidget {
     pub(crate) fn desired_program_status(&self) -> ProgramStatus {
         if let Some(kind) = self.bottom_pane.program_status_blocked_kind() {
             ProgramStatus::Blocked(kind)
+        } else if !self.bottom_pane.is_task_running() && self.has_actionable_question() {
+            ProgramStatus::Blocked(ProgramStatusKind::Question)
         } else if self.is_user_turn_pending_or_running()
             || (self.status_state.program_status_after_turn == ProgramStatus::Done
                 && self
@@ -520,8 +527,34 @@ impl ChatWidget {
         &self.current_cwd
     }
 
+    /// The thread's single server-local environment. The server itself may be remote.
+    pub(crate) fn server_local_workspace(&self) -> Option<PathUri> {
+        self.default_environment_cwd
+            .as_ref()
+            .filter(|cwd| cwd.is_server_local)?
+            .path
+            .to_inferred_path_uri()
+    }
+
+    pub(crate) fn has_preview_workspace(&self) -> bool {
+        self.server_local_workspace().is_some_and(|path| {
+            path.infer_path_convention().is_some_and(|style| {
+                style == codex_utils_path_uri::PathConvention::Posix
+                    || style == codex_utils_path_uri::PathConvention::native()
+            })
+        })
+    }
+
     pub(crate) fn session_workspace_roots(&self) -> &[PathUri] {
         &self.current_workspace_roots
+    }
+
+    pub(crate) fn fork_parent_permissions(&self) -> Option<ConfirmedPermissions> {
+        let mut parent = self.confirmed_permissions.as_deref()?.clone();
+        // The display snapshot can describe a foreign executor. Only the app server's
+        // own roots can be sent back as native thread/fork paths.
+        parent.roots.clone_from(&self.current_workspace_roots);
+        Some(parent)
     }
 
     pub(super) fn status_line_workspace_cwd(&self) -> PathBuf {

@@ -42,9 +42,11 @@ async fn catalog_permission_message_loaded_from_remote_models_is_sent(
     model.model_messages = Some(ModelMessages {
         apps: None,
         plugins: None,
+        async_compaction: None,
         content_filter_guidance: None,
         persistent_instructions: None,
         persistent_turn_budget: None,
+        persistent_cost_budget: None,
         tools: None,
         instructions_template: None,
         approvals: catalog_approval.map(|on_request| ApprovalMessages {
@@ -68,6 +70,7 @@ async fn catalog_permission_message_loaded_from_remote_models_is_sent(
         token_budget: None,
         confirmation_policies: None,
         guardian_v2: None,
+        intelligent_ui_instructions: None,
     });
     let models_mock = mount_models_once(
         &server,

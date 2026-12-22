@@ -6,6 +6,7 @@ use anyhow::Context;
 use anyhow::Result;
 use codex_config::HookStateToml;
 use codex_config::McpServerConfig;
+use codex_config::config_toml::ResponseProcessMode;
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::AgentRuntimeOwnership;
 use codex_core::AgentTurnAdmission;
@@ -45,6 +46,7 @@ use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookTrustStatus;
 use codex_protocol::protocol::InternalSessionSource;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
@@ -92,6 +94,7 @@ use core_test_support::test_target_os;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_mcp_server;
+use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
@@ -2976,11 +2979,15 @@ async fn allowed_user_prompt_submit_feedback_stays_out_of_model_history() -> Res
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
-    let responses = mount_sse_sequence(
+    mount_sse_sequence(
         &server,
         vec![
-            sse(vec![ev_completed("resp-1")]),
-            sse(vec![ev_completed("resp-2")]),
+            sse(vec![ev_completed_with_tokens(
+                "resp-1", /*total_tokens*/ 50,
+            )]),
+            sse(vec![ev_completed_with_tokens(
+                "resp-2", /*total_tokens*/ 96,
+            )]),
         ],
     )
     .await;
@@ -2989,7 +2996,10 @@ async fn allowed_user_prompt_submit_feedback_stays_out_of_model_history() -> Res
             write_user_prompt_submit_hook(home, "blocked prompt", "lighthouse context")
                 .expect("write user prompt submit hook");
         })
-        .with_config(trust_discovered_hooks)
+        .with_config(|config| {
+            trust_discovered_hooks(config);
+            config.model_auto_compact_token_limit = Some(100);
+        })
         .build(&server)
         .await?;
 
@@ -3028,8 +3038,10 @@ async fn allowed_user_prompt_submit_feedback_stays_out_of_model_history() -> Res
     })
     .await;
     test.submit_turn("follow-up").await?;
+    // The hook rejects the four-token prompt before it can use the remaining budget.
+    test.submit_text_turn("blocked prompt").await?;
 
-    let requests = responses.requests();
+    let requests = responses::received_responses_requests(&server).await;
     assert_eq!(requests.len(), 2);
     for request in requests {
         assert!(
@@ -3066,6 +3078,7 @@ async fn blocked_user_prompt_submit_persists_additional_context_for_next_turn() 
 
     let mut builder = test_codex()
         .with_pre_build_hook(|home| {
+            fs::write(home.join("AGENTS.md"), "Project guidance.").expect("write AGENTS.md");
             write_user_prompt_submit_hook(home, "blocked first prompt", BLOCKED_PROMPT_CONTEXT)
                 .expect("failed to write user prompt submit hook test fixture");
         })
@@ -3105,6 +3118,10 @@ async fn blocked_user_prompt_submit_persists_additional_context_for_next_turn() 
     assert!(rollout.contains("second prompt"));
 
     let request = response.single_request();
+    let input = request.body_json()["input"].to_string();
+    let hook = input.find(BLOCKED_PROMPT_CONTEXT).expect("hook context");
+    let instructions = input.find("Project guidance.").expect("AGENTS.md");
+    assert!(hook < instructions);
     assert!(!request.body_json().to_string().contains("blocked by hook"));
     assert!(
         request
@@ -3209,6 +3226,7 @@ async fn blocked_queued_prompt_does_not_strand_earlier_accepted_prompt() -> Resu
         .with_extensions(Arc::new(extensions.build()))
         .with_model("gpt-5.4")
         .with_pre_build_hook(|home| {
+            fs::write(home.join("AGENTS.md"), "Project guidance.").expect("write AGENTS.md");
             write_user_prompt_submit_hook(home, "blocked queued prompt", BLOCKED_PROMPT_CONTEXT)
                 .expect("failed to write user prompt submit hook test fixture");
         })
@@ -3260,6 +3278,7 @@ async fn blocked_queued_prompt_does_not_strand_earlier_accepted_prompt() -> Resu
 
     let requests = responses.requests();
     assert_eq!(requests.len(), 2);
+    assert!(requests[1].input().starts_with(&requests[0].input()));
 
     logs_assert(|lines| {
         let prompts: Vec<_> = lines
@@ -6781,6 +6800,98 @@ async fn model_request_hooks_report_failures_and_retries_but_cannot_veto() -> Re
     assert_eq!(post[1]["status"], "completed");
     assert_eq!(post[1]["response_id"], "successful-attempt");
     assert_eq!(post[1]["token_usage"]["total_tokens"], 42);
+    Ok(())
+}
+
+#[test_case::test_case(false; "cancel before sending")]
+#[test_case::test_case(true; "cancel after the provider responds")]
+#[tokio::test]
+async fn cancelled_hook_keeps_the_childs_pending_input(after_send: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    const SPAWN_ID: &str = "resp_11111111111111111111111111111111";
+    let server = start_mock_server().await;
+    let spawn = sse(vec![
+        ev_response_created(SPAWN_ID),
+        responses::ev_function_call_with_namespace(
+            "spawn-worker",
+            "collaboration",
+            "spawn_agent",
+            r#"{"task_name":"worker","fork_turns":"none","message":"Review the change."}"#,
+        ),
+        ev_completed(SPAWN_ID),
+    ]);
+    let mut bodies = vec![spawn, responses::sse_completed("resp_parent")];
+    if after_send {
+        bodies.push(responses::sse_completed("resp_interrupted"));
+    }
+    bodies.push(responses::sse_completed("resp_child"));
+    let requests = mount_sse_sequence(&server, bodies).await;
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = gate.local_addr()?.port();
+    let test = test_codex()
+        .with_pre_build_hook(move |home| {
+            let block_when = |condition: &str| {
+                let command = format!(
+                    r#"python3 -c 'import json, socket, sys; json.load(sys.stdin).{condition} and socket.create_connection(("127.0.0.1", {port})).recv(1)'"#
+                );
+                json!([{"hooks": [{"type": "command", "command": command, "async": false}]}])
+            };
+            let hooks = json!({"hooks": {
+                "PreModelRequest": block_when(r#"get("agent_id")"#),
+                "PostModelRequest": block_when(r#"get("response_id") == "resp_interrupted""#),
+            }});
+            fs::write(home.join("hooks.json"), hooks.to_string()).expect("write hook config");
+        })
+        .with_model_info_override("test-gpt-5.1-codex", |model| {
+            model.multi_agent_version = Some(MultiAgentVersion::V2);
+        })
+        .with_config(move |config| {
+            trust_discovered_hooks(config);
+            config.model_provider.include_internal_metadata = true;
+            for feature in [Feature::Collab, Feature::MultiAgentV2] {
+                config.features.enable(feature).expect("enable multi-agent");
+            }
+            config.response_process_mode = ResponseProcessMode::AfterCompleteResponse;
+            config
+                .features
+                .disable(Feature::WakeOnAgentMessages)
+                .expect("queue reports");
+        })
+        // The socket-gated command hooks execute on the host.
+        .build(&server)
+        .await?;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.submit_turn("Spawn a worker.").await?;
+    let child_id = timeout(Duration::from_secs(10), created.recv()).await??;
+    let child = test.thread_manager.get_thread(child_id).await?;
+    // The child is held in PreModelRequest until the parent has sent its follow-up.
+    timeout(
+        Duration::from_secs(10),
+        requests.wait_for_request(/*index*/ 1),
+    )
+    .await?;
+    if after_send {
+        drop(timeout(Duration::from_secs(10), gate.accept()).await??);
+    }
+    let (held_hook, _) = timeout(Duration::from_secs(10), gate.accept()).await??;
+    child.submit(Op::Interrupt).await?;
+    wait_for_event(&child, |event| matches!(event, EventMsg::TurnAborted(_))).await;
+    drop(held_hook);
+    assert_eq!(requests.requests().len(), if after_send { 3 } else { 2 });
+
+    child
+        .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Continue the review.".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    drop(timeout(Duration::from_secs(10), gate.accept()).await??);
+    wait_for_successful_turn(&child).await;
+    let request = requests.last_request().expect("resumed child request");
+    assert_eq!(request.inputs_of_type("agent_message").len(), 1);
+    responses::assert_predecessors(&request.body_json(), Some(&[SPAWN_ID]))?;
+    child.shutdown_and_wait().await?;
+    test.codex.shutdown_and_wait().await?;
     Ok(())
 }
 

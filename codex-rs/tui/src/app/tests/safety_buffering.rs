@@ -748,6 +748,14 @@ async fn returning_to_a_running_task_restores_its_partial_reply() -> Result<()> 
                     .await;
                 assert!(matches!(prepared, Ok(view) if view.is_some() == reusable));
             }
+            let ancestor = backend_id.thread(ThreadId::new());
+            let targets = [ancestor.thread_id, thread_id].into();
+            let _outcome = app.threads.overview.start_archive(ancestor, targets);
+            let prepared = app
+                .prepare_loaded_root(&mut tui, source, key, &settings, /*picker*/ false)
+                .await;
+            assert!(matches!(prepared, Ok(None)));
+            app.threads.overview.pending_archives.remove(&ancestor);
             app.harness_overrides.cwd = original;
         }
         if switch_backend && matches!(timing, Timing::AfterCompletion) {
@@ -760,6 +768,9 @@ async fn returning_to_a_running_task_restores_its_partial_reply() -> Result<()> 
         let policy = AskForApproval::OnRequest;
         let explicit_policy = Some(RuntimeApprovalPolicyOverride::Explicit(policy));
         if switch_backend && matches!(timing, Timing::DuringTurn) {
+            // Opening another task on the source backend replaced its provider cache.
+            backends.session_at_mut(source_slot).catalogs =
+                ModelCatalog::new(Vec::new(), Some("other".into())).catalogs;
             let settings = backends.settings.get_mut(&backend_id).unwrap();
             assert_ne!(settings.runtime.approval_policy, explicit_policy);
             settings.runtime.approval_policy = explicit_policy;
@@ -776,7 +787,7 @@ async fn returning_to_a_running_task_restores_its_partial_reply() -> Result<()> 
         }
         let refreshed_catalog = (!switch_backend).then(|| {
             let mut catalog = (*app.chat_widget.model_catalog()).clone();
-            catalog.clear_models();
+            catalog.clear_models(/*except_provider*/ None);
             let catalog = Arc::new(catalog);
             app.model_catalog = Arc::clone(&catalog);
             catalog
@@ -860,7 +871,15 @@ async fn returning_to_a_running_task_restores_its_partial_reply() -> Result<()> 
         drain_active_thread_events(&mut app);
         assert_eq!(app.chat_widget.thread_id(), Some(thread_id));
         if switch_backend && matches!(timing, Timing::DuringTurn) {
-            assert_eq!(app.runtime_approval_policy_override, explicit_policy);
+            let source =
+                ModelCatalog::from_catalogs(backends.session_at(source_slot).catalogs.clone());
+            let catalog = app.chat_widget.model_catalog();
+            assert!(catalog.shares_cache(&source));
+            assert_eq!(
+                catalog.provider(),
+                Some(app.config.model_provider_id.as_str())
+            );
+            assert_eq!(app.runtime_approval_policy_override, None);
             assert!(app.agents_overview.workspace.is_open());
             assert!(!app.workspace_center_owns_input());
         }
@@ -1501,6 +1520,7 @@ async fn run_safety_retry(
         if scenario == SafetyRetryScenario::UnsupportedPermissions && model.slug == FASTER_MODEL {
             model.available_access_programs = Some(ModelAccessPrograms {
                 daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
                 cyber: vec![CyberAccessProgram::Standard],
             });
         }

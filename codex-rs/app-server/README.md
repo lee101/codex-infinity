@@ -53,6 +53,20 @@ The name claim is atomic. Child creation and verification each use a fresh
 path lookup, so an external rename can replace a real directory between
 operations. After a lost response, retrying can create a second directory.
 Clients may fall back when the host explicitly rejects the method as unknown.
+An error with `data.directoryClaimAttempted` set to `false` also confirms
+that the server never tried to claim a name. It may have created ancestors.
+Clients can retry in that case if they preserve the required path checks.
+Older servers omit this field. Its absence gives no assurance about the claim.
+
+# Rejoining a running thread
+
+After a successful `thread/resume`, app-server sends the reconnecting client an
+`item/started` for each unfinished item in the current turn missing from the response.
+These notifications arrive before new live events and include streamed assistant text
+and the latest 20,000 characters of command output.
+
+Replay is best effort. If a command is still running after its turn ends, you may
+receive output or `item/completed` for it without seeing `item/started` first.
 
 # Thread memory summary (experimental)
 
@@ -61,6 +75,30 @@ Clients may fall back when the host explicitly rejects the method as unknown.
 resolved memory version, including thread-specific configuration overrides.
 It is `null` when memory use is disabled or the selected summary is missing,
 unreadable, or blank. It never falls back to the other memory version.
+
+# Delivered prompts in turn summaries
+
+Set `turn/start.toolOutput.kind` to `delegation` for a prompt from another
+thread, `automation` for a scheduled prompt, or `toolResult` for an ordinary
+result. The corresponding `functionCallOutput` history item carries the same
+kind. Omitting `kind` or passing `null` preserves legacy detection.
+
+Delegations and automations require a string in `toolOutput.output`.
+`turn/start` rejects content arrays for both, even if they contain only
+`input_text` items. Ordinary tool results can still contain arrays and media.
+To send a user prompt with images, use `turn/start.input`.
+
+Both prompt kinds can open a turn summary when their text is nonblank and
+only context compaction precedes them. When a delivery steers an active turn,
+the server sets `isSteer: true` on the history item. A steer keeps its kind
+and cannot open the summary. Neither field changes the model's input or the
+authority of the output.
+
+Thread previews and the TUI show delegated prompts and the instructions from
+Desktop cron and heartbeat runs. The TUI labels these runs “Sent by scheduled
+task”. Both surfaces skip empty or unrecognized automation prompts to avoid
+showing scheduling metadata. History and turn summaries retain the original
+output.
 
 # Thread metadata pages (experimental)
 
@@ -84,6 +122,13 @@ requires its original items.
 Each entry contains `turnId`, a nullable `sourceItemId`, `firstSeenOrdinal`
 and a typed `record`. One item can produce several entries across pages.
 Use `thread/items/read` with the source item ID for details.
+
+New `steerInlineImage` and `generatedImage` records can include an `imageRef`
+with the same coordinates and optional dimensions as deferred history items.
+Pass its coordinates and the thread ID to `thread/images/read` for the original
+pixels. Older records lack the reference and can still require an item read.
+The `deferImages` request option controls images in the summary's items.
+Metadata records never include inline image pixels.
 
 A `fileEdits` record carries one patch's ordered paths and preceding command
 working directory. Only a file's last occurrence carries its net added and
@@ -175,11 +220,11 @@ reason to distinguish shutdown from other invalid requests.
 
 # Thread read state (experimental)
 
-Local durable ordinary user threads expose a `readState` on the
+Local durable user threads and agent-created chats (`agent_created_thread`) expose a `readState` on the
 `thread/read` response. `thread/list` returns `readStates`, a map from eligible
 thread IDs on the returned page to their receipts. Null (or absent on older servers)
 means durable read state is unavailable; a missing map entry means that row is
-ineligible. Ephemeral, not-yet-persisted, service and product-owned threads are
+ineligible. Ephemeral, not-yet-persisted, service and other product-owned threads are
 ineligible. Shared `Thread` objects, including search and lifecycle responses,
 carry no receipts. After start, resume or fork, use `thread/read` to obtain the
 current receipt.
@@ -276,6 +321,15 @@ complies, `model/list` returns JSON-RPC error `-32600` asking the client to rest
 and background refreshes skip the old endpoint. Requirement load failures also block these
 operations. Checks apply even when the catalog is cached.
 
+# MCP task progress
+
+While a turn waits for an MCP task, `item/mcpToolCall/progress` carries the latest
+`message`. Match its `threadId`, `turnId`, and `itemId` to the thread, turn, and
+`item.id` in `item/started` and update that item's status in place. Codex skips
+repeated status messages. Clear the item's progress when its result arrives in
+`item/completed`. On `turn/completed`, clear any remaining progress for that
+turn. An interrupted turn can end before an MCP call emits `item/completed`.
+
 # MCP App UI
 
 `mcpToolCall.mcpAppUi` records the invoked descriptor's `resourceUri`
@@ -308,14 +362,18 @@ the choice unset. Ephemeral threads cannot save it.
 Use `thread/metadata/update` for later changes. This preference does not select
 `turn/start.cyberAccessProgram` or grant access to an access program.
 
-With `experimentalApi`, a client preparing a thread for later use can pass
-`daybreakProgramPropagationEnrolled: false` to `thread/start` to opt that root
-out of Daybreak propagation. A managed requirement to enable propagation takes
-precedence. Omitted, null, or true uses the configured enrollment rule.
-`thread.daybreakProgramPropagationEnrolled` reports actual enrollment for the
-live thread, including in the start response and `thread/started` notification.
-Stored metadata alone yields null. Reusing the same live session preserves its
-enrollment. Starting a new session from storage yields false.
+With `daybreak_program_propagation` enabled, automatic goal turns use the
+thread’s current `daybreakEnabled` setting, including after a restart. If the
+model requires Daybreak, the turn uses it without changing the thread setting.
+Otherwise, the server selects the program when the setting is unset. Native
+subagents inherit the choice from the spawning turn and resolve it for their
+own model. The original turn’s `cyberAccessProgram` does not carry over to
+later goal turns.
+
+For older experimental clients, `thread.daybreakProgramPropagationEnrolled`
+reports whether propagation was enabled when the live session started. Stored
+metadata alone yields null. The server ignores this field on `thread/start`,
+including when an older client sends `false`.
 
 # Application network policy
 
@@ -371,9 +429,11 @@ App-server does not persist this selection.
 
 ## Hosted resource reads
 
-`mcpServer/resource/read` accepts `target: {connectorId, linkId}` for direct hosted app reads without tool discovery. A string `linkId` selects that account; `null` explicitly requests no-auth access subject to backend policy. Do not infer no-auth access from unknown or synthetic links.
+`mcpServer/resource/read` accepts `target: {connectorId, linkId}` for direct hosted app reads without tool discovery. Core forwards a nonblank `linkId` unchanged for Plugin Service to authorize. Only explicit `null` requests no-auth access, subject to backend policy.
 
-`originCallId` with `threadId` takes precedence and retains the originating app/account scope. Requests without `target` retain discovery; `connectorId` continues to restrict reads to that connector. Direct targets require backend support for app/account resource reads.
+Use `originCallId` with `threadId` when the runtime must verify the opening call. It takes precedence over caller routing hints. The runtime checks the URI, current action and account, then sends the verified app and link as a direct target. If the opening call has no link, discovery stays restricted to that app.
+
+For discovery without an originating call, `connectorId` restricts reads to that app.
 
 # Project trust
 
@@ -381,6 +441,34 @@ App-server does not persist this selection.
 discovery finds no project-root marker, Git checkout, or project-local `.codex`
 directory. Starting a task there does not preapprove project configuration added
 later. Existing trust decisions and permission checks for projects are unchanged.
+
+Clients with `experimentalApi` can set `disableImplicitProjectTrust: true` on
+`thread/start`. If the effective permissions would implicitly grant project
+trust, the server rejects the request before granting trust or creating the
+thread. Omitting the field or setting it to `false` preserves normal behavior.
+
+For example, a client preparing a thread while the user types can wait until
+submission to retry a rejected start without the flag. Verify server support
+first because older servers can ignore this field. An accepted start uses the
+usual permissions, instructions and hooks for the requested `sessionStartSource`.
+An unused thread can still run `SessionEnd` hooks.
+
+## Isolated dynamic tools (experimental)
+
+For a fresh reviewer, send `thread/start` with `isolatedDynamicTools: true`,
+`ephemeral: true`, `environments: []`, explicit `baseInstructions` and
+`developerInstructions`, and only standalone functions in `dynamicTools`.
+Omit capability roots. Configured prompt files must load normally, but their
+contents and local instructions stay out of the thread's model context.
+It does not grant project trust. Startup fails if a local setting disables
+managed hooks or a required hook cannot run.
+
+The thread keeps its tools and managed hooks for its lifetime. Start a fresh
+thread for each review so it picks up changes to managed hooks.
+Wait for `isolatedDynamicTools: true` in the response before sending evidence
+through `turn/start`. These threads reject `review/start` because it launches a delegate.
+They also reject `thread/resume`, including a rollout path that names the live thread.
+Older servers may ignore the request field.
 
 # Review delivery
 
@@ -569,6 +657,21 @@ refuses to initialize a session on this device, even with a remote executor.
 This blocks `thread/start` and `thread/resume` for unloaded threads. Clients
 can still display saved history with `thread/read` and `includeTurns: true`.
 The startup check does not revoke sessions that are already loaded.
+
+## Workspace announcements
+
+`configRequirements/read` returns the effective `[[workspace_announcements]]`
+entries from managed requirements in `requirements.workspaceAnnouncements`.
+Each entry has a stable `id` and a `message`. The list preserves file order.
+Treat a missing or null list as no configured announcements.
+
+Admins can set `title` and `button_label` independently in `requirements.toml`.
+The response exposes them as `title` and `buttonLabel`. Use the client's default
+text for each missing or null field. `buttonLabel` only sets the text of the
+dismiss button, not its action.
+
+`message` can contain up to 500 Unicode characters. `title` and `button_label`
+can each contain up to 100. All three must be nonblank when provided.
 
 ## Model provider admission
 
@@ -876,6 +979,10 @@ PAT sessions continue to return no bearer token from `getAuthStatus`.
 
 The experimental `account/voiceSettings/read` method returns the selected ChatGPT voice and the available voice IDs, display names, descriptions, accents, and preview URLs. Pass an optional `spokenLanguage` to request localized previews. Pass an ID as `{ "voice": "juniper" }` to `account/voiceSettings/write` to save it. Both methods use the connected app-server's ChatGPT account, including when the client connects to a remote host.
 
+## Local realtime calls
+
+For an accepted Live offer, send `thread/realtime/start` with version `v3` and transport `{ "type": "existingCall", "callId": "live_…", "useVoiceBackendObserver": true }`. The server chooses the observer endpoint and authenticates the connection. Omitting the flag or setting it to false keeps the ordinary observer. Only embedded Core and stdio connections can request this observer.
+
 # Selected workspace routing
 
 `account/securitySetup/read` returns an optional backend-owned security reminder for the saved ChatGPT login. A returned notice includes its account and user IDs; clients must discard it after an account change and validate its copy and action URL before rendering. Ineligible, unavailable, and timed-out reads return `notice: null`. Older app-servers may not support this optional read.
@@ -912,8 +1019,8 @@ process control and custom output caps do not apply to MXC.
 
 ### Gateway OAuth sign-in
 
-A provider can obtain its gateway token through browser OAuth or a credential
-export command. Clients with a gateway sign-in UI set
+A provider can obtain its gateway token through browser sign-in, device
+authorization, or a credential export command. Clients with a gateway sign-in UI set
 `initialize.capabilities.explicitGatewayOauth: true`, complete initialization, and
 successfully call `account/gatewayOAuth/read` before sending authenticated requests,
 including startup `model/list` and inference requests. Repeat this probe on each
@@ -944,11 +1051,18 @@ access and reject HTTP redirects. After an inference HTTP 401 or a rejected
 WebSocket upgrade with status 401, Codex clears the cached export and reruns
 the command once for the retry.
 
-Clients that omit the capability or set it to `false`, including the TUI, retain
-automatic browser authorization after initialization. Startup credential reads
+Clients that omit the capability or set it to `false`, including the TUI, allow
+automatic browser authorization after initialization. If the provider supports
+device authorization and the app-server environment prefers it, the request
+fails immediately with sign-in instructions instead. Startup credential reads
 cannot open a browser before initialization. Explicit opt-in is shared by gateway
 managers using the same home and network configuration within the process and
 cannot be undone by a later connection that omits the capability.
+
+To recover in the TUI, start `codex` with the same provider, sign in, and retry
+the request. If sign-in doesn't start for `[model_providers.<id>.gateway_oauth]`,
+run `codex --no-daemon`. This lets Codex open a browser available to the current
+terminal even when the shared daemon is headless.
 
 - `account/gatewayOAuth/read` returns the selected `providerId`,
   `providerName`, `required`, `supportsDeviceAuth`, `status`, and `error`. `required` indicates that this
@@ -971,6 +1085,13 @@ cannot be undone by a later connection that omits the capability.
   The initiating connection receives `account/gatewayOAuth/changed` with that
   login ID when the attempt succeeds or fails. Login requires the connection
   to accept these notifications.
+- `account/logout` also clears the selected provider's local Gateway OAuth session.
+  It clears saved credentials and the current app-server's cached session.
+  Other running processes may continue using cached credentials until they
+  reload, refresh, or restart.
+  Logout leaves provider configuration and external credential exporters alone.
+  It does not cancel streams already in progress or revoke the grant at the
+  identity provider.
 - `account/gatewayOAuth/cancel` cancels the calling connection's login and returns
   `{}` after the active login releases its slot, so the client can immediately
   start another login. Closing that connection also cancels its login and releases
@@ -1244,11 +1365,18 @@ Local provider definitions and `openai_base_url` cannot redirect an allowed
 provider. For ChatGPT routing, put any custom `chatgpt_base_url` in requirements.
 Each provider keeps its own authentication settings.
 
-With a managed `[gateway]`, Codex always includes the enrolled gateway and uses it
-by default. An omitted or empty list allows only that gateway. To offer other
-routes, put their IDs and definitions in the gateway's managed requirements.
-An explicit MDM list takes precedence over the server list. Cloud `config.toml`
-can set a default among approved providers. A required `model_provider` pins one.
+With a managed `[gateway]`, Codex always includes the enrolled gateway first.
+When MDM enrolls the gateway, Codex combines the provider IDs allowed by MDM
+and the gateway's effective managed requirements, in that order, without duplicates.
+An omitted or empty list grants no extra providers from that source. For example,
+MDM `[]` and server `["openai"]` allow both `gateway` and `openai`. If neither
+source adds a provider, only `gateway` is available. To require the gateway
+even when the server adds providers, pin `model_provider = "gateway"` in MDM.
+
+Without a pin, cloud `config.toml` can set a default among approved providers.
+If the user's saved choice is outside the allowlist, Codex uses the enrolled
+gateway without changing the saved choice. Explicit requests and resumed
+threads still require an approved provider.
 Switching providers leaves policy retrieval on the enrolled gateway.
 
 Clients can filter the complete list by `settings.type === "customGateway"`.
@@ -1418,3 +1546,37 @@ Tracestate requirements merge individual fields within each member. For example,
 requiring `otel.tracestate.vendor.tenant` preserves an ordinary `vendor.region`.
 Only required fields and edits to their ancestors are protected; sibling fields
 retain their origins and remain writable.
+
+### Gateway workspace announcements
+
+Codex reads organization announcements from the gateway enrolled in trusted requirements.
+
+```toml
+[gateway]
+base_url = "https://gateway.example.com"
+```
+
+Codex uses the gateway's management OAuth session to read announcements, even
+when inference uses an API key or another approved provider. Application network
+policy must permit `/v1/organization-messages`. A standalone `[config_server]`
+leaves ChatGPT workspace headlines unchanged.
+
+`account/workspaceMessages/read` includes `gateway: { scopeId,
+dismissedMessageId }` for enrolled clients, or `gateway: null` otherwise.
+Announcements are informational: they never block starting or resuming work,
+including when the gateway is slow or unavailable. App-server transports never
+prompt for announcement acknowledgment.
+
+Render the announcement as text and allow it to be closed. Call
+`account/organizationMessages/dismiss` with the displayed `scopeId` and `messageId`
+to remember dismissal in `organization-message-dismissals.json` under the server's
+`CODEX_HOME`. This only writes local state; nothing is uploaded and no gateway
+request is needed. Desktop and CLI sharing that home share dismissal. Separate
+machines/homes have separate state. The scope includes the gateway, workspace and
+authenticated employee. A changed publication has a new ID and appears again.
+Missing or damaged local state may show the current announcement again.
+
+Clients should load notices asynchronously and leave work available on errors.
+Poll only while actively presenting this feature (for example, once per minute
+while the window is visible). Deploy client and app-server versions supporting
+the read and dismiss contract together.

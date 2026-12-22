@@ -127,6 +127,8 @@ async fn http_retry_deadline_survives_mapping_and_respects_terminal_errors() {
     tokio::time::advance(Duration::from_secs(4)).await;
     for (status, code, retryable) in [
         (503, "server_is_overloaded", true),
+        (403, "daybreak_red_strong_session_required", false),
+        (503, "daybreak_red_strong_session_required", true),
         (429, "rate_limit_exceeded", true),
         (429, "insufficient_quota", false),
         (429, "usage_limit_reached", false),
@@ -276,7 +278,7 @@ fn map_api_error_maps_cyber_policy_from_400_body() {
         body: Some(body),
     }));
 
-    let CodexErrorDetails::CyberPolicy { message } = err.details() else {
+    let CodexErrorDetails::CyberPolicy { message, .. } = err.details() else {
         panic!("expected CodexErrorDetails::CyberPolicy, got {err:?}");
     };
     assert_eq!(
@@ -305,7 +307,7 @@ fn map_api_error_maps_wrapped_websocket_cyber_policy_from_400_body() {
         body: Some(body),
     }));
 
-    let CodexErrorDetails::CyberPolicy { message } = err.details() else {
+    let CodexErrorDetails::CyberPolicy { message, .. } = err.details() else {
         panic!("expected CodexErrorDetails::CyberPolicy, got {err:?}");
     };
     assert_eq!(message, "This websocket request was flagged.");
@@ -327,7 +329,7 @@ fn map_api_error_uses_cyber_policy_fallback_for_missing_message() {
         body: Some(body),
     }));
 
-    let CodexErrorDetails::CyberPolicy { message } = err.details() else {
+    let CodexErrorDetails::CyberPolicy { message, .. } = err.details() else {
         panic!("expected CodexErrorDetails::CyberPolicy, got {err:?}");
     };
     assert_eq!(
@@ -392,6 +394,14 @@ fn map_api_error_maps_http_and_wrapped_websocket_typed_errors() {
             "inference_hook_denied",
             CodexErrorInfo::InferenceHookDenied,
             "Your workspace inference hook blocked this request.",
+        ),
+        (
+            http::StatusCode::FORBIDDEN,
+            "daybreak_red_strong_session_required",
+            CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(403),
+            },
+            "Sign in again with a passkey or SSO, then reconnect the app and retry.",
         ),
     ] {
         for wrapped in [false, true] {

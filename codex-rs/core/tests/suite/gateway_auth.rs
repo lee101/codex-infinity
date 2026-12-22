@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use codex_config::LoaderOverrides;
 use codex_core::TurnInputRequest;
 use codex_core::config::ConfigBuilder;
 use codex_login::AuthHeaders;
@@ -436,6 +437,7 @@ async fn configured_gateway_http_initialization_fails_closed() -> Result<()> {
     let home = TempDir::new()?;
     // An invalid custom CA must not introduce a gateway dependency when none is configured.
     let config = ConfigBuilder::default()
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
         .codex_home(home.path().to_path_buf())
         .build()
         .await?;
@@ -461,6 +463,7 @@ delivery = { kind = "header", name = "x-gateway-auth" }
 "#,
     )?;
     let config = ConfigBuilder::default()
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
         .codex_home(home.path().to_path_buf())
         .build()
         .await?;
@@ -491,6 +494,7 @@ delivery = { kind = "header", name = "x-gateway-auth" }
         contents.replace("client_id = \"client\"", "client_id = \"\""),
     )?;
     let error = ConfigBuilder::default()
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
         .codex_home(home.path().to_path_buf())
         .build()
         .await

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use codex_app_server_protocol::FilePatch;
 use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadTurnMetadataRecord;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::extract_turn_metadata;
 use codex_protocol::ThreadId;
@@ -22,13 +23,15 @@ use super::Contribution;
 use super::TurnCache;
 use super::TurnItem;
 
+const MAX_REPEATED_ID_BYTES: usize = 256;
+
 #[derive(Default)]
 pub(super) struct ActiveTurn {
     pub(super) id: String,
     start: i64,
     next_byte: i64,
     pub(super) count: i64,
-    saw_prompt: bool,
+    prompt_id: Option<String>,
     // Only the snapshot after the final patch can supply counts at completion.
     cwd: Option<LegacyAppPathString>,
     pub(super) patches: Vec<FilePatch>,
@@ -120,7 +123,14 @@ impl TurnCache {
                 let batch = std::mem::take(&mut items);
                 if matches!(turn.status, TurnStatus::Completed)
                     && let Ok(Some(position)) = local
-                        .completed_turn_metadata(rollout, &done.id, done.start, ordinal, done.count)
+                        .completed_turn_metadata(
+                            rollout,
+                            &done.id,
+                            done.start,
+                            ordinal,
+                            done.count,
+                            done.prompt_id.as_deref(),
+                        )
                         .await
                 {
                     let _ = self.save(rollout, &done, batch, Some(position)).await;
@@ -144,9 +154,15 @@ impl TurnCache {
                 if let ThreadItemPayload::CommandExecution { cwd, .. } = &payload {
                     turn.cwd = Some(cwd.clone());
                 }
-                let prompt = matches!(payload, ThreadItemPayload::UserMessage { .. });
-                let in_summary = prompt && !turn.saw_prompt;
-                turn.saw_prompt |= prompt;
+                // Only the history writer knows whether a first tool output delivered a
+                // prompt. Completion must confirm that exact ID before we can publish.
+                let in_summary = turn.prompt_id.is_none()
+                    && (matches!(payload, ThreadItemPayload::UserMessage { .. })
+                        || (turn.count == 1
+                            && matches!(payload, ThreadItemPayload::FunctionCallOutput { .. })));
+                if in_summary {
+                    turn.prompt_id = Some(payload.id().to_owned());
+                }
                 items.push(TurnItem {
                     ordinal,
                     payload,
@@ -167,19 +183,51 @@ impl TurnCache {
     }
 }
 
-pub(super) async fn extract_item_metadata(items: Vec<TurnItem>) -> Result<Vec<Contribution>> {
+pub(super) async fn extract_item_metadata(
+    items: Vec<TurnItem>,
+    turn_id: &str,
+) -> Result<Vec<Contribution>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
+    let turn_id = turn_id.to_owned();
     tokio::task::spawn_blocking(move || {
         items
             .into_iter()
+            .filter(|item| {
+                !(item.in_summary
+                    && matches!(item.payload, ThreadItemPayload::FunctionCallOutput { .. }))
+            })
             .map(|item| {
                 let item_id = item.payload.id().to_owned();
+                // Each inline image repeats these IDs, including the client ID in its source key.
+                let oversized_ids = turn_id.len() > MAX_REPEATED_ID_BYTES
+                    || item_id.len() > MAX_REPEATED_ID_BYTES
+                    || matches!(&item.payload, ThreadItemPayload::UserMessage {
+                        client_id: Some(id), ..
+                    } if id.len() > MAX_REPEATED_ID_BYTES);
+                let refs = if item.in_summary || oversized_ids {
+                    Vec::new()
+                } else {
+                    crate::thread_image_references::metadata_refs(&turn_id, &item.payload)
+                };
                 // The cache stores the item ID on every fact. Bound the
                 // repeated ID size without capping the number of facts.
-                let records = extract_turn_metadata(item.payload, item.in_summary)
-                    .filter(|facts| facts.len() <= 1 || item_id.len() <= 256);
+                let mut records = extract_turn_metadata(item.payload, item.in_summary)
+                    .filter(|facts| facts.len() <= 1 || item_id.len() <= MAX_REPEATED_ID_BYTES);
+                if let Some(records) = &mut records {
+                    for reference in refs {
+                        match records.get_mut(reference.index as usize) {
+                            Some(ThreadTurnMetadataRecord::SteerInlineImage {
+                                image_ref, ..
+                            }) => *image_ref = Some(reference),
+                            Some(ThreadTurnMetadataRecord::GeneratedImage(image)) => {
+                                image.image_ref = Some(reference)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Ok(Contribution {
                     ordinal: item.ordinal,
                     item_id,

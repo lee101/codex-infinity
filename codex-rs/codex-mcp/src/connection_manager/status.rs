@@ -2,11 +2,22 @@
 
 use std::collections::HashMap;
 
+use codex_config::types::OAuthCredentialsStoreMode;
 use codex_protocol::mcp::McpServerConnectionStatus;
 
 use super::McpConnectionSet;
+use super::McpServerConnection;
 use crate::McpServerKey;
-use crate::server::McpServerConnectionIdentity;
+
+impl McpServerConnection {
+    async fn status(&self) -> McpServerConnectionStatus {
+        if self.startup_is_dormant() && !self.client.cancel_token.is_cancelled() {
+            McpServerConnectionStatus::NotStarted
+        } else {
+            self.client.connection_status().await
+        }
+    }
+}
 
 impl McpConnectionSet {
     pub(crate) fn has_failed_startup_for_retry(&self) -> bool {
@@ -23,8 +34,13 @@ impl McpConnectionSet {
         })
     }
 
-    /// Reads readiness without starting deferred clients or consulting the OAuth store.
-    pub(crate) async fn has_reusable_status_catalog(&self, key: &McpServerKey) -> bool {
+    /// The snapshot reader can await a startup the thread already requested.
+    /// Leave deferred clients that haven't been requested alone.
+    pub(crate) async fn has_reusable_status_catalog(
+        &self,
+        key: &McpServerKey,
+        requested_store: OAuthCredentialsStoreMode,
+    ) -> bool {
         let Some(view) = self.servers.get(key) else {
             return false;
         };
@@ -32,8 +48,11 @@ impl McpConnectionSet {
         connection
             .identity
             .as_ref()
-            .is_some_and(McpServerConnectionIdentity::has_fixed_status_credentials)
-            && connection.client.connection_status().await == McpServerConnectionStatus::Connected
+            .is_some_and(|identity| identity.has_fixed_status_credentials(requested_store))
+            && matches!(
+                connection.status().await,
+                McpServerConnectionStatus::Connected | McpServerConnectionStatus::Starting
+            )
     }
 
     pub(crate) async fn connection_statuses(
@@ -47,14 +66,7 @@ impl McpConnectionSet {
             .map(|name| (name.clone(), Status::Disabled))
             .collect::<HashMap<_, _>>();
         for (name, view) in &self.servers {
-            let connection = &view.connection;
-            let client = &connection.client;
-            let status = if connection.startup_is_dormant() && !client.cancel_token.is_cancelled() {
-                Status::NotStarted
-            } else {
-                client.connection_status().await
-            };
-            statuses.insert(name.to_owned(), status);
+            statuses.insert(name.to_owned(), view.connection.status().await);
         }
         statuses
     }

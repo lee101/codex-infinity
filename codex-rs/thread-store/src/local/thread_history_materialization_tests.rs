@@ -14,6 +14,9 @@ use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::CommandExecutionItem;
 use codex_protocol::items::CommandExecutionStatus;
+use codex_protocol::items::ContextCompactionItem;
+use codex_protocol::items::FunctionCallOutputItem;
+use codex_protocol::items::FunctionCallOutputKind;
 use codex_protocol::items::McpToolCallItem;
 use codex_protocol::items::McpToolCallStatus;
 use codex_protocol::items::TurnItem;
@@ -21,6 +24,8 @@ use codex_protocol::items::UserMessageItem;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputBody;
+use codex_protocol::models::ImageReference;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::parse_command::ParsedCommand;
@@ -42,8 +47,10 @@ use codex_protocol::realtime::RealtimeItem;
 use codex_protocol::realtime::RealtimeItemContent;
 use codex_protocol::realtime::RealtimeSessionOutcome;
 use codex_protocol::realtime::RealtimeTranscriptRole;
+use codex_protocol::user_input::UserInput;
 use codex_rollout::ResponseItemEnvelope;
 use codex_rollout::RolloutConfig;
+use codex_rollout::RolloutImageMode;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
 use codex_rollout::RolloutRecorder;
@@ -217,6 +224,7 @@ async fn split_homes_support_backfill_listing_and_paginated_history() {
                 cwd: Some(codex_home.clone()),
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Enabled,
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         })
         .await
@@ -239,6 +247,7 @@ async fn split_homes_support_backfill_listing_and_paginated_history() {
                     thread_id,
                     "turn-1",
                     TurnItem::AgentMessage(AgentMessageItem {
+                        file_environment: None,
                         moderation: None,
                         id: "agent-1".to_string(),
                         content: vec![AgentMessageContent::Text {
@@ -248,6 +257,8 @@ async fn split_homes_support_backfill_listing_and_paginated_history() {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 turn_completed("turn-1"),
@@ -334,6 +345,7 @@ async fn paginated_live_append_materializes_turn_items_and_state() {
                     thread_id,
                     "turn-1",
                     TurnItem::AgentMessage(AgentMessageItem {
+                        file_environment: None,
                         moderation: None,
                         id: "agent-1".to_string(),
                         content: vec![AgentMessageContent::Text {
@@ -343,6 +355,8 @@ async fn paginated_live_append_materializes_turn_items_and_state() {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 turn_completed("turn-1"),
@@ -461,6 +475,7 @@ async fn paginated_command_history_caps_aggregated_output() {
     let output = format!("head\n{}\ntail", "x".repeat(128 * 1024));
     let command = CommandExecutionItem {
         sandbox_type: None,
+        executor_environment_id: None,
         model_context: None,
         id: "exec-1".to_string(),
         plugin_id: None,
@@ -685,6 +700,7 @@ async fn paginated_realtime_items_materialize_separately_in_rollout_order() {
                     thread_id,
                     "turn-1",
                     TurnItem::AgentMessage(AgentMessageItem {
+                        file_environment: None,
                         moderation: None,
                         id: "agent-1".to_string(),
                         content: vec![AgentMessageContent::Text {
@@ -694,6 +710,8 @@ async fn paginated_realtime_items_materialize_separately_in_rollout_order() {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 RolloutItem::RealtimeItem(RealtimeItem {
@@ -830,6 +848,7 @@ async fn paginated_realtime_items_materialize_separately_in_rollout_order() {
             initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
             metadata: ThreadPersistenceMetadata {
+                rollout_image_mode: RolloutImageMode::Inline,
                 cwd: Some(home.path().to_path_buf()),
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Enabled,
@@ -909,6 +928,7 @@ async fn referenced_paginated_rollout_projects_inherited_ordinal_range() {
         child_id,
         Some(history_base),
         /*subagent_history_start_ordinal*/ None,
+        RolloutImageMode::Inline,
     )
     .await;
     store
@@ -989,6 +1009,122 @@ async fn referenced_paginated_rollout_projects_inherited_ordinal_range() {
     .await
     .expect("read child projection ordinal");
     assert_eq!((turn_ordinal, next_ordinal), (5, 8));
+
+    // Reopen the child first. Both its own turn and its inherited turn must be
+    // rebuilt, without truncating the parent at the fork boundary.
+    let _ = items_revision(&store, source_id).await;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id: source_id,
+            items: vec![
+                turn_started("later"),
+                user_message("later"),
+                turn_completed("later"),
+            ],
+        })
+        .await
+        .unwrap();
+    let turns = |thread_id| ListTurnsParams {
+        thread_id,
+        include_archived: false,
+        cursor: None,
+        page_size: 10,
+        sort_direction: SortDirection::Asc,
+        items_view: StoredTurnItemsView::NotLoaded,
+    };
+    let read = async |store: &LocalThreadStore, thread_id| {
+        let page = store.list_turns(turns(thread_id)).await.unwrap();
+        assert_eq!(page.turns.len(), 2);
+        serde_json::to_value(page.turns).unwrap()
+    };
+    let child = read(&store, child_id).await;
+    let parent = read(&store, source_id).await;
+    store.shutdown_thread(source_id).await.unwrap();
+    pool.close().await;
+    damage_history_index(&store).await;
+
+    let reopened = LocalThreadStore::new(store.config.clone(), store.state_db().await);
+    assert_eq!(read(&reopened, child_id).await, child);
+    let pool = reopened.thread_history_db().await.unwrap();
+    assert_eq!(
+        projection_state(pool, source_id).await.0,
+        source_end_byte_offset
+    );
+    pool.close().await;
+
+    // The fork only needed the prefix. Opening the parent after restart must
+    // still return its later turn without requiring another write.
+    let restarted = LocalThreadStore::new(test_config(home.path()), store.state_db().await);
+    let pool = restarted.thread_history_db().await.unwrap();
+    assert_eq!(projection_state(pool, child_id).await.1, next_ordinal);
+    assert_eq!(read(&restarted, child_id).await, child);
+    assert_eq!(read(&restarted, source_id).await, parent);
+
+    // An incomplete parent must not silently turn into a child-only page.
+    pool.close().await;
+    codex_state::backup_runtime_db_for_fresh_start(&store.config.sqlite.thread_history_db_path())
+        .await
+        .unwrap();
+    let original = fs::read(&source_path).unwrap();
+    let header = original
+        .split_inclusive(|byte| *byte == b'\n')
+        .next()
+        .unwrap();
+    fs::write(&source_path, header).unwrap();
+    let cold = LocalThreadStore::new(test_config(home.path()), store.state_db().await);
+    let err = cold.list_turns(turns(child_id)).await.unwrap_err();
+    assert!(err.to_string().contains("cutoff byte offset"), "{err}");
+    assert_eq!(fs::read(&source_path).unwrap(), header);
+    fs::write(&source_path, original).unwrap();
+    assert_eq!(read(&cold, child_id).await, child);
+}
+
+async fn damage_history_index(store: &LocalThreadStore) {
+    let pool = store.thread_history_db().await.unwrap();
+    let offset: i64 = sqlx::query_scalar(
+        "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name='idx_thread_turns_page'"
+    ).fetch_one(pool).await.unwrap();
+    pool.close().await;
+    let path = store.config.sqlite.thread_history_db_path();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[usize::try_from(offset).unwrap()] = 0;
+    fs::write(&path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn failed_backup_retries_without_replacing_another_stores_repair() {
+    let home = TempDir::new().unwrap();
+    let (store, thread_id) = readable_projection_store(home.path()).await;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![turn_started("saved"), turn_completed("saved")],
+        })
+        .await
+        .unwrap();
+    let params = ListTurnsParams {
+        thread_id,
+        include_archived: false,
+        cursor: None,
+        page_size: 1,
+        sort_direction: SortDirection::Desc,
+        items_view: StoredTurnItemsView::NotLoaded,
+    };
+    let read = async |s: &LocalThreadStore| {
+        serde_json::to_value(s.list_turns(params.clone()).await.unwrap().turns).unwrap()
+    };
+    let expected = read(&store).await;
+    damage_history_index(&store).await;
+    // Both stores use the cached startup check. Their first queries discover corruption.
+    let delayed = LocalThreadStore::new(store.config.clone(), store.state_db().await);
+    let peer = LocalThreadStore::new(store.config.clone(), store.state_db().await);
+    let backups = home.path().join("db-backups");
+    fs::write(&backups, "block backup").unwrap();
+    assert!(delayed.list_turns(params.clone()).await.is_err());
+    fs::remove_file(&backups).unwrap();
+    assert_eq!(read(&peer).await, expected);
+    assert_eq!(read(&delayed).await, expected);
+    assert_eq!(fs::read_dir(backups).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -1014,6 +1150,7 @@ async fn named_fork_boundaries_reject_invisible_and_noncanonical_turns() {
         child_id,
         history_base,
         /*subagent_history_start_ordinal*/ None,
+        RolloutImageMode::Inline,
     )
     .await;
     store
@@ -1191,38 +1328,100 @@ async fn paginated_fork_persists_empty_source() {
 }
 
 #[tokio::test]
-async fn paginated_fork_reads_compressed_shared_lineage_without_materializing() {
-    let home = TempDir::new().expect("temp dir");
+async fn paginated_fork_reads_compressed_shared_lineage_without_materializing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
     let store = projection_store(home.path()).await;
     let ancestor_thread_id = ThreadId::default();
-    create_paginated_thread(&store, ancestor_thread_id).await;
+    create_paginated_subagent_thread(
+        &store,
+        ancestor_thread_id,
+        /*history_base*/ None,
+        /*subagent_history_start_ordinal*/ None,
+        RolloutImageMode::BlobReferences,
+    )
+    .await;
     store
         .persist_thread(ancestor_thread_id, PersistContext::Standard)
-        .await
-        .expect("persist ancestor meta");
+        .await?;
+    let image_url = format!("data:image/png;base64,{}", "abcd".repeat(2048));
+    let input = UserInput::Image {
+        image: ImageReference::Inline {
+            image_url: image_url.clone().into(),
+        },
+        detail: None,
+    };
+    let expected_content = serde_json::json!([
+        {"type": "input_text", "text": "inherited ancestor message"},
+        {"type": "input_image", "image_url": image_url},
+    ]);
+    let message: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "message", "role": "user", "content": expected_content,
+    }))?;
     store
         .append_items(AppendThreadItemsParams {
             thread_id: ancestor_thread_id,
             items: vec![
                 turn_started("ancestor-turn"),
-                user_message("inherited ancestor message"),
+                RolloutItem::ResponseItem(message.into()),
+                completed_item(
+                    ancestor_thread_id,
+                    "ancestor-turn",
+                    TurnItem::UserMessage(UserMessageItem {
+                        id: "user-1".to_string(),
+                        client_id: None,
+                        content: vec![input.clone()],
+                    }),
+                ),
                 turn_completed("ancestor-turn"),
             ],
         })
-        .await
-        .expect("append ancestor turn");
-    let ancestor_path = store
-        .live_rollout_path(ancestor_thread_id)
-        .await
-        .expect("ancestor rollout path");
+        .await?;
+    let ancestor_path = store.live_rollout_path(ancestor_thread_id).await?;
     let ancestor_base = prepare_paginated_fork(&store, ancestor_thread_id, ForkBoundary::Latest)
         .await
         .history_base
         .expect("ancestor prefix");
-    store
-        .shutdown_thread(ancestor_thread_id)
-        .await
-        .expect("shutdown ancestor");
+    assert!(!fs::read_to_string(&ancestor_path)?.contains(&image_url));
+    let summary = store
+        .list_turns(ListTurnsParams {
+            thread_id: ancestor_thread_id,
+            include_archived: false,
+            cursor: None,
+            page_size: 1,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::Summary,
+        })
+        .await?;
+    assert_eq!(
+        summary.turns[0].items[0].payload,
+        ThreadItemPayload::UserMessage {
+            id: "user-1".to_string(),
+            client_id: None,
+            content: vec![input.into()],
+        }
+    );
+
+    store.shutdown_thread(ancestor_thread_id).await?;
+    // Readers restore existing images even after new writes are disabled.
+    let store = projection_store(home.path()).await;
+    let original = store
+        .read_original_history(
+            ancestor_thread_id,
+            crate::OriginalHistoryRequest::Range {
+                start: HistoryPosition {
+                    thread_id: ancestor_thread_id,
+                    end_byte_offset: 0,
+                    end_ordinal_exclusive: 0,
+                },
+                end: ancestor_base,
+            },
+        )
+        .await?;
+    assert_eq!(
+        serde_json::to_value(&original.items[2].item)?["payload"]["content"],
+        expected_content
+    );
 
     // A standalone source still becomes plain before its first shared reference, so the default
     // mode does not introduce compressed lineages that older readers cannot follow.
@@ -1241,12 +1440,12 @@ async fn paginated_fork_reads_compressed_shared_lineage_without_materializing() 
         source_thread_id,
         Some(ancestor_base),
         /*subagent_history_start_ordinal*/ None,
+        RolloutImageMode::Inline,
     )
     .await;
     store
         .persist_thread(source_thread_id, PersistContext::Standard)
-        .await
-        .expect("persist source meta");
+        .await?;
     store
         .append_items(AppendThreadItemsParams {
             thread_id: source_thread_id,
@@ -1256,26 +1455,15 @@ async fn paginated_fork_reads_compressed_shared_lineage_without_materializing() 
                 turn_completed("source-turn"),
             ],
         })
-        .await
-        .expect("append source turn");
-    let source_path = store
-        .live_rollout_path(source_thread_id)
-        .await
-        .expect("source rollout path");
-    store
-        .shutdown_thread(source_thread_id)
-        .await
-        .expect("shutdown source");
+        .await?;
+    let source_path = store.live_rollout_path(source_thread_id).await?;
+    store.shutdown_thread(source_thread_id).await?;
     let ancestor_compressed_path = ancestor_path.with_extension("jsonl.zst");
     let source_compressed_path = source_path.with_extension("jsonl.zst");
     compress_rollout(ancestor_path.as_path());
     compress_rollout(source_path.as_path());
-    let ancestor_modified = fs::metadata(&ancestor_compressed_path)
-        .and_then(|metadata| metadata.modified())
-        .expect("read compressed ancestor timestamp");
-    let source_modified = fs::metadata(&source_compressed_path)
-        .and_then(|metadata| metadata.modified())
-        .expect("read compressed source timestamp");
+    let ancestor_modified = fs::metadata(&ancestor_compressed_path)?.modified()?;
+    let source_modified = fs::metadata(&source_compressed_path)?.modified()?;
 
     let (first, second) = tokio::join!(
         prepare_paginated_fork(&store, source_thread_id, ForkBoundary::Latest),
@@ -1286,18 +1474,18 @@ async fn paginated_fork_reads_compressed_shared_lineage_without_materializing() 
     assert!(ancestor_compressed_path.exists());
     assert!(source_compressed_path.exists());
     assert_eq!(
-        fs::metadata(&ancestor_compressed_path)
-            .and_then(|metadata| metadata.modified())
-            .expect("read compressed ancestor timestamp"),
+        fs::metadata(&ancestor_compressed_path)?.modified()?,
         ancestor_modified
     );
     assert_eq!(
-        fs::metadata(&source_compressed_path)
-            .and_then(|metadata| metadata.modified())
-            .expect("read compressed source timestamp"),
+        fs::metadata(&source_compressed_path)?.modified()?,
         source_modified
     );
     for prepared in [first, second] {
+        assert_eq!(
+            serde_json::to_value(&prepared.model_context[2])?["payload"]["content"],
+            expected_content
+        );
         assert!(matches!(
             prepared.model_context.first(),
             Some(RolloutItem::SessionMeta(meta)) if meta.meta.id == source_thread_id
@@ -1311,13 +1499,13 @@ async fn paginated_fork_reads_compressed_shared_lineage_without_materializing() 
     }
 
     // Skipping materialization must not allow a reference that cannot be resolved inside this home.
-    let external_home = TempDir::new().expect("external temp dir");
+    let external_home = TempDir::new()?;
     let external_path = external_home.path().join(
         source_compressed_path
             .file_name()
             .expect("source rollout filename"),
     );
-    fs::rename(&source_compressed_path, &external_path).expect("move shared source outside home");
+    fs::rename(&source_compressed_path, &external_path)?;
     store
         .resume_thread(ResumeThreadParams {
             history_revision: None,
@@ -1326,13 +1514,13 @@ async fn paginated_fork_reads_compressed_shared_lineage_without_materializing() 
             history: None,
             include_archived: true,
             metadata: ThreadPersistenceMetadata {
+                rollout_image_mode: RolloutImageMode::Inline,
                 cwd: Some(home.path().to_path_buf()),
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Enabled,
             },
         })
-        .await
-        .expect("resume external shared source");
+        .await?;
     let error = store
         .prepare_fork(PrepareForkParams {
             thread_id: source_thread_id,
@@ -1344,10 +1532,8 @@ async fn paginated_fork_reads_compressed_shared_lineage_without_materializing() 
         error,
         crate::ThreadStoreError::InvalidRequest { message } if message.contains("must be in Codex home")
     ));
-    store
-        .shutdown_thread(source_thread_id)
-        .await
-        .expect("shutdown external source");
+    store.shutdown_thread(source_thread_id).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -1377,6 +1563,7 @@ async fn cancelled_fork_keeps_source_reserved_until_lineage_resolution_finishes(
         source_thread_id,
         Some(ancestor_base),
         /*subagent_history_start_ordinal*/ None,
+        RolloutImageMode::Inline,
     )
     .await;
     store
@@ -1497,6 +1684,7 @@ async fn prepared_fork_reserves_source_until_child_reference_is_durable() {
         child_thread_id,
         Some(history_base),
         /*subagent_history_start_ordinal*/ None,
+        RolloutImageMode::Inline,
     )
     .await;
     store
@@ -1525,6 +1713,7 @@ async fn subagent_prefix_advances_projection_without_materializing_history() {
         thread_id,
         /*history_base*/ None,
         /*subagent_history_start_ordinal*/ Some(5),
+        RolloutImageMode::Inline,
     )
     .await;
     store
@@ -1880,7 +2069,8 @@ async fn committed_projection_delivers_all_items_in_one_batch() {
     assert_eq!(
         store
             .completed_turn_metadata(
-                thread_id, "turn", /*start*/ 1, /*end*/ 43, /*count*/ 41
+                thread_id, "turn", /*start*/ 1, /*end*/ 43, /*count*/ 41,
+                /*prompt_id*/ None
             )
             .await
             .unwrap(),
@@ -1903,7 +2093,7 @@ async fn terminal_turn_does_not_change_after_later_records() {
         })
         .await
         .expect("append terminal turn");
-    let metadata_position = async || {
+    let metadata_source = async || {
         store
             .list_turns_with_sources(
                 ListTurnsParams {
@@ -1915,13 +2105,14 @@ async fn terminal_turn_does_not_change_after_later_records() {
                     items_view: StoredTurnItemsView::Summary,
                 },
                 /*turn_id*/ None,
+                crate::ImageHydration::Eager,
             )
             .await
             .unwrap()
             .turns[0]
-            .metadata_position
+            .metadata_source
     };
-    assert_eq!(metadata_position().await, Some(2));
+    assert_eq!(metadata_source().await, Some((thread_id, 2)));
     // Persist the edit before projecting it, as can happen while the writer is busy.
     let (recorder, _, _) = crate::local::live_writer::live_writer_parts(&store, thread_id)
         .await
@@ -1942,12 +2133,12 @@ async fn terminal_turn_does_not_change_after_later_records() {
         .await
         .expect("append later records");
     recorder.flush().await.expect("flush unprojected history");
-    assert_eq!(metadata_position().await, Some(2));
+    assert_eq!(metadata_source().await, Some((thread_id, 2)));
     store
         .persist_thread(thread_id, PersistContext::Standard)
         .await
         .expect("project later records");
-    assert_eq!(metadata_position().await, None);
+    assert_eq!(metadata_source().await, None);
 
     let pool = codex_state::open_thread_history_db(&codex_state::SqliteConfig::new_for_testing(
         home.path().abs(),
@@ -2102,11 +2293,34 @@ WHERE thread_id = ? AND turn_id = ?
         })
         .await
         .expect("append delayed turn lifecycle");
+    let (_, start) = projection_state(&pool, thread_id).await;
+    let output = |turn_id: &str, id: &str, text: &str, kind| {
+        completed_item(
+            thread_id,
+            turn_id,
+            TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+                id: id.into(),
+                kind: Some(kind),
+                is_steer: false,
+                namespace: Some("codex_app".into()),
+                name: "send_message_to_thread".into(),
+                output: FunctionCallOutputBody::Text(text.into()),
+            }),
+        )
+    };
     store
         .append_items(AppendThreadItemsParams {
             thread_id,
             items: vec![
                 turn_started("turn-2"),
+                // Neither an ordinary receipt nor a later delivery opens the turn.
+                output(
+                    "turn-2",
+                    "receipt",
+                    "<codex_delegation><source_thread_id>source</source_thread_id><input>Message delivered.</input></codex_delegation>",
+                    FunctionCallOutputKind::ToolResult,
+                ),
+                output("turn-2", "later", "Hi", FunctionCallOutputKind::Delegation),
                 completed_item(
                     thread_id,
                     "turn-2",
@@ -2127,17 +2341,53 @@ WHERE thread_id = ? AND turn_id = ?
                     agent_message("partial-2", MessagePhase::PartialAnswer),
                 ),
                 turn_completed("turn-2"),
+                turn_started("turn-3"),
+                completed_item(
+                    thread_id,
+                    "turn-3",
+                    TurnItem::ContextCompaction(ContextCompactionItem::new()),
+                ),
+                completed_item(
+                    thread_id,
+                    "turn-3",
+                    TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+                        id: "scheduled".into(),
+                        kind: None,
+                        is_steer: false,
+                        namespace: Some("agent".into()),
+                        name: "automation_run".into(),
+                        output: FunctionCallOutputBody::Text(
+                            "<heartbeat>Prepare Monday's report.</heartbeat>".into(),
+                        ),
+                    }),
+                ),
+                turn_completed("turn-3"),
+                turn_started("turn-4"),
+                output("turn-4", "automation", "Run checks.", FunctionCallOutputKind::Automation),
+                turn_completed("turn-4"),
+                turn_started("turn-5"),
+                output("turn-5", "assignment", "Review results.", FunctionCallOutputKind::Delegation),
+                turn_completed("turn-5"),
             ],
         })
         .await
-        .expect("append turn without a final answer");
+        .expect("append turns without final answers");
+
+    // The worker may skip the first tool output only if the summary actually includes it.
+    let count = 5;
+    let end = start + count + 1;
+    let completion = |prompt_id| {
+        store.completed_turn_metadata(thread_id, "turn-2", start, end, count, Some(prompt_id))
+    };
+    assert_eq!(completion("user-2").await.unwrap(), Some((end, None)));
+    assert_eq!(completion("receipt").await.unwrap(), None);
 
     let summary = store
         .list_turns(ListTurnsParams {
             thread_id,
             include_archived: false,
             cursor: None,
-            page_size: 2,
+            page_size: 5,
             sort_direction: SortDirection::Asc,
             items_view: StoredTurnItemsView::Summary,
         })
@@ -2160,6 +2410,9 @@ WHERE thread_id = ? AND turn_id = ?
         vec![
             ("turn-1", vec!["user-1", "final-1"]),
             ("turn-2", vec!["user-2"]),
+            ("turn-3", vec!["scheduled"]),
+            ("turn-4", vec!["automation"]),
+            ("turn-5", vec!["assignment"]),
         ]
     );
 }
@@ -2726,9 +2979,21 @@ async fn catch_up_preserves_committed_batches_on_reader_or_writer_failure() {
         .execute(&pool)
         .await
         .expect("reject replay of committed rows");
-        super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        // A cold read must continue the interrupted replay from its durable checkpoint.
+        let _ = items_revision(&store, thread_id).await;
+        let cold = LocalThreadStore::new(test_config(home.path()), store.state_db().await);
+        let page = cold
+            .list_turns(ListTurnsParams {
+                thread_id,
+                include_archived: false,
+                cursor: None,
+                page_size: 1,
+                sort_direction: SortDirection::Desc,
+                items_view: StoredTurnItemsView::NotLoaded,
+            })
             .await
-            .expect("retry uncommitted suffix");
+            .unwrap();
+        assert_eq!(page.turns[0].turn_id, "turn-2049");
         let turn_count =
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM thread_turns WHERE thread_id = ?")
                 .bind(thread_id.to_string())
@@ -3308,7 +3573,11 @@ async fn projection_store(codex_home: &Path) -> LocalThreadStore {
 
 async fn create_paginated_thread(store: &LocalThreadStore, thread_id: ThreadId) {
     create_paginated_subagent_thread(
-        store, thread_id, /*history_base*/ None, /*subagent_history_start_ordinal*/ None,
+        store,
+        thread_id,
+        /*history_base*/ None,
+        /*subagent_history_start_ordinal*/ None,
+        RolloutImageMode::Inline,
     )
     .await;
 }
@@ -3332,6 +3601,7 @@ async fn create_paginated_subagent_thread(
     thread_id: ThreadId,
     history_base: Option<HistoryPosition>,
     subagent_history_start_ordinal: Option<u64>,
+    rollout_image_mode: RolloutImageMode,
 ) {
     store
         .create_thread(CreateThreadParams {
@@ -3361,6 +3631,7 @@ async fn create_paginated_subagent_thread(
                 cwd: Some(std::env::current_dir().expect("cwd")),
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Enabled,
+                rollout_image_mode,
             },
         })
         .await
@@ -3450,6 +3721,7 @@ fn completed_item(thread_id: ThreadId, turn_id: &str, item: TurnItem) -> Rollout
 
 fn agent_message(id: &str, phase: MessagePhase) -> TurnItem {
     TurnItem::AgentMessage(AgentMessageItem {
+        file_environment: None,
         moderation: None,
         id: id.to_string(),
         content: vec![AgentMessageContent::Text {
@@ -3459,6 +3731,8 @@ fn agent_message(id: &str, phase: MessagePhase) -> TurnItem {
         memory_citation: None,
         delivery: None,
         questions: None,
+        content_format: None,
+        rendering: None,
     })
 }
 
@@ -3688,6 +3962,7 @@ async fn live_paginated_history_is_readable_before_metadata_is_indexed()
                 cwd: Some(home.path().to_path_buf()),
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Enabled,
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         })
         .await?;

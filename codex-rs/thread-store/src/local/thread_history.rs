@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 
 use codex_app_server_protocol::ThreadHistoryChangeSet;
 use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStatus;
 use codex_protocol::ThreadId;
 use codex_protocol::models::MessagePhase;
@@ -13,6 +14,7 @@ use super::LocalThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
+mod images;
 mod page_segments;
 mod read;
 mod realtime;
@@ -22,6 +24,7 @@ mod segment_paging;
 mod turn_lookup;
 pub(super) mod turn_sources;
 
+pub use images::ImageHydration;
 pub(super) use read::list_items;
 pub(super) use read::list_turns;
 pub(super) use read::read_history_head;
@@ -33,11 +36,12 @@ pub(super) use realtime_stream::load_realtime_session_head;
 pub(super) use search::search_thread_occurrences;
 pub(super) use turn_lookup::find_source_turn;
 pub(super) use turn_lookup::find_visible_turn;
-pub(super) use turn_lookup::first_user_preview;
+pub(super) use turn_lookup::first_message_preview;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct TurnReadOptions<'a> {
     pub include_sources: bool,
+    pub images: ImageHydration,
     pub turn_id: Option<&'a str>,
 }
 
@@ -596,23 +600,36 @@ ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
         .await
         .map_err(thread_history_error)?;
 
-        // Keep summary item IDs on the turn row so reads do not need to scan every item in the
-        // turn.
+        // The historical first_user_item_id column points at the opening prompt.
+        // Only pre-turn compaction can precede a delivered prompt.
         match &item.payload {
-            ThreadItemPayload::UserMessage { .. } => {
+            ThreadItemPayload::UserMessage { .. }
+            | ThreadItemPayload::FunctionCallOutput { .. } => {
+                let user = matches!(item.payload, ThreadItemPayload::UserMessage { .. });
+                if !user && !TurnItemsView::is_delivered_prompt(&item.payload) {
+                    continue;
+                }
                 sqlx::query(
                     r#"
 UPDATE thread_turns
-SET first_user_item_id = COALESCE(first_user_item_id, ?)
-WHERE thread_id = ?
-  AND turn_id = ?
+SET first_user_item_id = ?1
+WHERE thread_id = ?2
+  AND turn_id = ?3
+  AND first_user_item_id IS NULL
   AND rollout_end_ordinal IS NULL
   AND status = 'inProgress'
+  AND (?4 OR NOT EXISTS (
+    SELECT 1 FROM thread_items
+    WHERE thread_id = ?2 AND turn_id = ?3 AND rollout_ordinal < ?5
+      AND item_type <> 'contextCompaction'
+  ))
                     "#,
                 )
                 .bind(item_id.as_str())
                 .bind(thread_id)
                 .bind(change.turn_id.as_str())
+                .bind(user)
+                .bind(rollout_ordinal)
                 .execute(&mut **transaction)
                 .await
                 .map_err(thread_history_error)?;
@@ -643,7 +660,6 @@ WHERE thread_id = ?
                 ..
             }
             | ThreadItemPayload::HookPrompt { .. }
-            | ThreadItemPayload::FunctionCallOutput { .. }
             | ThreadItemPayload::Plan { .. }
             | ThreadItemPayload::Reasoning { .. }
             | ThreadItemPayload::CommandExecution { .. }
@@ -679,9 +695,13 @@ fn sqlite_integer(value: u64, field: &str) -> ThreadStoreResult<i64> {
     })
 }
 
-fn thread_history_error(err: impl std::fmt::Display) -> ThreadStoreError {
-    ThreadStoreError::Internal {
-        message: format!("failed to access thread history: {err}"),
+fn thread_history_error(err: impl std::error::Error + Send + Sync + 'static) -> ThreadStoreError {
+    let err = err.into();
+    let message = format!("failed to access thread history: {err}");
+    if codex_state::is_sqlite_corruption_error(&err) {
+        ThreadStoreError::HistoryCorrupt { message }
+    } else {
+        ThreadStoreError::Internal { message }
     }
 }
 

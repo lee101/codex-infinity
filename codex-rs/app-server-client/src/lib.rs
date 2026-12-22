@@ -11,7 +11,7 @@
 //! - Typed caller-provided startup identity (`SessionSource` + client name).
 //! - Typed and raw request/notification dispatch.
 //! - Server request resolution and rejection.
-//! - Ordered, lossless event consumption that cannot block request processing.
+//! - Ordered transcript delivery that cannot block request processing.
 //! - Bounded graceful shutdown with abort fallback.
 //!
 //! The facade interposes a worker task between the caller and the underlying
@@ -19,6 +19,7 @@
 //! bridging async `mpsc` channels on both sides. Commands and the underlying
 //! runtime remain bounded; the local consumer event queue is unbounded so
 //! unread notifications cannot prevent request responses from being delivered.
+//! Optional MCP progress has a separate bound and coalesces per pending call.
 
 mod cloud;
 pub mod cloud_backend;
@@ -27,6 +28,7 @@ pub use codex_cloud_client::ProjectEnvironment;
 pub use codex_cloud_client::SavedEnvironment;
 mod path;
 use codex_app_server_remote_client as remote;
+use codex_app_server_remote_client::event_queue;
 mod remote_addr;
 pub use cloud::CLOUD_RECOVERY_NETWORK_BLOCKED;
 pub use cloud::CloudClient;
@@ -47,10 +49,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use codex_app_server::app_server_control_socket_path;
+pub use codex_app_server::cli_voice_gateway;
 pub use codex_app_server::in_process::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 pub use codex_app_server::in_process::EmbeddedNetworkPolicy;
+pub use codex_app_server::in_process::EmbeddedStorage;
 pub use codex_app_server::in_process::InProcessServerEvent;
 use codex_app_server::in_process::InProcessStartArgs;
+pub use codex_app_server::in_process::LocalStateDbStartupError;
 use codex_app_server::in_process::LogDbLayer;
 pub use codex_app_server::in_process::StateDbHandle;
 pub use codex_app_server::in_process::ThreadPermissions;
@@ -264,7 +269,7 @@ enum ClientCommand {
 pub struct InProcessAppServerClient {
     command_tx: mpsc::Sender<ClientCommand>,
     thread_permissions_reader: ThreadPermissionsReader,
-    event_rx: mpsc::UnboundedReceiver<InProcessServerEvent>,
+    event_rx: event_queue::Receiver<InProcessServerEvent>,
     worker_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -303,6 +308,21 @@ impl InProcessAppServerClient {
     /// The returned client is ready for requests and ordered event consumption.
     /// Request queues remain bounded without blocking on unread notifications.
     pub async fn start(args: InProcessClientStartArgs) -> IoResult<Self> {
+        Self::start_inner(args, /*storage*/ None).await
+    }
+
+    /// Start an embedded connection with storage managed by app-server.
+    pub async fn start_with_local_storage(
+        args: InProcessClientStartArgs,
+        storage: &mut EmbeddedStorage,
+    ) -> IoResult<Self> {
+        Self::start_inner(args, Some(storage)).await
+    }
+
+    async fn start_inner(
+        args: InProcessClientStartArgs,
+        storage: Option<&mut EmbeddedStorage>,
+    ) -> IoResult<Self> {
         let prefer_search_mcp = args.experimental_api
             && matches!(
                 args.session_source,
@@ -310,16 +330,17 @@ impl InProcessAppServerClient {
             )
             && args.config.features.enabled(Feature::PreferSearchMcp);
         let channel_capacity = args.channel_capacity.max(1);
-        let mut handle =
-            codex_app_server::in_process::start(args.into_runtime_start_args()).await?;
+        let args = args.into_runtime_start_args();
+        let mut handle = match storage {
+            Some(storage) => Box::pin(storage.start(args)).await?,
+            None => codex_app_server::in_process::start(args).await?,
+        };
         let request_sender = handle.sender();
         let thread_permissions_reader = handle.thread_permissions_reader();
         let (command_tx, mut command_rx) = mpsc::channel::<ClientCommand>(channel_capacity);
-        // e9996ec62a preserved transcript events by awaiting a bounded queue, but that can
-        // deadlock a foreground request whose response is behind unread notifications.
-        // Match the remote-client fix in 79ea57715636: only this local consumer queue is
-        // unbounded; commands and the embedded runtime stay bounded and events remain ordered.
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<InProcessServerEvent>();
+        // As on the remote client, unread events cannot block request replies.
+        // Only optional MCP progress is coalesced and bounded.
+        let (event_tx, event_rx) = event_queue::channel(channel_capacity);
 
         let worker_handle = tokio::spawn(async move {
             let mut event_stream_enabled = true;
@@ -531,7 +552,7 @@ impl InProcessAppServerClient {
 
     /// Returns the next in-process event, or `None` when worker exits.
     ///
-    /// Events remain ordered and are retained while callers await requests.
+    /// Transcript events remain ordered. Unread MCP progress keeps only the latest status per call.
     pub async fn next_event(&mut self) -> Option<InProcessServerEvent> {
         self.event_rx.recv().await
     }
@@ -663,10 +684,10 @@ impl InProcessAppServerRequestHandle {
 
 impl AppServerRequestHandle {
     /// Lists linked skills and ChatGPT skill names for the selected Cloud account.
-    /// A missing inventory means discovery failed but the account was reverified.
+    /// Missing sources failed discovery but the account was reverified.
     pub async fn cloud_account_skills(
         &self,
-    ) -> color_eyre::eyre::Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+    ) -> color_eyre::eyre::Result<codex_core_plugins::remote::AccountSkillCatalog> {
         match self {
             Self::Cloud(handle) => handle.uploaded_skills().await,
             Self::InProcess(_) | Self::Remote(_) => {
@@ -874,6 +895,7 @@ impl AppServerClient {
 #[cfg(test)]
 mod tests {
     mod cli_search_tests;
+    mod progress_tests;
     #[path = "reply_tests.rs"]
     mod replies;
     use super::*;
@@ -1155,6 +1177,7 @@ mod tests {
                 turn_id: "turn".to_string(),
                 item_id: "item".to_string(),
                 delta: delta.to_string(),
+                delta_encoded: None,
             },
         )
     }
@@ -1165,6 +1188,7 @@ mod tests {
                 "thread".to_string(),
                 "turn".to_string(),
                 codex_app_server_protocol::ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "item".to_string(),
                     text: text.to_string(),
@@ -1172,6 +1196,7 @@ mod tests {
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0,
@@ -2173,7 +2198,7 @@ mod tests {
     #[tokio::test]
     async fn next_event_surfaces_lagged_markers() {
         let (command_tx, _) = mpsc::channel(1);
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = event_queue::channel(/*progress_capacity*/ 1);
         let worker_handle = tokio::spawn(async {});
         event_tx
             .send(InProcessServerEvent::Lagged { skipped: 3 })
@@ -2277,7 +2302,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let (command_tx, mut command_rx) = mpsc::channel(1);
-        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = event_queue::channel(/*progress_capacity*/ 1);
         let completed = Arc::new(AtomicBool::new(false));
         let worker_completed = Arc::clone(&completed);
         let worker_handle = tokio::spawn(async move {

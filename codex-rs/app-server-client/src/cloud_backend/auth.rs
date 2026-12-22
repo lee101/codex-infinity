@@ -40,7 +40,7 @@ pub(crate) struct CloudPluginCatalog {
 impl CloudPluginCatalog {
     pub(crate) async fn uploaded_skills(
         &self,
-    ) -> Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+    ) -> Result<codex_core_plugins::remote::AccountSkillCatalog> {
         let account_changed =
             |_| eyre!("Your ChatGPT sign-in changed. Reopen Cloud to load skills.");
         let catalog = self
@@ -52,7 +52,7 @@ impl CloudPluginCatalog {
         self.current_auth().await.map_err(account_changed)?;
         Ok(response
             .inspect_err(|_| tracing::warn!("Cloud skill discovery failed"))
-            .ok())
+            .unwrap_or_default())
     }
 
     pub(crate) fn supports_recovery(&self) -> bool {
@@ -62,14 +62,19 @@ impl CloudPluginCatalog {
     /// Preview clients remain bound to their original token even when the independent
     /// plugin catalog can use refreshed credentials for the same account.
     pub(crate) async fn bound_login_is_current(&self) -> bool {
-        if self.login.permit.check().is_err() {
-            return false;
-        }
-        let current = self.current_auth().await.is_ok_and(|auth| {
-            auth.get_token()
-                .is_ok_and(|token| token == self.login.token)
-        });
-        current && self.login.permit.check().is_ok()
+        self.current_token_matches(&self.login.token).await
+    }
+
+    /// Require the exact saved credential, including after a refresh for the same login.
+    pub(crate) async fn current_token_matches(&self, token: &str) -> bool {
+        self.current_token().await.is_ok_and(|saved| saved == token)
+    }
+
+    pub(super) async fn current_token(&self) -> Result<String> {
+        self.login.permit.check()?;
+        let token = self.current_auth().await?.get_token()?;
+        self.login.permit.check()?;
+        Ok(token)
     }
 
     pub(super) async fn builtin_skill_files(&self, uris: &[String]) -> Result<Vec<String>> {
@@ -196,6 +201,8 @@ fn device_client_requirements(
     requirements.allowed_web_search_modes = None;
     requirements.computer_use = None;
     requirements.windows = None;
+    // Cloud rejects workload identity. Local grant routes cannot affect its login.
+    requirements.workload_grants = None;
     let mut remaining = requirements.clone();
     remaining.allowed_login_methods = None;
     remaining.allowed_chatgpt_workspaces = None;

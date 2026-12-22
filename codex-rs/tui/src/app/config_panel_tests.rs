@@ -73,13 +73,28 @@ async fn reasoning_summary_saves_explicit_auto_for_new_chats() -> Result<()> {
         Some((server.backend_id(), Some(ReasoningSummary::Auto)))
     );
 
-    std::fs::write(&path, "model_reasoning_summary = 'detailed'\n")?;
+    std::fs::write(&path, "model_reasoning_summary = 'concise'\n")?;
+    app.config = app
+        .rebuild_config_for_cwd(app.config.cwd.to_path_buf())
+        .await?;
+    std::fs::write(
+        &path,
+        "default_permissions = 'server-only'\nmodel_reasoning_summary = 'detailed'\n",
+    )?;
     app.update_reasoning_summary(&server, Some(ReasoningSummary::Concise))
         .await;
     assert_eq!(
         app.chat_widget.config_panel_reasoning_summary,
         Some((server.backend_id(), Some(ReasoningSummary::Detailed)))
     );
+    let panel = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+    insta::assert_snapshot!(panel.lines().find(|line| line.contains("Saved")).unwrap().trim(),
+        @"Saved · overridden by config or launch setting");
+    app.update_reasoning_summary(&server, Some(ReasoningSummary::Detailed))
+        .await;
+    let panel = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+    insta::assert_snapshot!(panel.lines().find(|line| line.contains("Saved")).unwrap().trim(),
+        @"Saved · new chats may use cached settings if reload fails");
     server.shutdown().await?;
     Ok(())
 }
@@ -200,7 +215,41 @@ async fn config_toggle_save_uses_host_config_and_applies_live_while_offline() ->
         (&session_cwd, &session_cwd),
     );
 
+    std::fs::write(
+        local_cwd.join(".codex/config.toml"),
+        "show_raw_agent_reasoning = true\n",
+    )?;
+    let (_, show_raw_agent_reasoning) = app.load_local_settings().await?;
+    assert!(!show_raw_agent_reasoning);
+
     app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_center_auto_close_saves_and_applies_immediately() -> Result<()> {
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.chat_widget.open_config_panel();
+    app.chat_widget.handle_key_event(KeyCode::Char('/').into());
+    app.chat_widget.handle_paste("agents sidebar".into());
+
+    for enabled in [true, false] {
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let preference = next_config_preference(&mut events)?;
+        app.save_config_preference(&mut tui, preference).await;
+
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(
+            &app.local_settings.user_config_path,
+        )?)?;
+        assert_eq!(
+            (
+                saved["tui"]["close_command_center_on_chat_switch"].as_bool(),
+                app.local_settings.tui.close_command_center_on_chat_switch,
+            ),
+            (Some(enabled), enabled),
+        );
+    }
     Ok(())
 }
 

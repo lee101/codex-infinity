@@ -1,7 +1,14 @@
 //! Path normalization, replacement, metadata inspection, symlink resolution, and atomic writes.
 
+#[cfg(windows)]
+pub mod windows_private;
+
 pub(crate) mod env;
 pub use env::is_wsl;
+mod regular_file;
+pub use regular_file::RegularFileMode;
+pub use regular_file::open_regular_file;
+pub use regular_file::validate_regular_file;
 mod system_commands;
 #[cfg(target_os = "linux")]
 pub use system_commands::linux_system_executable;

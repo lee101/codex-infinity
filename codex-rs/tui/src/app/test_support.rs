@@ -84,15 +84,16 @@ impl App {
         let source = self
             .current_displayed_thread_id()
             .expect("displayed thread");
-        let path = codex_utils_path_uri::PathUri::from_abs_path(&self.config.cwd.join(name));
+        let original = codex_app_server_client::AppServerPath::from_app_server(name);
+        let cwd = codex_utils_path_uri::PathUri::from_abs_path(&self.config.cwd);
+        let path = crate::app_server_session::fs::resolve_preview_path(&original, &cwd)?;
+        let target = crate::markdown_render::FileLink {
+            path: name.into(),
+            location: None,
+        }
+        .target();
         boxed_future!(self.open_resolved_document(
-            tui,
-            server,
-            source,
-            codex_app_server_client::AppServerPath::from_app_server(name),
-            path,
-            /*location*/ None,
-            /*focus*/ true,
+            tui, server, source, original, path, target, /*focus*/ true,
         ))
         .await?;
         Ok(self.visible_sidebar_tab().expect("focused document"))
@@ -171,6 +172,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         backend_registry: Default::default(),
         local_settings: chat_widget.local_settings.clone(),
         app_event_tx,
+        model_offers: Default::default(),
         thread_views: ThreadViews::new(Default::default(), chat_widget),
         workspace_command_runner: None,
         backend_preference_context: backend_selection::BackendPreferenceContext::new(
@@ -180,7 +182,6 @@ pub(crate) async fn make_test_app() -> Box<App> {
         launch_cwd: config.cwd.to_path_buf(),
         runtime_working_directory_override: None,
         config,
-        state_db: None,
         realtime_call_client: Arc::default(),
         cli_kv_overrides: Vec::new(),
         harness_overrides: ConfigOverrides::default(),
@@ -204,6 +205,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         auto_next_steps: false,
         auto_next_idea: false,
         auto_next_goal: false,
+        tui_log_dir: Default::default(),
         feedback: codex_feedback::CodexFeedback::new(),
         feedback_audience: FeedbackAudience::External,
         environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
@@ -251,8 +253,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         rate_limit_refresh_state: Default::default(),
         pending_mcp_login_start: None,
         active_mcp_login_ids: HashMap::new(),
-        pending_plugin_enabled_writes: HashMap::new(),
-        pending_hook_enabled_writes: HashMap::new(),
+        pending_toggles: Default::default(),
         _test_codex_home: test_codex_home,
     })
 }

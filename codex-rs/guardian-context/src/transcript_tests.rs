@@ -12,6 +12,7 @@ use codex_protocol::models::LocalShellStatus;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 
 use super::ConversationTranscriptConfig;
 use super::ConversationTranscriptEntry;
@@ -22,9 +23,11 @@ use super::MANUAL_APPROVAL_DEVELOPER_PREFIX;
 use super::TranscriptEntryLimits;
 use crate::ContextSection;
 use crate::ContextTarget;
+use crate::HistoryScope;
 use crate::SectionInput;
 use crate::collect_transcript;
 use crate::default_registry;
+use crate::registry_tests::ActorHistory;
 use crate::truncate_text;
 
 fn transcript_config() -> ConversationTranscriptConfig {
@@ -474,6 +477,15 @@ fn registered_transcript_filters_roles_and_preserves_node_repl_tool_attribution(
             items: collect_transcript(&history, &config),
         }]
     );
+    // The summary, user message, and manual approval precede the agent's own work.
+    let assistant_and_tools = &transcript_items(&sections[0])[3..];
+    assert_eq!(
+        collect_transcript(
+            &ActorHistory(&history, HistoryScope::ShadowMail),
+            &transcript_config()
+        ),
+        assistant_and_tools
+    );
 }
 
 #[test]
@@ -620,7 +632,7 @@ fn outputs_with_call_ids_or_explicit_names_are_retained() {
             output: FunctionCallOutputPayload::from_content_items(vec![
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,image".to_string(),
+                        image_url: Arc::from("data:image/png;base64,image"),
                     },
                     detail: None,
                 },
@@ -837,6 +849,18 @@ fn encrypted_messages_preserve_order_and_budget_for_both_reviewers() {
         }],
         internal_chat_message_metadata_passthrough: None,
     };
+    let opaque = [message.clone()];
+    let project = |scope| collect_transcript(&ActorHistory(&opaque, scope), &transcript_config());
+    assert_eq!(
+        project(HistoryScope::Actor),
+        collect_transcript(&opaque, &transcript_config()),
+    );
+    let omitted = project(HistoryScope::ShadowMail);
+    assert_eq!(
+        omitted[0].content,
+        crate::TranscriptContent::Text(super::TRANSCRIPT_OMISSION_NOTICE.to_owned())
+    );
+
     let call: ResponseItem = serde_json::from_value(serde_json::json!({
         "type": "function_call", "call_id": "call", "namespace": "team", "name": "send_message",
         "arguments": serde_json::json!({"target": "worker", "message": "opaque-parent-reply".repeat(80)}).to_string(),

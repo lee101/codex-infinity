@@ -82,6 +82,7 @@ let settings = OtelSettings {
     metrics_exporter: OtelExporter::None,
     runtime_metrics: false,
     span_attributes: std::collections::HashMap::new(),
+    resource_attributes: std::collections::HashMap::new(),
     tracestate: std::collections::BTreeMap::new(),
 };
 
@@ -92,6 +93,37 @@ if let Some(provider) = OtelProvider::try_new(&settings)? {
     registry.init();
 }
 ```
+
+### Custom resource attributes
+
+Use one string-to-string map to attach resource metadata to explicitly configured
+OTLP log, trace, and metric destinations (HTTP or gRPC):
+
+```toml
+[otel.resource_attributes]
+"deployment.team.name" = "platform"
+"deployment.environment.name" = "production"
+```
+
+These values appear on OTLP `ResourceLogs`, `ResourceSpans`, and
+`ResourceMetrics`, not on individual records, spans, or metric data points.
+They are not sent to Codex's built-in analytics exporter. Configuring resource
+metadata does not enable any exporter or change analytics consent.
+
+SDK resource detection is retained. Precedence, from highest to lowest, is:
+Codex-owned built-ins, configured resource attributes, then SDK-detected attributes
+(including `OTEL_RESOURCE_ATTRIBUTES`). `service.name`, `service.version`, `env`,
+and `host.name` are reserved even on signals that do not emit all of them.
+Metrics also preserve their detected `os` and `os_version` values. Omitting the
+map leaves existing resources unchanged. Existing environment-variable handling
+is preserved, but no environment variables or intermediary collector are required
+to configure this map.
+
+An empty attribute key is ignored with a startup warning; other valid entries
+are retained. Values must be strings. Managed requirements can set individual
+keys in the same map: higher-priority managed values win while unrelated user
+keys remain editable. Built-in precedence still applies to managed metadata.
+Treat these values as exported metadata and do not put credentials in them.
 
 Configured span attributes and W3C tracestate member fields are applied to
 exported trace spans and propagated trace context:
@@ -137,6 +169,31 @@ let manager = SessionTelemetry::new(
 
 manager.user_prompt(&prompt_items);
 ```
+
+### Additional context key logs
+
+`codex.additional_context_key` records one event per submitted key on each
+accepted request or steer (`key_source=additional_context`) and one per
+registered section on each WorldState build (`key_source=world_state`).
+Both paths log with the getter on or off. A submitted key and a section can
+have the same name. The generated key index does not count as a submission.
+
+Extension sections always report `can_defer=false` so their checkpoints
+can advance even when they emit no text.
+
+For coverage gaps, filter to `can_defer=true` and group by `slug` and
+`selection`. Protected sections report `can_defer=false` and always use
+normal rendering, even if the catalog omits them. `listed` and `unlisted`
+describe membership in a configured list. `missing_list` means the field
+was absent or null. Only eligible, unlisted or unconfigured keys can be
+deferred when `getter_enabled=true`.
+
+`value_bytes` is the exact UTF-8 length of a submitted value before
+truncation, including zero for an empty value. WorldState sections have no
+submitted value and omit the field. Logging never renders a section.
+The event includes the key, client and session metadata, and available user
+and account IDs. It omits values, entry names and emails. Keys stay out of
+metric labels.
 
 ### Skill invocation logs
 
@@ -221,6 +278,16 @@ Modes:
 
 - OTLP: exports metrics via the OpenTelemetry OTLP exporter (HTTP or gRPC).
 - In-memory: records via `opentelemetry_sdk::metrics::InMemoryMetricExporter` for tests/assertions; call `shutdown()` to flush.
+
+Record a histogram once. The OTLP provider keeps the original fixed buckets
+(including custom boundaries) and exports a base-2 exponential histogram with
+`v2` before the measurement. Examples include `codex.tool.call.v2.duration_ms`,
+`codex.turn.v2.token_usage` and `exec_server_request_v2_duration_seconds`.
+The two versions use independent readers with the same export interval and
+shared OTLP transport. They arrive in separate requests, in either order, so
+a collector can reject exponential histograms independently. Query
+one version at a time to avoid double counting. Built-in Statsig exclusions
+apply to both names. Host-owned global meters choose their own aggregation.
 
 Configured OTLP metrics exporters (HTTP or gRPC) default to delta temporality. Set
 `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` for backends that require

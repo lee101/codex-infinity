@@ -13,7 +13,9 @@ use crate::config::Config;
 use crate::config::ConstraintResult;
 use crate::environment_selection::validate_environment_ids_and_cwds;
 use crate::exec_policy::AllowPrefixRules;
+use crate::state::ActiveTurn;
 use crate::state::RunningTask;
+use crate::state::TurnState;
 use codex_features::Feature;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::config_types::CollaborationMode;
@@ -28,16 +30,20 @@ use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
 use std::sync::Arc;
-use tokio::sync::Notify;
+use std::sync::Weak;
+use tokio::sync::Mutex;
 
 mod confirmed;
 pub(crate) use confirmed::ProposedSettings;
+pub(crate) use confirmed::SettingsDestination;
 pub(crate) use confirmed::SettingsOutcome;
+pub use confirmed::ThreadSettingsPersistence;
+pub(crate) use confirmed::await_settings_host;
 
 /// Temporary restrictions while approvals and Guardian still read the admitted
 /// `TurnContext`. Ordinary live authorization is validated separately. Remove
 /// these restrictions as their consumers migrate to captured step settings.
-fn check_legacy_turn_safety(
+pub(super) fn check_legacy_turn_safety(
     turn_context: &TurnContext,
     current: &ResolvedStepSettings,
     destination: &ResolvedStepSettings,
@@ -153,10 +159,6 @@ fn check_legacy_model_safety(
     if (admitted_config.features.enabled(Feature::GuardianV2) || destination.guardian.is_some())
         && admitted_config.features.enabled(Feature::GuardianApproval)
     {
-        // GuardianV2Extension::on_tool_start reads the parent ModelInfo from
-        // thread_store. Its classifier settings are independent of the reviewer
-        // override. Local overrides may mask differences, but resolving those
-        // overrides remains the extension's responsibility.
         let classification_settings =
             |model: &ModelInfo| -> GuardianV2ModelConfig {
                 let mut settings = model
@@ -166,6 +168,8 @@ fn check_legacy_model_safety(
                     .unwrap_or_default();
                 // The legacy mode is accepted for compatibility but no longer selects behavior.
                 settings.async_classifier_mode = None;
+                // Guardian uses the classifier instructions from the step that issued the call.
+                settings.classifier_instructions = None;
                 // Missing and empty transcript records supply the same defaults.
                 if settings.transcript.as_ref().is_some_and(|transcript| {
                     *transcript == GuardianV2TranscriptModelConfig::default()
@@ -229,10 +233,10 @@ fn check_legacy_model_safety(
 }
 
 /// The running task and the settings its next model request will use.
-/// A later task may reuse the turn context, but has its own completion signal.
 pub(crate) struct LiveTurn {
     pub(crate) turn: Arc<TurnContext>,
-    task_done: Arc<Notify>,
+    // A later task can reuse the context, but each slot installs at most one task.
+    turn_state: Weak<Mutex<TurnState>>,
     pub(crate) current: Arc<ResolvedStepSettings>,
     pub(crate) subagent_limit: Option<usize>,
 }
@@ -245,17 +249,21 @@ impl LiveTurn {
             && current.settings.reasoning_effort == chat.settings.reasoning_effort
     }
 
-    pub(super) fn matches(&self, task: &RunningTask) -> bool {
-        Arc::ptr_eq(&self.task_done, &task.done)
-            && Arc::ptr_eq(&self.turn, &task.turn_context)
-            && !task.cancellation_token.is_cancelled()
+    pub(super) fn task<'a>(&self, active: &'a ActiveTurn) -> Option<&'a RunningTask> {
+        if self.turn_state.as_ptr() != Arc::as_ptr(&active.turn_state) {
+            return None;
+        }
+        active
+            .task()
+            .filter(|task| !task.cancellation_token.is_cancelled())
     }
 }
 
 impl Session {
     pub(crate) async fn live_turn_settings(&self, turn_id: &str) -> Option<LiveTurn> {
         let active = self.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let active = active.as_ref()?;
+        let task = active.task()?;
         let turn = &task.turn_context;
         if turn.sub_id != turn_id || task.cancellation_token.is_cancelled() {
             return None;
@@ -263,7 +271,7 @@ impl Session {
         // Read both values under the same lock used to apply a proposal.
         Some(LiveTurn {
             turn: Arc::clone(turn),
-            task_done: Arc::clone(&task.done),
+            turn_state: Arc::downgrade(&active.turn_state),
             current: turn.next_step_settings.load_full(),
             subagent_limit: match turn.multi_agent_version {
                 MultiAgentVersion::Disabled => None,
@@ -277,10 +285,6 @@ impl Session {
 
     /// Only the captured task receives this update. Later spawns can inherit
     /// its new settings. Existing children and future root turns are unchanged.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "the final managed-policy check and active settings publication must remain atomic"
-    )]
     pub(super) async fn apply_turn_settings(
         &self,
         turn_id: &str,
@@ -306,6 +310,11 @@ impl Session {
         };
         let turn_context = &target.turn;
         let current = &target.current;
+        if updates_model_settings && super::cyber_fallback::is_retrying(turn_context) {
+            return TurnSettingsUpdateOutcome::Rejected {
+                reason: "Wait for the retry to finish before changing models.".into(),
+            };
+        }
         if update.service_tier.is_some()
             && let Some(reason) = crate::agent::host::service_tier_override_rejection(self)
         {
@@ -373,13 +382,10 @@ impl Session {
         });
 
         // Confirm the task we originally targeted is still running.
-        let active = self.active_turn.lock().await;
-        let Some(task) = active.as_ref().and_then(|active| active.task.as_ref()) else {
+        let (active, state) = self.lock_active_with(&self.state).await;
+        let Some(task) = active.as_ref().and_then(|active| target.task(active)) else {
             return TurnSettingsUpdateOutcome::TargetUnavailable;
         };
-        if !target.matches(task) {
-            return TurnSettingsUpdateOutcome::TargetUnavailable;
-        }
         // Client submissions are serialized, but a confirmed tool call can
         // publish while another update is resolving its model outside the lock.
         if !Arc::ptr_eq(current, &task.turn_context.next_step_settings.load()) {
@@ -397,7 +403,6 @@ impl Session {
         // Managed requirements can change during model lookup. Keep the live authorization and
         // safety checks together with applying the update under state and active_turn; no model
         // lookup or other preparation runs under these locks.
-        let state = self.state.lock().await;
         // Environment configuration can arrive before its executor connects. If this update
         // omits environments, use what the running turn's manager knows now.
         let current_environments = self.services.turn_environments.selections();
@@ -440,14 +445,12 @@ impl Session {
         // Save changed settings first. The manager then installs any new environment list before
         // waking waiting work. The next step cannot read either until we release this lock.
         if let Some(settings) = updated_settings {
-            if settings.model_info.slug
-                != task.turn_context.next_step_settings.load().model_info.slug
-                && let Some(source) = self
-                    .services
-                    .thread_extension_data
-                    .get::<super::turn_context::PredictionSource>()
-            {
-                source.invalidate_for_model_switch(&task.turn_context.sub_id);
+            if settings.model_info.slug != current.model_info.slug {
+                let store = &self.services.thread_extension_data;
+                store.insert_arc(Arc::clone(&settings.model_info));
+                if let Some(source) = store.get::<super::turn_context::PredictionSource>() {
+                    source.invalidate_for_model_switch(&task.turn_context.sub_id);
+                }
             }
             task.turn_context
                 .next_step_settings

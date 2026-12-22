@@ -1,15 +1,26 @@
 use crate::error_subtype::http_status_sub_error_type;
+use crate::manifest::PluginManifestFormat;
 use crate::plugin_bundle_archive::PluginBundleUnpackError;
 use crate::plugin_bundle_archive::unpack_plugin_bundle_tar_gz;
 use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
+use crate::remote::REMOTE_WORKSPACE_MARKETPLACE_NAME;
 use crate::remote::RemotePluginScope;
 use crate::remote::RemotePluginServiceConfig;
 use crate::remote::prepare_signing_key_request;
+use crate::store::InstallManifest;
 use crate::store::PluginInstallResult;
 use crate::store::PluginStore;
+use crate::store::PluginStoreEntryState;
 use crate::store::PluginStoreError;
+use crate::store::RemoteReplacement;
+use crate::store::StagedBundle;
+use crate::store::cleanup_backup;
 use crate::store::error_context_sub_error_type;
+use crate::store::migrate_staged_commands;
+use crate::store::replace_remote_plugin_root;
 use crate::store::validate_plugin_version_segment;
+use crate::store::validated_install_manifest;
+use codex_core_plugin_common::installed::MAX_REMOTE_PLUGIN_ID_BYTES;
 use codex_core_plugin_common::plugin_id::PluginId;
 use codex_core_plugin_common::plugin_id::PluginIdError;
 use codex_http_client::HttpResponse;
@@ -32,6 +43,7 @@ use url::Host;
 use url::Url;
 
 use codex_plugin_archive_verification::ArchiveVerificationFailure;
+use codex_plugin_archive_verification::BundleDownloadError;
 pub use codex_plugin_archive_verification::PluginArchiveVerification;
 pub use codex_plugin_archive_verification::PluginInstallTelemetry;
 use codex_plugin_archive_verification::PluginReleaseId;
@@ -42,7 +54,6 @@ const REMOTE_PLUGIN_BUNDLE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const REMOTE_PLUGIN_BUNDLE_ERROR_BODY_MAX_BYTES: u64 = 8 * 1024;
 const REMOTE_PLUGIN_BUNDLE_MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
-const REMOTE_PLUGIN_INSTALL_STAGING_DIR: &str = "plugins/.remote-plugin-install-staging";
 #[cfg(debug_assertions)]
 const TEST_ALLOW_LOOPBACK_HTTP_REMOTE_PLUGIN_BUNDLES_ENV: &str =
     "CODEX_TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS";
@@ -93,7 +104,11 @@ pub enum RemotePluginBundleInstallError {
     },
 
     #[error("backend did not return a download URL for remote plugin `{remote_plugin_id}`")]
-    MissingBundleDownloadUrl { remote_plugin_id: String },
+    MissingBundleDownloadUrl {
+        remote_plugin_id: String,
+        reason: Option<BundleDownloadError>,
+        plugin_release_id: Option<PluginReleaseId>,
+    },
 
     #[error(
         "backend returned an invalid download URL for remote plugin `{remote_plugin_id}`: {source}"
@@ -185,6 +200,30 @@ impl RemotePluginBundleInstallError {
         Self::Io { context, source }
     }
 
+    /// Only failures before verification count as archive download failures.
+    pub fn download_failure_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::MissingBundleDownloadUrl { reason, .. } => {
+                Some(reason.map_or("unknown", BundleDownloadError::as_str))
+            }
+            Self::InvalidBundleDownloadUrl { .. }
+            | Self::UnsupportedBundleDownloadUrlScheme { .. }
+            | Self::DownloadRequest { .. }
+            | Self::DownloadStatus { .. }
+            | Self::DownloadBody { .. }
+            | Self::DownloadTooLarge { .. }
+            | Self::UnsupportedBundleDownloadFinalUrl { .. } => Some("download_error"),
+            Self::MissingReleaseVersion { .. }
+            | Self::InvalidReleaseVersion { .. }
+            | Self::InvalidPluginId { .. }
+            | Self::ArchiveVerification { .. }
+            | Self::ExtractedBundleTooLarge { .. }
+            | Self::Io { .. }
+            | Self::InvalidBundle(_)
+            | Self::Store(_) => None,
+        }
+    }
+
     pub fn sub_error_type(&self) -> Option<String> {
         match self {
             Self::ArchiveVerification { source, .. } => Some(source.as_str().to_owned()),
@@ -218,6 +257,11 @@ pub fn validate_remote_plugin_bundle(
     archive_download: &RemotePluginArchiveDownload,
     app_manifest: Option<JsonValue>,
 ) -> Result<ValidatedRemotePluginBundle, RemotePluginBundleInstallError> {
+    if remote_plugin_id.trim().len() > MAX_REMOTE_PLUGIN_ID_BYTES {
+        return Err(
+            PluginStoreError::Invalid("remote plugin ID exceeds its byte limit".into()).into(),
+        );
+    }
     let plugin_id = PluginId::new(plugin_name.to_string(), remote_marketplace_name.to_string())
         .map_err(|source| RemotePluginBundleInstallError::InvalidPluginId {
             remote_plugin_id: remote_plugin_id.to_string(),
@@ -244,6 +288,8 @@ pub fn validate_remote_plugin_bundle(
         .ok_or_else(
             || RemotePluginBundleInstallError::MissingBundleDownloadUrl {
                 remote_plugin_id: remote_plugin_id.to_string(),
+                reason: archive_download.bundle_download_error,
+                plugin_release_id: archive_download.release_id().cloned(),
             },
         )?
         .to_string();
@@ -307,11 +353,12 @@ fn is_loopback_url(url: &Url) -> bool {
 pub async fn download_and_install_remote_plugin_bundle(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
-    codex_home: PathBuf,
+    writer: &crate::store::RemoteCacheWriter,
     bundle: ValidatedRemotePluginBundle,
 ) -> Result<(PluginInstallResult, PluginArchiveVerification), RemotePluginBundleInstallError> {
     let download = download_remote_plugin_bundle(config, auth, bundle).await?;
-    tokio::task::spawn_blocking(move || download.install(codex_home))
+    writer
+        .spawn_blocking(move |codex_home| download.install(codex_home))
         .await
         .map_err(|err| {
             RemotePluginBundleInstallError::InvalidBundle(format!(
@@ -346,12 +393,22 @@ pub struct DownloadedRemotePluginBundle {
 }
 
 impl DownloadedRemotePluginBundle {
+    pub(crate) fn stage(
+        self,
+        store: &PluginStore,
+    ) -> Result<StagedBundle, RemotePluginBundleInstallError> {
+        stage_remote_plugin_bundle(store, self.bundle, self.bytes)
+    }
+
     pub fn install(
         self,
         codex_home: PathBuf,
     ) -> Result<(PluginInstallResult, PluginArchiveVerification), RemotePluginBundleInstallError>
     {
-        let installed = install_remote_plugin_bundle(codex_home, self.bundle, self.bytes)?;
+        let store = PluginStore::try_new(codex_home)?;
+        let live = store.plugin_base_root(&self.bundle.plugin_id);
+        let before = PluginStoreEntryState::read(live.as_path())?;
+        let installed = install_remote_plugin_bundle(&store, self.bundle, self.bytes, &before)?;
         Ok((installed, self.verification))
     }
 }
@@ -361,40 +418,74 @@ pub async fn download_remote_plugin_bundle(
     auth: Option<&CodexAuth>,
     bundle: ValidatedRemotePluginBundle,
 ) -> Result<DownloadedRemotePluginBundle, RemotePluginBundleInstallError> {
-    let bytes = download_remote_plugin_bundle_with_limit(
-        config,
-        &bundle.bundle_download_url,
-        /*max_bytes*/ REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES,
-    )
-    .await?;
-    let plugin_scope = match bundle.scope {
-        RemotePluginScope::Global => "marketplace",
-        RemotePluginScope::Workspace => "workspace",
-        RemotePluginScope::User => "user",
-    };
-    let (bytes, verification) = bundle
-        .archive_download
-        .verify(
-            bytes,
-            plugin_scope,
-            &config.chatgpt_base_url,
-            &config.signing_key_cache,
-            |url| prepare_signing_key_request(config, url, auth),
+    bundle
+        .download(config, /*limit*/ None)
+        .await
+        .map_err(|failure| failure.1)?
+        .verify(config, auth)
+        .await
+}
+
+pub(crate) struct UnverifiedBundle {
+    bundle: ValidatedRemotePluginBundle,
+    bytes: Vec<u8>,
+}
+
+impl ValidatedRemotePluginBundle {
+    pub(crate) async fn download(
+        self,
+        config: &RemotePluginServiceConfig,
+        limit: Option<u64>,
+    ) -> Result<UnverifiedBundle, Box<(Self, RemotePluginBundleInstallError)>> {
+        match download_remote_plugin_bundle_with_limit(
+            config,
+            &self.bundle_download_url,
+            limit
+                .unwrap_or(REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES)
+                .min(REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES),
         )
         .await
-        .map_err(
-            |source| RemotePluginBundleInstallError::ArchiveVerification {
-                plugin_id: bundle.plugin_id.as_key(),
-                plugin_version: bundle.plugin_version.clone(),
-                plugin_release_id: bundle.archive_download.release_id().cloned(),
-                source,
-            },
-        )?;
-    Ok(DownloadedRemotePluginBundle {
-        bundle,
-        bytes,
-        verification,
-    })
+        {
+            Ok(bytes) => Ok(UnverifiedBundle {
+                bundle: self,
+                bytes,
+            }),
+            Err(err) => Err(Box::new((self, err))),
+        }
+    }
+}
+
+impl UnverifiedBundle {
+    pub(crate) async fn verify(
+        self,
+        config: &RemotePluginServiceConfig,
+        auth: Option<&CodexAuth>,
+    ) -> Result<DownloadedRemotePluginBundle, RemotePluginBundleInstallError> {
+        let Self { bundle, bytes } = self;
+        let (bytes, verification) = bundle
+            .archive_download
+            .verify(
+                bytes,
+                bundle.scope.telemetry_label(),
+                &config.chatgpt_base_url,
+                &config.signing_key_cache,
+                |url| prepare_signing_key_request(config, url, auth),
+            )
+            .await
+            .map_err(
+                |source| RemotePluginBundleInstallError::ArchiveVerification {
+                    plugin_id: bundle.plugin_id.as_key(),
+                    plugin_version: bundle.plugin_version.clone(),
+                    plugin_release_id: bundle.archive_download.release_id().cloned(),
+                    source,
+                },
+            )?;
+        Ok(DownloadedRemotePluginBundle {
+            bundle,
+            bytes,
+            verification,
+        })
+    }
 }
 
 async fn download_remote_plugin_bundle_with_limit(
@@ -510,43 +601,59 @@ fn enforce_download_size_limit(
 }
 
 fn install_remote_plugin_bundle(
-    codex_home: PathBuf,
+    store: &PluginStore,
     bundle: ValidatedRemotePluginBundle,
     bundle_bytes: Vec<u8>,
+    before: &PluginStoreEntryState,
 ) -> Result<PluginInstallResult, RemotePluginBundleInstallError> {
-    let staging_root = codex_home.join(REMOTE_PLUGIN_INSTALL_STAGING_DIR);
-    fs::create_dir_all(&staging_root).map_err(|source| {
-        RemotePluginBundleInstallError::io(
-            "failed to create remote plugin bundle staging directory",
-            source,
-        )
-    })?;
-    let extract_dir = tempfile::Builder::new()
-        .prefix("remote-plugin-bundle-")
-        .tempdir_in(&staging_root)
-        .map_err(|source| {
-            RemotePluginBundleInstallError::io(
-                "failed to create remote plugin bundle extraction directory",
-                source,
-            )
-        })?;
+    let staged = stage_remote_plugin_bundle(store, bundle, bundle_bytes)?;
+    let live = store.plugin_base_root(&staged.id);
+    match replace_remote_plugin_root(live.as_path(), Some(&staged), before)? {
+        RemoteReplacement::Applied(Some(backup)) => cleanup_backup(backup),
+        RemoteReplacement::Applied(None) | RemoteReplacement::SameReleaseInstalled => {}
+    }
+    Ok(PluginInstallResult {
+        installed_path: store.plugin_root(&staged.id, &staged.version),
+        plugin_id: staged.id,
+        plugin_version: staged.version,
+    })
+}
 
-    extract_plugin_bundle_tar_gz(&bundle_bytes, extract_dir.path())?;
-    let plugin_root = find_extracted_plugin_root(extract_dir.path())?;
-    prepare_extracted_remote_plugin_root(&plugin_root, &bundle)?;
-    let plugin_root = AbsolutePathBuf::try_from(plugin_root).map_err(|err| {
-        RemotePluginBundleInstallError::InvalidBundle(format!(
-            "failed to resolve extracted remote plugin bundle root: {err}"
-        ))
-    })?;
+fn stage_remote_plugin_bundle(
+    store: &PluginStore,
+    bundle: ValidatedRemotePluginBundle,
+    bundle_bytes: Vec<u8>,
+) -> Result<StagedBundle, RemotePluginBundleInstallError> {
+    let cache = store.root().as_path();
+    let directory = tempfile::Builder::new()
+        .prefix(".plugin-install-")
+        .tempdir_in(crate::store::staging_dir(cache)?)
+        .map_err(|e| RemotePluginBundleInstallError::io("failed to stage plugin entry", e))?;
+    let entry = directory.path().join("entry");
+    let version = entry.join(&bundle.plugin_version);
+    extract_plugin_bundle_tar_gz(&bundle_bytes, &version)?;
+    let root = find_extracted_plugin_root(&version)?;
+    prepare_extracted_remote_plugin_root(&root, &bundle)?;
+    let loaded = validated_install_manifest(&root, InstallManifest::OnDisk, &bundle.plugin_id)?;
+    migrate_staged_commands(&root);
+    let has_workspace_hooks = bundle.plugin_id.marketplace_name
+        == REMOTE_WORKSPACE_MARKETPLACE_NAME
+        && (loaded.manifest.paths.hooks.is_some()
+            || (loaded.format == PluginManifestFormat::Legacy
+                && root.join("hooks/hooks.json").is_file()));
+    PluginStore::write_remote_plugin_install_metadata(&entry, &bundle.remote_plugin_id)?;
 
-    let store = PluginStore::try_new(codex_home)?;
-    let remote_plugin_id = bundle.remote_plugin_id;
-    let result = store
-        .install_with_version(plugin_root, bundle.plugin_id, bundle.plugin_version)
-        .map_err(RemotePluginBundleInstallError::from)?;
-    store.write_remote_plugin_id(&result.plugin_id, &remote_plugin_id)?;
-    Ok(result)
+    let hook_root = has_workspace_hooks
+        .then(|| AbsolutePathBuf::from_absolute_path_checked(root))
+        .transpose()
+        .map_err(|err| RemotePluginBundleInstallError::io("invalid staged hook root", err))?;
+    Ok(StagedBundle {
+        hook_root,
+        directory,
+        id: bundle.plugin_id,
+        remote_id: bundle.remote_plugin_id,
+        version: bundle.plugin_version,
+    })
 }
 
 fn extract_remote_plugin_bundle_to_path(
@@ -745,468 +852,5 @@ fn is_standard_plugin_root(path: &Path) -> bool {
 mod download_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use pretty_assertions::assert_eq;
-    use std::io::Write;
-    use tempfile::tempdir;
-
-    const REMOTE_PLUGIN_ID: &str = "plugins~Plugin_00000000000000000000000000000000";
-
-    #[test]
-    fn remote_version_normalization_preserves_portable_root_manifest() {
-        let temp_dir = tempdir().expect("tempdir");
-        let manifest_path = temp_dir.path().join("plugin.json");
-        let original = r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"portable","version":"release-2026-07"}"#;
-        fs::write(&manifest_path, original).expect("write portable manifest");
-
-        overwrite_plugin_manifest_version(temp_dir.path(), "1.2.3")
-            .expect("prepare portable remote plugin");
-
-        assert_eq!(
-            fs::read_to_string(manifest_path).expect("read portable manifest"),
-            original
-        );
-    }
-
-    #[test]
-    fn validate_remote_plugin_bundle_uses_detail_name_for_local_plugin_id() {
-        let bundle = validate_remote_plugin_bundle(
-            REMOTE_PLUGIN_ID,
-            "openai-curated-remote",
-            RemotePluginScope::Global,
-            "linear",
-            Some("1.2.3"),
-            &archive_download("https://example.com/linear.tar.gz?sig=signed-token"),
-            /*app_manifest*/ None,
-        )
-        .expect("valid install plan");
-
-        assert_eq!(bundle.plugin_id.plugin_name, "linear");
-        assert_eq!(bundle.plugin_id.marketplace_name, "openai-curated-remote");
-        assert_eq!(bundle.plugin_version, "1.2.3");
-        assert_eq!(
-            bundle.bundle_download_url.as_str(),
-            "https://example.com/linear.tar.gz?sig=signed-token"
-        );
-        assert!(!format!("{bundle:?}").contains("signed-token"));
-    }
-
-    #[test]
-    fn validate_remote_plugin_bundle_rejects_missing_release_version() {
-        let err = validate_remote_plugin_bundle(
-            REMOTE_PLUGIN_ID,
-            "openai-curated-remote",
-            RemotePluginScope::Global,
-            "linear",
-            /*release_version*/ None,
-            &archive_download("https://example.com/linear.tar.gz"),
-            /*app_manifest*/ None,
-        )
-        .expect_err("missing release version should be rejected");
-
-        assert!(matches!(
-            err,
-            RemotePluginBundleInstallError::MissingReleaseVersion { .. }
-        ));
-    }
-
-    #[test]
-    fn validate_remote_plugin_bundle_rejects_invalid_release_version() {
-        let err = validate_remote_plugin_bundle(
-            REMOTE_PLUGIN_ID,
-            "openai-curated-remote",
-            RemotePluginScope::Global,
-            "linear",
-            Some("../1.2.3"),
-            &archive_download("https://example.com/linear.tar.gz"),
-            /*app_manifest*/ None,
-        )
-        .expect_err("invalid release version should be rejected");
-
-        assert!(matches!(
-            err,
-            RemotePluginBundleInstallError::InvalidReleaseVersion { .. }
-        ));
-    }
-
-    #[test]
-    fn validate_remote_plugin_bundle_rejects_missing_download_url() {
-        let err = validate_remote_plugin_bundle(
-            REMOTE_PLUGIN_ID,
-            "openai-curated-remote",
-            RemotePluginScope::Global,
-            "linear",
-            Some("1.2.3"),
-            &RemotePluginArchiveDownload::default(),
-            /*app_manifest*/ None,
-        )
-        .expect_err("missing bundle download URL should be rejected");
-
-        assert!(matches!(
-            err,
-            RemotePluginBundleInstallError::MissingBundleDownloadUrl { .. }
-        ));
-    }
-
-    #[test]
-    fn validate_remote_plugin_bundle_rejects_unsupported_download_url_scheme() {
-        let err = validate_remote_plugin_bundle(
-            REMOTE_PLUGIN_ID,
-            "openai-curated-remote",
-            RemotePluginScope::Global,
-            "linear",
-            Some("1.2.3"),
-            &archive_download("http://example.com/linear.tar.gz"),
-            /*app_manifest*/ None,
-        )
-        .expect_err("plain HTTP URLs should be rejected before cloud install");
-
-        assert!(matches!(
-            err,
-            RemotePluginBundleInstallError::UnsupportedBundleDownloadUrlScheme { .. }
-        ));
-    }
-
-    #[test]
-    fn download_size_limit_rejects_oversized_bundle() {
-        let err =
-            enforce_download_size_limit("example.com", /*bytes*/ 5, /*max_bytes*/ 4)
-                .expect_err("oversized bundle download should fail");
-
-        assert!(matches!(
-            err,
-            RemotePluginBundleInstallError::DownloadTooLarge { .. }
-        ));
-    }
-
-    #[test]
-    fn install_rejects_invalid_tar_gz_bundle() {
-        let codex_home = tempdir().expect("tempdir");
-        let bundle = valid_remote_plugin_bundle();
-
-        let err = install_remote_plugin_bundle(
-            codex_home.path().to_path_buf(),
-            bundle,
-            b"not a tar.gz".to_vec(),
-        )
-        .expect_err("invalid tar.gz should be rejected");
-
-        assert!(format!("{err}").contains("failed to read plugin bundle tar"));
-    }
-
-    #[test]
-    fn install_rejects_bundle_without_standard_plugin_root() {
-        let codex_home = tempdir().expect("tempdir");
-        let bundle = valid_remote_plugin_bundle();
-
-        let err = install_remote_plugin_bundle(
-            codex_home.path().to_path_buf(),
-            bundle,
-            tar_gz_bytes(&[("README.md", b"missing plugin manifest", /*mode*/ 0o644)]),
-        )
-        .expect_err("bundle without plugin root should be rejected");
-
-        assert!(
-            format!("{err}").contains("did not contain a standard plugin root with plugin.json")
-        );
-    }
-
-    #[test]
-    fn install_persists_remote_plugin_install_metadata() {
-        let codex_home = tempdir().expect("tempdir");
-        let bundle = valid_remote_plugin_bundle();
-
-        let result = install_remote_plugin_bundle(
-            codex_home.path().to_path_buf(),
-            bundle,
-            tar_gz_bytes(&[(
-                ".codex-plugin/plugin.json",
-                br#"{"name":"linear","version":"1.2.3"}"#,
-                /*mode*/ 0o644,
-            )]),
-        )
-        .expect("install bundle");
-        let store = PluginStore::new(codex_home.path().to_path_buf());
-
-        assert_eq!(
-            store.remote_plugin_id(&result.plugin_id).unwrap(),
-            Some(REMOTE_PLUGIN_ID.to_string())
-        );
-        let metadata_path = store
-            .plugin_base_root(&result.plugin_id)
-            .join(".codex-remote-plugin-install.json");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(
-                &std::fs::read_to_string(metadata_path.as_path())
-                    .expect("read remote plugin install metadata")
-            )
-            .expect("parse remote plugin install metadata"),
-            serde_json::json!({
-                "schema_version": 1,
-                "remote_plugin_id": REMOTE_PLUGIN_ID,
-            })
-        );
-    }
-
-    #[test]
-    fn install_preserves_non_global_bundle_manifest_metadata() {
-        let codex_home = tempdir().expect("tempdir");
-        let bundle = validate_remote_plugin_bundle(
-            REMOTE_PLUGIN_ID,
-            "workspace-shared-with-me",
-            RemotePluginScope::Workspace,
-            "linear",
-            Some("backend-version"),
-            &archive_download("https://example.com/linear.tar.gz"),
-            Some(serde_json::json!({
-                "apps": {
-                    "remote": {
-                        "id": "remote-app"
-                    }
-                }
-            })),
-        )
-        .expect("valid install plan");
-
-        let result = install_remote_plugin_bundle(
-            codex_home.path().to_path_buf(),
-            bundle,
-            tar_gz_bytes(&[
-                (
-                    ".codex-plugin/plugin.json",
-                    br#"{"name":"linear","version":"bundle-version"}"#,
-                    /*mode*/ 0o644,
-                ),
-                (
-                    ".app.json",
-                    br#"{"apps":{"bundled":{"id":"bundled-app"}}}"#,
-                    /*mode*/ 0o644,
-                ),
-            ]),
-        )
-        .expect("install bundle");
-
-        assert_eq!(result.plugin_version, "backend-version");
-        let installed_manifest: JsonValue = serde_json::from_str(
-            &std::fs::read_to_string(
-                result
-                    .installed_path
-                    .join(".codex-plugin/plugin.json")
-                    .as_path(),
-            )
-            .expect("read installed plugin manifest"),
-        )
-        .expect("parse installed plugin manifest");
-        assert_eq!(
-            installed_manifest,
-            serde_json::json!({
-                "name": "linear",
-                "version": "bundle-version",
-            })
-        );
-        let installed_app_manifest: JsonValue = serde_json::from_str(
-            &std::fs::read_to_string(result.installed_path.join(".app.json").as_path())
-                .expect("read installed app manifest"),
-        )
-        .expect("parse installed app manifest");
-        assert_eq!(
-            installed_app_manifest,
-            serde_json::json!({
-                "apps": {
-                    "bundled": {
-                        "id": "bundled-app",
-                    },
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn find_extracted_plugin_root_uses_local_manifest_discovery() {
-        let extraction_root = tempdir().expect("tempdir");
-        std::fs::create_dir_all(extraction_root.path().join(".codex-plugin"))
-            .expect("create manifest dir");
-        std::fs::write(
-            extraction_root.path().join(".codex-plugin/plugin.json"),
-            r#"{"name":"linear"}"#,
-        )
-        .expect("write manifest");
-
-        assert_eq!(
-            find_extracted_plugin_root(extraction_root.path()).expect("plugin root"),
-            extraction_root.path()
-        );
-    }
-
-    #[test]
-    fn find_extracted_plugin_root_rejects_nested_plugin_root() {
-        let extraction_root = tempdir().expect("tempdir");
-        let plugin_root = extraction_root.path().join("linear");
-        std::fs::create_dir_all(plugin_root.join(".codex-plugin")).expect("create manifest dir");
-        std::fs::write(
-            plugin_root.join(".codex-plugin/plugin.json"),
-            r#"{"name":"linear"}"#,
-        )
-        .expect("write manifest");
-
-        let err = find_extracted_plugin_root(extraction_root.path())
-            .expect_err("nested plugin root should be rejected");
-
-        assert!(
-            format!("{err}").contains("did not contain a standard plugin root with plugin.json")
-        );
-    }
-
-    #[test]
-    fn extraction_rejects_tar_path_traversal() {
-        let destination = tempdir().expect("tempdir");
-        let err = extract_plugin_bundle_tar_gz(
-            &tar_gz_bytes_with_raw_path("../evil.txt", b"evil", /*mode*/ 0o644),
-            destination.path(),
-        )
-        .expect_err("tar path traversal should be rejected");
-
-        assert!(format!("{err}").contains("escapes extraction root"));
-    }
-
-    #[test]
-    fn extraction_rejects_total_size_over_limit() {
-        let destination = tempdir().expect("tempdir");
-        let err = extract_plugin_bundle_tar_gz_with_limits(
-            &tar_gz_bytes(&[
-                ("a.txt", b"1234", /*mode*/ 0o644),
-                ("b.txt", b"5678", /*mode*/ 0o644),
-            ]),
-            destination.path(),
-            /*max_total_bytes*/ 6,
-        )
-        .expect_err("oversized extracted bundle should be rejected");
-
-        assert!(matches!(
-            err,
-            RemotePluginBundleInstallError::ExtractedBundleTooLarge { .. }
-        ));
-    }
-
-    #[test]
-    fn extraction_supports_gnu_long_name_entries() {
-        let destination = tempdir().expect("tempdir");
-        let long_path = format!("{}/file.txt", ["segment"; 40].join("/"));
-
-        extract_plugin_bundle_tar_gz(
-            &tar_gz_bytes(&[(long_path.as_str(), b"long", /*mode*/ 0o644)]),
-            destination.path(),
-        )
-        .expect("extract bundle with GNU long name entry");
-
-        assert_eq!(
-            std::fs::read(destination.path().join(long_path)).expect("read extracted file"),
-            b"long"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn extraction_preserves_executable_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let destination = tempdir().expect("tempdir");
-        extract_plugin_bundle_tar_gz(
-            &tar_gz_bytes(&[
-                (
-                    ".codex-plugin/plugin.json",
-                    b"{\"name\":\"linear\"}",
-                    /*mode*/ 0o644,
-                ),
-                ("bin/helper", b"#!/bin/sh\n", /*mode*/ 0o755),
-            ]),
-            destination.path(),
-        )
-        .expect("extract bundle");
-
-        let mode = std::fs::metadata(destination.path().join("bin/helper"))
-            .expect("helper metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o755);
-    }
-
-    fn archive_download(url: &str) -> RemotePluginArchiveDownload {
-        RemotePluginArchiveDownload::new(Some(url.to_owned()))
-    }
-
-    fn valid_remote_plugin_bundle() -> ValidatedRemotePluginBundle {
-        validate_remote_plugin_bundle(
-            REMOTE_PLUGIN_ID,
-            "openai-curated-remote",
-            RemotePluginScope::Global,
-            "linear",
-            Some("1.2.3"),
-            &archive_download("https://example.com/linear.tar.gz"),
-            /*app_manifest*/ None,
-        )
-        .expect("valid install plan")
-    }
-
-    fn tar_gz_bytes(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
-        let encoder = GzEncoder::new(Vec::new(), Compression::default());
-        let mut tar = tar::Builder::new(encoder);
-        for (path, contents, mode) in entries {
-            append_tar_entry(&mut tar, tar::EntryType::Regular, path, contents, *mode);
-        }
-        finish_tar_gz(tar)
-    }
-
-    fn tar_gz_bytes_with_raw_path(path: &str, contents: &[u8], mode: u32) -> Vec<u8> {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(contents.len() as u64);
-        header.set_mode(mode);
-        header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
-        header.set_cksum();
-
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder
-            .write_all(header.as_bytes())
-            .expect("write tar header");
-        encoder.write_all(contents).expect("write tar contents");
-        let padding = (512 - (contents.len() % 512)) % 512;
-        encoder
-            .write_all(&vec![0; padding])
-            .expect("write tar padding");
-        encoder.write_all(&[0; 1024]).expect("write tar terminator");
-        encoder.finish().expect("finish gzip")
-    }
-
-    fn append_tar_entry<W: std::io::Write>(
-        tar: &mut tar::Builder<W>,
-        entry_type: tar::EntryType,
-        path: &str,
-        contents: &[u8],
-        mode: u32,
-    ) {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(entry_type);
-        header.set_size(contents.len() as u64);
-        header.set_mode(mode);
-        header.set_cksum();
-        if let Err(error) = tar.append_data(&mut header, path, contents) {
-            panic!("failed to append tar test data: {error}");
-        }
-    }
-
-    fn finish_tar_gz(tar: tar::Builder<GzEncoder<Vec<u8>>>) -> Vec<u8> {
-        let encoder = match tar.into_inner() {
-            Ok(encoder) => encoder,
-            Err(error) => panic!("failed to finish tar test data: {error}"),
-        };
-        match encoder.finish() {
-            Ok(bytes) => bytes,
-            Err(error) => panic!("failed to finish gzip test data: {error}"),
-        }
-    }
-}
+#[path = "remote_bundle_tests.rs"]
+mod tests;

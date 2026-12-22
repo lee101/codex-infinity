@@ -88,14 +88,23 @@ pub(crate) async fn resolve_request_auth(
 /// Request preparation returns the owner it actually used so callers can detect a source change.
 pub fn request_auth_owner(provider: &dyn ModelProvider) -> Option<AuthOwner> {
     let credentials = provider.auth_manager();
-    match provider.runtime_auth() {
+    let owner = match provider.runtime_auth() {
         Some((runtime, _)) => {
             crate::select_runtime_provider(provider.info(), credentials.as_ref(), runtime)
                 .ok()
                 .map(|binding| binding.auth_owner())
         }
         None => credentials.map(|manager| manager.auth_owner()),
-    }
+    }?;
+    let session = provider
+        .gateway_auth_manager()
+        .ok()
+        .flatten()
+        .and_then(|gateway| gateway.oauth_session());
+    Some(match session {
+        Some(session) => owner.with_oauth(session.binding()),
+        None => owner,
+    })
 }
 
 pub struct ResolvedProviderRequest {
@@ -111,8 +120,8 @@ pub struct ResolvedProviderRequest {
 }
 
 impl ResolvedProviderRequest {
-    pub fn http_transport(&self, endpoint: &str) -> Result<ReqwestTransport> {
-        let redirect_policy = if self
+    pub fn http_redirect_policy(&self) -> ClientRedirectPolicy {
+        if self
             .api_provider
             .headers
             .contains_key(crate::ACCOUNT_ROUTING_HEADER)
@@ -120,13 +129,16 @@ impl ResolvedProviderRequest {
             ClientRedirectPolicy::Reject
         } else {
             self.redirect_policy
-        };
+        }
+    }
+
+    pub fn http_transport(&self, endpoint: &str) -> Result<ReqwestTransport> {
         let request_url = self.api_provider.url_for_path(endpoint);
         let client = create_client_for_route(
             &self.http_client_factory,
             &request_url,
             ClientRouteClass::Api,
-            redirect_policy,
+            self.http_redirect_policy(),
         )
         .map_err(std::io::Error::from)?;
         Ok(ReqwestTransport::from_http_client(client))
@@ -179,11 +191,7 @@ pub async fn resolve_request(
                 .map(|selected| selected.runtime().id().to_owned());
             Ok(ResolvedProviderRequest {
                 auth,
-                auth_owner: resolved_auth
-                    .runtime
-                    .as_ref()
-                    .map(|selected| selected.auth_owner().clone())
-                    .or(owner),
+                auth_owner: resolved_auth.auth_owner(owner),
                 auth_revision: runtime_state
                     .map(|state| state.generation)
                     .or(state.map(|state| state.generation)),

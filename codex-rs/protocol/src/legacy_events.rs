@@ -137,6 +137,7 @@ impl AgentMessageItem {
                 memory_citation: self.memory_citation.clone(),
                 delivery: self.delivery,
                 questions: self.questions.clone(),
+                file_environment: self.file_environment.clone(),
             })
         };
         if let Some(decision) = &self.moderation {
@@ -485,7 +486,8 @@ impl ImageGenerationItem {
             },
             transparent_background: None,
             failure: None,
-            saved_path: self.saved_path.clone(),
+            saved_path: self.saved_path.clone().map(Into::into),
+            saved_path_uri: None,
             input_images: Vec::new(),
             generation_id: None,
             image_metadata: Default::default(),
@@ -496,6 +498,7 @@ impl ImageGenerationItem {
 impl FileChangeItem {
     pub fn as_legacy_begin_event(&self, turn_id: String) -> EventMsg {
         EventMsg::PatchApplyBegin(PatchApplyBeginEvent {
+            environment_cwd: self.environment_cwd.clone(),
             call_id: self.id.clone(),
             turn_id,
             auto_approved: self.auto_approved.unwrap_or(false),
@@ -506,6 +509,7 @@ impl FileChangeItem {
     pub fn as_legacy_end_event(&self, turn_id: String) -> Option<EventMsg> {
         let status = self.status.clone()?;
         Some(EventMsg::PatchApplyEnd(PatchApplyEndEvent {
+            environment_cwd: self.environment_cwd.clone(),
             call_id: self.id.clone(),
             turn_id,
             stdout: self.stdout.clone().unwrap_or_default(),
@@ -583,6 +587,7 @@ impl TurnItem {
             TurnItem::WebSearch(item) => vec![item.as_legacy_event()],
             TurnItem::ImageView(item) => {
                 vec![EventMsg::ViewImageToolCall(ViewImageToolCallEvent {
+                    environment_id: item.environment_id.clone(),
                     call_id: item.id.clone(),
                     path: item.path.clone(),
                 })]

@@ -39,7 +39,7 @@ async fn build_config(temp_dir: &TempDir) -> std::io::Result<Config> {
 }
 
 #[tokio::test]
-async fn cloud_startup_resume_by_id_selects_the_unattached_thread() -> color_eyre::Result<()> {
+async fn cloud_startup_by_id_selects_the_unattached_thread() -> color_eyre::Result<()> {
     let home = TempDir::new()?;
     let config = build_config(&home).await?;
     let (client, commands, _events) =
@@ -53,9 +53,16 @@ async fn cloud_startup_resume_by_id_selects_the_unattached_thread() -> color_eyr
         ThreadParamsMode::Cloud,
     );
     let id = ThreadId::new();
-    let target = lookup_startup_resume_target(&mut server, &config, &id.to_string())
+    use resume_picker::SessionPickerAction;
+    let key = id.to_string();
+    let fork = lookup_startup_session_target(SessionPickerAction::Fork, &mut server, &config, &key)
         .await?
-        .expect("thread/resume resolves the target");
+        .expect("thread/fork resolves the target");
+    assert_eq!((fork.backend_id, fork.thread_id), (backend, id));
+    let target =
+        lookup_startup_session_target(SessionPickerAction::Resume, &mut server, &config, &key)
+            .await?
+            .expect("thread/resume resolves the target");
     assert_eq!(
         (
             target.backend_id,
@@ -441,7 +448,6 @@ async fn startup_services_use_final_cloud_managed_http_policy() -> color_eyre::R
 pub(crate) async fn start_test_embedded_app_server(
     config: Config,
 ) -> color_eyre::Result<InProcessAppServerClient> {
-    let state_db = init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await?;
     start_embedded_app_server(
         Arg0DispatchPaths::default(),
         config,
@@ -450,10 +456,9 @@ pub(crate) async fn start_test_embedded_app_server(
         /*strict_config*/ false,
         CloudConfigBundleLoader::default(),
         codex_feedback::CodexFeedback::new(),
-        /*log_db*/ None,
-        state_db,
         Arc::new(EnvironmentManager::default_for_tests()),
         Default::default(),
+        &mut codex_app_server_client::EmbeddedStorage::default(),
     )
     .await
 }
@@ -481,14 +486,12 @@ async fn startup_resume_rejects_guardian_thread() -> color_eyre::Result<()> {
     meta["payload"]["parent_thread_id"] = serde_json::json!("00000000-0000-0000-0000-000000000001");
     std::fs::write(&rollout_path, format!("{meta}\n{history}"))?;
 
-    let state_db = init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await?;
     let mut app_server = start_app_server_for_picker(
         crate::backend_id::BackendId::new(),
         &config,
         &AppServerTarget::Embedded,
         Vec::new(),
         LoaderOverrides::without_managed_config_for_tests(),
-        state_db,
         Arc::new(EnvironmentManager::default_for_tests()),
     )
     .await?;
@@ -549,8 +552,6 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
         let rollout_path = codex_home
             .join("sessions/2025/01/05")
             .join(format!("rollout-{filename_timestamp}-{thread_id}.jsonl"));
-        let state_db =
-            init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await?;
         let target_session = resume_picker::SessionTarget {
             backend_id,
             path: Some(rollout_path),
@@ -604,7 +605,6 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
             &AppServerTarget::Embedded,
             Vec::new(),
             LoaderOverrides::without_managed_config_for_tests(),
-            state_db,
             Arc::new(EnvironmentManager::default_for_tests()),
         )
         .await?;
@@ -1598,8 +1598,6 @@ async fn embedded_app_server_start_failure_is_returned() -> color_eyre::Result<(
         /*strict_config*/ false,
         CloudConfigBundleLoader::default(),
         codex_feedback::CodexFeedback::new(),
-        /*log_db*/ None,
-        /*state_db*/ None,
         Arc::new(EnvironmentManager::default_for_tests()),
         Default::default(),
         |_args| async { Err(std::io::Error::other("boom")) },
@@ -1622,15 +1620,15 @@ async fn embedded_app_server_start_failure_is_returned() -> color_eyre::Result<(
 async fn embedded_state_db_failure_is_typed_for_cli_recovery() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;
     let mut config = build_config(&temp_dir).await?;
-    let occupied_sqlite_home = temp_dir.path().join("sqlite-home");
-    std::fs::write(&occupied_sqlite_home, "occupied")?;
-    let sqlite = codex_state::SqliteConfig::new_for_testing(occupied_sqlite_home.as_path().abs());
+    let parent = temp_dir.path().join("blocked");
+    std::fs::write(&parent, "occupied")?;
+    let sqlite = codex_state::SqliteConfig::new_for_testing(parent.join("child").as_path().abs());
     config.sqlite = sqlite.clone();
-
-    let err = match init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await {
-        Ok(_) => panic!("embedded startup should surface state db init failures"),
-        Err(err) => err,
-    };
+    let error = start_test_embedded_app_server(config)
+        .await
+        .err()
+        .expect("startup failure");
+    let err = error.downcast::<std::io::Error>()?;
     let startup_error = err
         .get_ref()
         .and_then(|err| err.downcast_ref::<LocalStateDbStartupError>())
@@ -1650,8 +1648,7 @@ async fn embedded_state_db_failure_is_typed_for_cli_recovery() -> color_eyre::Re
 }
 
 #[tokio::test]
-async fn embedded_state_db_corruption_preserves_failed_database_for_cli_recovery()
--> color_eyre::Result<()> {
+async fn embedded_start_rebuilds_a_corrupt_logs_database() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;
     let mut config = build_config(&temp_dir).await?;
     let sqlite_home = temp_dir.path().join("sqlite-home");
@@ -1661,21 +1658,15 @@ async fn embedded_state_db_corruption_preserves_failed_database_for_cli_recovery
     std::fs::write(&logs_db_path, "not a sqlite database")?;
     config.sqlite = sqlite;
 
-    let err = match init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await {
-        Ok(_) => panic!("embedded startup should surface state db init failures"),
-        Err(err) => err,
-    };
-    let startup_error = err
-        .get_ref()
-        .and_then(|err| err.downcast_ref::<LocalStateDbStartupError>())
-        .expect("state db startup failure should retain its typed context");
-
-    assert_eq!(startup_error.database_path(), logs_db_path.as_path());
-    assert!(
-        startup_error.is_corruption(),
-        "startup error should preserve the SQLite corruption cause, got: {}",
-        startup_error.detail()
-    );
+    let client = start_test_embedded_app_server(config).await?;
+    assert!(logs_db_path.is_file());
+    let backup = std::fs::read_dir(sqlite_home.join("db-backups"))?
+        .next()
+        .expect("backup folder")?
+        .path()
+        .join(logs_db_path.file_name().unwrap());
+    assert_eq!(std::fs::read(backup)?, b"not a sqlite database");
+    client.shutdown().await?;
     Ok(())
 }
 

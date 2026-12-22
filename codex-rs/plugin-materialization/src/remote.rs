@@ -9,6 +9,7 @@ use codex_app_server_protocol::PluginDisabledReason;
 use codex_app_server_protocol::PluginInstallPolicy;
 use codex_app_server_protocol::PluginInstallPolicySource;
 use codex_app_server_protocol::ScheduledTaskSummary;
+use codex_core_plugin_common::plugin_id::PluginId;
 use codex_features::RuntimeAuthMode;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
@@ -86,20 +87,18 @@ pub const REMOTE_INSTALLED_MARKETPLACE_DISPLAY_ORDER: [(&str, &str); 6] = [
     ),
 ];
 
-/// Builds and shares the installer's HTTP pools from the application HTTP factory.
+/// Builds and shares the installer's HTTP pool from the application HTTP factory.
 #[derive(Debug)]
 pub struct RemotePluginClientCache {
     factory: HttpClientFactory,
-    plain: OnceLock<Arc<dyn HttpClientSelector>>,
-    runtime: OnceLock<Arc<dyn HttpClientSelector>>,
+    clients: OnceLock<Arc<dyn HttpClientSelector>>,
 }
 
 impl RemotePluginClientCache {
     pub fn new(factory: HttpClientFactory) -> Self {
         Self {
             factory,
-            plain: OnceLock::new(),
-            runtime: OnceLock::new(),
+            clients: OnceLock::new(),
         }
     }
 
@@ -108,8 +107,7 @@ impl RemotePluginClientCache {
     pub fn for_test(factory: HttpClientFactory, clients: Arc<dyn HttpClientSelector>) -> Self {
         Self {
             factory,
-            plain: OnceLock::from(Arc::clone(&clients)),
-            runtime: OnceLock::from(clients),
+            clients: OnceLock::from(clients),
         }
     }
 }
@@ -147,27 +145,17 @@ impl RemotePluginServiceConfig {
         )
     }
 
-    /// Reuse a pool across operations with the same HTTP and runtime-auth policy.
+    /// Reuse the same pool across authentication modes. Credentials are resolved per request.
     pub fn with_cached_clients(
         chatgpt_base_url: String,
         product_sku: Option<String>,
         runtime_auth: Option<(RuntimeAuthSlot, RuntimeAuthMode)>,
         cache: &RemotePluginClientCache,
     ) -> Self {
-        let clients = if runtime_auth.is_some() {
-            &cache.runtime
-        } else {
-            &cache.plain
-        };
-        let http_clients = clients.get_or_init(|| {
-            let factory = if runtime_auth.is_some() {
-                cache.factory.clone().with_sensitive_header_protection()
-            } else {
-                cache.factory.clone()
-            };
+        let http_clients = cache.clients.get_or_init(|| {
             Arc::new(
                 RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_request_logging(
-                    factory,
+                    cache.factory.clone().with_sensitive_header_protection(),
                     ClientRouteClass::Api,
                 ),
             )
@@ -255,11 +243,7 @@ impl RemotePluginServiceConfig {
                     })?,
                 None => self.http_clients.request(method, url),
             };
-            if self.runtime_auth.is_some() && !request.protects_sensitive_headers() {
-                return Err(codex_api::AuthError::Build(
-                    "plugin runtime authentication requires sensitive header protection".into(),
-                ));
-            }
+            let request = request.same_origin_redirects_only();
             let headers = resolved.auth.apply_auth_headers(HeaderMap::new()).await?;
             Ok((request.headers(default_headers()), headers))
         })
@@ -448,6 +432,14 @@ pub enum RemoteInstalledPluginScope {
 }
 
 impl RemotePluginScope {
+    pub fn telemetry_label(self) -> &'static str {
+        match self {
+            Self::Global => "marketplace",
+            Self::Workspace => "workspace",
+            Self::User => "user",
+        }
+    }
+
     pub fn api_value(self) -> &'static str {
         match self {
             Self::Global => "GLOBAL",
@@ -534,6 +526,8 @@ pub struct RemotePluginReleaseResponse {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_local_executor: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_executor: Option<bool>,
     pub display_name: String,
     pub description: String,
     #[serde(flatten)]
@@ -632,6 +626,18 @@ pub struct RemotePluginDirectoryItem {
     #[serde(default)]
     pub eligible_plan_types: Option<Vec<String>>,
     pub release: RemotePluginReleaseResponse,
+}
+
+impl RemotePluginDirectoryItem {
+    pub fn local_plugin_id(&self) -> Result<PluginId, RemotePluginCatalogError> {
+        let marketplace_name = remote_plugin_canonical_marketplace_name(self)?;
+        PluginId::new(self.name.clone(), marketplace_name.to_owned()).map_err(|err| {
+            RemotePluginCatalogError::UnexpectedResponse(format!(
+                "invalid remote plugin config id for `{}` in `{marketplace_name}`: {err}",
+                self.name
+            ))
+        })
+    }
 }
 
 pub fn remote_plugin_canonical_marketplace_name(

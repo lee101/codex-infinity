@@ -13,8 +13,11 @@ use codex_attachment_store::UploadContent;
 use codex_attachment_store::UploadFuture;
 use codex_attachment_store::UploadRequest;
 use codex_attachment_store::UploadResult;
+use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_features::Feature;
+use codex_history::InitialHistory;
+use codex_history::ResumedHistory;
 use codex_history::RolloutItem;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
@@ -35,6 +38,7 @@ use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_protocol::user_input::UserInput;
+use codex_thread_store::LoadThreadHistoryParams;
 use codex_utils_image::data_url_from_bytes;
 use core_test_support::TempDirExt;
 use core_test_support::responses;
@@ -64,6 +68,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+const TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const UPLOADED_FILE_ID: &str = "file_uploaded_image";
 
 #[derive(Default)]
@@ -173,7 +178,7 @@ fn extract_image_url(item: &ResponseItem) -> Option<String> {
             ContentItem::InputImage {
                 image: ImageReference::Inline { image_url },
                 ..
-            } => Some(image_url.clone()),
+            } => Some(image_url.to_string()),
             _ => None,
         }),
         _ => None,
@@ -284,7 +289,9 @@ async fn copy_paste_local_image_persists_rollout_request_shape() -> anyhow::Resu
                 ),
             },
             ContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(ImageDetail::Original),
             },
             ContentItem::InputText {
@@ -313,11 +320,12 @@ async fn drag_drop_image_persists_rollout_request_shape() -> anyhow::Result<()> 
         codex,
         cwd,
         session_configured,
-        home: _home,
+        home,
         ..
-    } = test_codex().build(&server).await?;
-
-    let image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".to_string();
+    } = test_codex()
+        .with_history_mode(ThreadHistoryMode::Paginated)
+        .build(&server)
+        .await?;
 
     let response = sse(vec![
         ev_response_created("resp-1"),
@@ -335,7 +343,7 @@ async fn drag_drop_image_persists_rollout_request_shape() -> anyhow::Result<()> 
             TurnInputRequest::user_input(vec![
                 UserInput::Image {
                     image: ImageReference::Inline {
-                        image_url: image_url.clone(),
+                        image_url: Arc::from(TINY_PNG_DATA_URL),
                     },
                     detail: None,
                 },
@@ -368,6 +376,7 @@ async fn drag_drop_image_persists_rollout_request_shape() -> anyhow::Result<()> 
 
     let rollout_path = codex.rollout_path().expect("rollout path");
     let rollout_text = read_rollout_text(&rollout_path).await?;
+    assert!(!codex_rollout::image_db_path(home.path()).exists());
     let actual = find_user_message_with_image(&rollout_text)
         .expect("expected user message with input image in rollout");
 
@@ -379,7 +388,9 @@ async fn drag_drop_image_persists_rollout_request_shape() -> anyhow::Result<()> 
         role: "user".to_string(),
         content: vec![
             ContentItem::InputImage {
-                image: ImageReference::Inline { image_url },
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(ImageDetail::Original),
             },
             ContentItem::InputText {
@@ -503,7 +514,7 @@ async fn uploaded_images_preserve_user_message_display_history() -> anyhow::Resu
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                image_url: "data:image/png;base64,bm90IGFuIGltYWdl".to_string(),
+                image_url: Arc::from("data:image/png;base64,bm90IGFuIGltYWdl"),
             },
             detail: None,
         },
@@ -513,7 +524,7 @@ async fn uploaded_images_preserve_user_message_display_history() -> anyhow::Resu
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                image_url: image_url.clone(),
+                image_url: Arc::from(image_url.as_str()),
             },
             detail: None,
         },
@@ -528,7 +539,9 @@ async fn uploaded_images_preserve_user_message_display_history() -> anyhow::Resu
             detail: Some(ImageDetail::Original),
         },
         UserInput::Image {
-            image: ImageReference::Inline { image_url },
+            image: ImageReference::Inline {
+                image_url: Arc::from(image_url),
+            },
             detail: None,
         },
     ];
@@ -637,6 +650,118 @@ async fn uploaded_images_preserve_user_message_display_history() -> anyhow::Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paginated_rollout_images_have_independent_owners_and_follow_resume_feature()
+-> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let image_turn = || {
+        TurnInputRequest::user_input(vec![UserInput::Image {
+            image: ImageReference::Inline {
+                image_url: Arc::from(TINY_PNG_DATA_URL),
+            },
+            detail: Some(ImageDetail::High),
+        }])
+    };
+    let parent = test_codex()
+        .with_history_mode(ThreadHistoryMode::Paginated)
+        .with_config(|config| {
+            let _ = config.features.enable(Feature::RolloutImageBlobs);
+            let _ = config.features.enable(Feature::Collab);
+            let _ = config.features.enable(Feature::MultiAgentV2);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let parent_id = parent.session_configured.thread_id;
+    let completion = sse(vec![ev_completed("resp-spawned")]);
+    responses::mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-parent"),
+                responses::ev_function_call_with_namespace(
+                    "spawn-image",
+                    "collaboration",
+                    "spawn_agent",
+                    r#"{"message":"inspect image","task_name":"image_worker","fork_turns":"all"}"#,
+                ),
+                ev_completed("resp-parent"),
+            ]),
+            completion.clone(),
+            completion,
+        ],
+    )
+    .await;
+    let mut created_threads = parent.thread_manager.subscribe_thread_created();
+    parent.codex.start_or_steer_turn(image_turn()).await?;
+    wait_for_event(&parent.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let child_id = created_threads.recv().await?;
+    let child = parent.thread_manager.get_thread(child_id).await?;
+    wait_for_event(&child, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    child.shutdown_and_wait().await?;
+    parent.codex.shutdown_and_wait().await?;
+    parent.thread_manager.remove_thread(&parent_id).await;
+
+    for thread_id in [parent_id, child_id] {
+        assert!(codex_rollout::has_thread_images(parent.home.path(), &[thread_id]).await?);
+    }
+
+    let parent_rollout = parent.codex.rollout_path().context("parent rollout path")?;
+    let prior_len = fs::read_to_string(&parent_rollout)?.len();
+    let mut resumed_config = parent.config.clone();
+    let _ = resumed_config.features.disable(Feature::RolloutImageBlobs);
+    // A new reader must recover references from disk with writes already disabled.
+    let store = codex_core::ThreadStoreBuilder::from_config(
+        &resumed_config,
+        codex_core::init_state_db(&resumed_config).await,
+    )
+    .build();
+    let model_context = store
+        .load_latest_model_context(LoadThreadHistoryParams {
+            thread_id: parent_id,
+            include_archived: false,
+        })
+        .await?;
+    let initial_history = InitialHistory::Resumed(ResumedHistory {
+        history_revision: model_context.revision,
+        conversation_id: model_context.thread_id,
+        history: Arc::new(model_context.items),
+        rollout_path: Some(parent_rollout.clone()),
+    });
+    let resumed = parent
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            initial_history,
+            history_mode: Some(ThreadHistoryMode::Paginated),
+            ..StartThreadOptions::new(resumed_config)
+        })
+        .await?
+        .thread;
+    let resumed_response =
+        responses::mount_sse_once(&server, sse(vec![ev_completed("resp-resumed")])).await;
+    resumed.start_or_steer_turn(image_turn()).await?;
+    wait_for_event(&resumed, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    assert_eq!(
+        resumed_response
+            .single_request()
+            .message_input_image_urls("user"),
+        vec![TINY_PNG_DATA_URL.to_string(); 2]
+    );
+    resumed.shutdown_and_wait().await?;
+    let rollout = fs::read_to_string(parent_rollout)?;
+    let image = find_user_message_with_image(&rollout[prior_len..])
+        .as_ref()
+        .and_then(extract_image_url)
+        .context("new user image should be persisted")?;
+    assert_eq!(image, TINY_PNG_DATA_URL);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resumed_history_only_emits_resize_notices_for_new_images() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -693,7 +818,7 @@ async fn resumed_history_only_emits_resize_notices_for_new_images() -> anyhow::R
         /*index*/ 0,
         ContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: original_image_url.clone(),
+                image_url: Arc::from(original_image_url.as_str()),
             },
             detail: Some(ImageDetail::High),
         },
@@ -730,7 +855,7 @@ async fn resumed_history_only_emits_resize_notices_for_new_images() -> anyhow::R
         .codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Image {
             image: ImageReference::Inline {
-                image_url: original_image_url.clone(),
+                image_url: Arc::from(original_image_url.as_str()),
             },
             detail: Some(ImageDetail::High),
         }]))
@@ -879,7 +1004,7 @@ async fn resumed_history_only_emits_resize_notices_for_new_images() -> anyhow::R
                 role: "user".to_string(),
                 content: vec![ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: original_image_url,
+                        image_url: Arc::from(original_image_url),
                     },
                     detail: Some(ImageDetail::High),
                 }],

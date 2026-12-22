@@ -11,9 +11,6 @@
 //! This module does not evaluate whether an action is safe to run; it only
 //! presents choices and routes user decisions.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 #[cfg(test)]
 use crate::app_command::AppCommand as Op;
@@ -25,7 +22,6 @@ use crate::bottom_pane::list_selection_view::ListSelectionView;
 use crate::bottom_pane::list_selection_view::SelectionItem;
 use crate::bottom_pane::list_selection_view::SelectionViewParams;
 use crate::bottom_pane::popup_consts::accept_cancel_hint_line;
-use crate::diff_model::FileChange;
 use crate::exec_command::strip_bash_lc_and_escape;
 use crate::history_cell;
 use crate::history_cell::ReviewDecision;
@@ -46,6 +42,7 @@ use codex_app_server_protocol::FileSystemAccessMode;
 use codex_app_server_protocol::FileSystemPath;
 use codex_app_server_protocol::FileSystemSandboxEntry;
 use codex_app_server_protocol::FileSystemSpecialPath;
+use codex_app_server_protocol::FileUpdateChange;
 use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::NetworkApprovalContext;
 use codex_app_server_protocol::NetworkApprovalProtocol;
@@ -55,7 +52,6 @@ use codex_features::Features;
 use codex_protocol::ThreadId;
 use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -68,6 +64,7 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Wrap;
+use std::path::PathBuf;
 
 /// Request coming from the agent that needs user approval.
 #[derive(Clone, Debug)]
@@ -126,8 +123,8 @@ pub(crate) struct ApplyPatchApprovalRequest {
     pub thread_label: Option<String>,
     pub id: String,
     pub reason: Option<String>,
-    pub cwd: AbsolutePathBuf,
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub cwd: Option<PathBuf>,
+    pub changes: Vec<FileUpdateChange>,
 }
 
 #[derive(Clone, Debug)]
@@ -1168,6 +1165,7 @@ fn elicitation_options(keymap: &ApprovalKeymap, has_required_fields: bool) -> Ve
 mod tests {
     use super::*;
     use crate::app_event::AppEvent;
+    use crate::diff_render::DiffSummary;
     use crate::keymap::RuntimeKeymap;
     use codex_app_server_protocol::AdditionalFileSystemPermissions;
     use codex_app_server_protocol::AdditionalNetworkPermissions;
@@ -1179,19 +1177,24 @@ mod tests {
     use codex_config::types::TuiKeymap;
     use codex_protocol::models::FileSystemPermissions;
     use codex_protocol::models::NetworkPermissions;
+    use codex_protocol::protocol::FileChange;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use codex_utils_absolute_path::test_support::PathExt;
     use codex_utils_absolute_path::test_support::test_path_buf;
+    use codex_utils_path_uri::EnvironmentPathUri;
+    use codex_utils_path_uri::PathUri;
     use crossterm::event::KeyModifiers;
     use insta::assert_snapshot;
     use pretty_assertions::assert_eq;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use tokio::sync::mpsc::unbounded_channel;
 
     fn absolute_path(path: &str) -> AbsolutePathBuf {
         AbsolutePathBuf::from_absolute_path(path).expect("absolute path")
     }
 
-    fn render_overlay_lines(view: &ApprovalOverlay, width: u16) -> String {
+    fn render_overlay_lines(view: &dyn Renderable, width: u16) -> String {
         let height = view.desired_height(width);
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         view.render(Rect::new(0, 0, width, height), &mut buf);
@@ -1513,8 +1516,8 @@ mod tests {
                 thread_label: None,
                 id: "patch".into(),
                 reason: None,
-                cwd: absolute_path("/tmp"),
-                changes: HashMap::new(),
+                cwd: None,
+                changes: Vec::new(),
             }),
         ] {
             match &mut request {
@@ -2279,12 +2282,66 @@ mod tests {
                 move_path: Some(PathBuf::from(foreign_move_path)),
             },
         );
+        // A remote rename can have exactly the same native names as the local edit.
+        let remote = codex_app_server_protocol::FileUpdateChange {
+            path: "old.txt".into(),
+            path_uri: Some("env://build/work/old.txt".to_owned().try_into().unwrap()),
+            kind: codex_app_server_protocol::PatchChangeKind::Update {
+                move_path: Some("new.txt".into()),
+                move_path_uri: Some("env://build/work/new.txt".to_owned().try_into().unwrap()),
+            },
+            diff: String::new(),
+        };
+        let mut changes = codex_app_server_protocol::convert_patch_changes(
+            &changes, /*environment_cwd*/ None,
+        );
+        changes.push(codex_app_server_protocol::FileUpdateChange {
+            kind: codex_app_server_protocol::PatchChangeKind::Update {
+                move_path: Some("/C:/a.md".into()),
+                move_path_uri: None,
+            },
+            ..remote.clone()
+        });
+        changes.push(codex_app_server_protocol::FileUpdateChange {
+            path_uri: Some(
+                "env://local/%5Cserver/share/a.md"
+                    .to_owned()
+                    .try_into()
+                    .unwrap(),
+            ),
+            path: r"/\server/share/a.md".into(),
+            kind: codex_app_server_protocol::PatchChangeKind::Add,
+            diff: String::new(),
+        });
+        changes.push(remote);
+        let local = changes
+            .iter_mut()
+            .find(|change| change.path == "bug1.txt")
+            .unwrap();
+        let file = test_path_buf("/tmp/bug1.txt").abs();
+        local.path_uri =
+            Some(EnvironmentPathUri::new("local".into(), PathUri::from_abs_path(&file)).unwrap());
+        let cwd = test_path_buf("/tmp").abs();
+        let transcript = crate::diff_render::create_diff_summary(
+            &changes,
+            cwd.as_path(),
+            /*wrap_cols*/ 120,
+        );
+        assert!(transcript.iter().any(|line| {
+            line.to_string()
+                .contains("env://build/work/old.txt → [build] /C:/a.md")
+        }));
+        let pager: Box<dyn Renderable> =
+            DiffSummary::new(changes.clone(), Some(cwd.to_path_buf())).into();
+        let labels = render_overlay_lines(pager.as_ref(), /*width*/ 120);
+        assert!(labels.lines().any(|line| line.starts_with("bug1.txt ")));
+        assert!(labels.contains("env://build/work/old.txt → env://build/work/new.txt"));
         let request = ApprovalRequest::ApplyPatch(ApplyPatchApprovalRequest {
             thread_id: ThreadId::new(),
             thread_label: Some("Banach [worker]".to_string()),
             id: "test".to_string(),
             reason: None,
-            cwd: test_path_buf("/tmp").abs(),
+            cwd: Some(cwd.to_path_buf()),
             changes,
         });
         let keymap = crate::keymap::RuntimeKeymap::defaults();
@@ -2298,11 +2355,18 @@ mod tests {
         let rendered = render_overlay_lines(&view, /*width*/ 120);
         assert!(rendered.contains("Thread: Banach [worker]"));
         assert!(rendered.contains("Description: Apply proposed file edits"));
-        for path in ["/tmp/bug1.txt", "/tmp/new.txt", "/tmp/old.txt"] {
-            assert!(rendered.contains(&format!("Destination: {}", test_path_buf(path).display())));
-        }
-        for path in [foreign_path, foreign_move_path] {
-            assert!(rendered.contains(&format!("Destination: {path}")));
+        for destination in [
+            test_path_buf("/tmp/bug1.txt").display().to_string(),
+            "old.txt → new.txt".to_string(),
+            format!("{foreign_path} → {foreign_move_path}"),
+            "env://build/work/old.txt → env://build/work/new.txt".to_string(),
+            "env://build/work/old.txt → [build] /C:/a.md".to_string(),
+            r"/\server/share/a.md".to_string(),
+        ] {
+            assert!(
+                rendered.contains(&format!("Destination: {destination}")),
+                "{rendered}"
+            );
         }
         assert!(rendered.contains("o to open thread"));
         assert!(!rendered.contains("$ apply_patch"));
@@ -2317,8 +2381,8 @@ mod tests {
             thread_label: None,
             id: "test".to_string(),
             reason: None,
-            cwd: absolute_path("/tmp"),
-            changes: HashMap::new(),
+            cwd: None,
+            changes: Vec::new(),
         });
         let view = make_overlay(request, tx, Features::with_defaults());
         assert_snapshot!(

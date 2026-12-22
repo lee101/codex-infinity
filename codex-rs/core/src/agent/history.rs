@@ -6,6 +6,7 @@ use crate::compact_remote_v2::retained_client_items;
 use crate::config::Config;
 use crate::context::BaseInstructionsFragment;
 use crate::context::ContextualUserFragment;
+use crate::context::CostBudgetReminder;
 use crate::context::CurrentTimeReminder;
 use crate::context::CurrentTimeUnavailable;
 use crate::context::DeveloperInstructions;
@@ -19,6 +20,7 @@ use crate::context::world_state::IncrementalToolsUpdate;
 use crate::context::world_state::PersistentModeState;
 use crate::rollout::truncation::unfinished_turn;
 use crate::session::multi_agents::resolve_usage_hints;
+use crate::session::multi_agents::session_usage_hints;
 use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::thread_manager::ThreadManagerState;
 use codex_context_fragments::set_annotated_content;
@@ -330,6 +332,7 @@ fn retain_forked_developer_message(item: &mut ResponseItem, usage_hint_texts: &[
                 .starts_with(crate::guardian::AUTO_REVIEW_DENIED_ACTION_APPROVAL_DEVELOPER_PREFIX)
             || MultiAgentModeInstructions::matches_text(text)
             || CurrentTimeReminder::matches_text(text)
+            || CostBudgetReminder::matches_text(text)
             || CurrentTimeUnavailable::matches_text(text)
             || usage_hint_texts
                 .iter()
@@ -427,6 +430,8 @@ pub(super) async fn prepare_forked_history(
     let multi_agent_v2_usage_hint_texts_to_filter: Vec<String> =
         if multi_agent_version.uses_v2_runtime() {
             let parent_config = parent_thread.session.get_config().await;
+            // Match unmarked legacy roles rendered from the startup configuration.
+            // The child's new role uses the current session capacity below.
             let parent_usage_hints = resolve_usage_hints(
                 &parent_config.multi_agent_v2,
                 ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
@@ -488,7 +493,10 @@ pub(super) async fn prepare_forked_history(
             content.retain_mut(|content_item| {
                 if matches!(
                     content_item.kind().as_str(),
-                    BaseInstructionsFragment::KIND | IncrementalToolsUpdate::KIND
+                    BaseInstructionsFragment::KIND
+                        | IncrementalToolsUpdate::KIND
+                        | IncrementalToolsUpdate::DIRECT_NAMESPACES_REMOVED
+                        | IncrementalToolsUpdate::DIRECT_NAMESPACES_RESTORED
                 ) {
                     return preserve_context_baselines;
                 }
@@ -575,16 +583,12 @@ pub(super) async fn prepare_forked_history(
             .as_ref()
             .map(|hints| hints.subagent.clone())
             .unwrap_or_else(|| {
-                resolve_usage_hints(
+                session_usage_hints(
+                    &parent_thread.session,
                     &config.multi_agent_v2,
                     ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
                     !config.update_plan_enabled,
-                    parent_thread
-                        .session
-                        .services
-                        .local_agent_runtime
-                        .subagent_limit_override(),
-                    config.features.enabled(Feature::ConfigTools),
+                    /*config_tools_enabled*/ false,
                 )
                 .subagent
             })

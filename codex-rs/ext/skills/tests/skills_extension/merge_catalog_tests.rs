@@ -104,6 +104,14 @@ impl MergeHarness {
             .with_host_provider(Arc::new(HostSkillProvider::new()))
             .with_executor_provider(Arc::new(executor))
             .with_cloud_provider(Arc::new(cloud));
+        // Grouped catalogs include custom providers. Listing must exclude their warnings.
+        let mut custom = provider(vec![]);
+        custom.catalog.warnings.push("Custom warning".into());
+        let providers = providers.with_provider(codex_skills_extension::SkillProviderSource::new(
+            SkillSourceKind::Custom("test".into()),
+            "test",
+            Arc::new(custom),
+        ));
         let mut builder = ExtensionRegistryBuilder::new();
         install_with_providers(&mut builder, providers, skills_extension_config);
         let harness = Self {
@@ -275,15 +283,21 @@ async fn call_tool_with_budget(
             payload: payload.clone(),
         })
         .await?;
-    if name == "list" {
-        assert_eq!(
-            result.contains_external_context(),
-            arguments["authority"]["kind"] == "cloud"
-        );
-    }
     let response = result
         .post_tool_use_response("skill-test", &payload)
         .ok_or_else(|| FunctionCallError::RespondToModel("missing skill response".to_string()))?;
+    if name == "list" {
+        let cloud_page = response["skills"]
+            .as_array()
+            .ok_or_else(|| FunctionCallError::RespondToModel("missing skills array".to_string()))?
+            .iter()
+            .any(|skill| skill["authority"]["kind"] == "cloud");
+        assert_eq!(
+            result.contains_external_context(),
+            arguments["authority"]["kind"] == "cloud" || cloud_page,
+            "{response}"
+        );
+    }
     let includes_cloud_location = response["installations"]
         .as_array()
         .is_some_and(|locations| {
@@ -333,12 +347,14 @@ async fn grouped_v2_catalog_routes_through_the_cloud_package_to_an_executor() ->
     let tools = harness.tools(&harness.step_store).await;
     let rendered = harness.render().await?;
     assert!(
-        rendered.contains(
-            "- deploy [cloud, executor via skills.installations] (plugin, 1 skill) | work"
-        ),
+        rendered.contains("- deploy [executor via skills.installations] (plugin, 1 skill) | work"),
         "{rendered}"
     );
     let list = call_tool(&tools, "list", json!({"authority":{"kind":"cloud"}})).await?;
+    assert_eq!(
+        list,
+        call_tool(&tools, "list", json!({"plugin":"deploy"})).await?
+    );
     let package = &list["skills"][0]["package"];
     assert_eq!(package, &json!(cloud.id.0));
     let locations = call_tool(&tools, "installations", json!({"package":package})).await?;
@@ -411,6 +427,12 @@ async fn v2_merged_skills_preserve_cloud_metadata_and_accepted_plugin_routes() -
     assert!(rendered.contains("Installed local description"));
     assert!(rendered.contains("- deploy:cloud:"));
     assert!(rendered.contains("- deploy:executor:"));
+    let all = call_tool(&tools, "list", json!({})).await?;
+    assert_eq!(
+        all["warnings"],
+        json!(["Cloud warning", "Executor A warning", "Executor B warning"])
+    );
+    let mut expected = Vec::new();
     for (authority, expected_packages, warnings) in [
         (
             "cloud",
@@ -438,6 +460,7 @@ async fn v2_merged_skills_preserve_cloud_metadata_and_accepted_plugin_routes() -
                 .collect::<Vec<_>>()
         );
         assert_eq!(output["warnings"], warnings);
+        expected.extend_from_slice(output["skills"].as_array().unwrap());
         assert!(
             output["skills"]
                 .as_array()
@@ -446,6 +469,7 @@ async fn v2_merged_skills_preserve_cloud_metadata_and_accepted_plugin_routes() -
                 .all(|skill| skill["authority"]["kind"] == authority)
         );
     }
+    assert_eq!(all["skills"], json!(expected));
     call_tool(&tools, "read", json!({"package": cloud.id.0})).await?;
     // Unselected, disabled, and Cloud-absent installations cannot bypass the merge.
     for entry in &installed {
@@ -464,7 +488,7 @@ async fn v2_merged_skills_preserve_cloud_metadata_and_accepted_plugin_routes() -
         harness.catalog_metrics.samples(),
         vec![
             expected_catalog_entries("cloud", "warning", /*count*/ 2),
-            expected_catalog_entries("executor", "warning", /*count*/ 6),
+            expected_executor_entries("v2", "warning", /*count*/ 6),
         ]
     );
     Ok(())
@@ -749,8 +773,8 @@ async fn v2_only_complete_cloud_catalog_excludes_unmatched_remote_skills() -> Te
         if let Some(status) = cloud_status {
             expected.push(expected_catalog_entries("cloud", status, /*count*/ 0));
         }
-        expected.push(expected_catalog_entries(
-            "executor", "complete", /*count*/ 2,
+        expected.push(expected_executor_entries(
+            "v2", "complete", /*count*/ 2,
         ));
         assert_eq!(harness.catalog_metrics.samples(), expected);
     }
@@ -1334,6 +1358,35 @@ async fn v2_implicit_and_explicit_invocations_retain_their_step_catalog() -> Tes
     assert_eq!(
         read_request_keys(&executor_reads),
         vec![(installed.authority, installed.id, installed.main_prompt)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn v1_partial_catalog_is_recorded_once_for_repeated_discovery() -> TestResult {
+    let mut executor = provider(Vec::new());
+    executor.catalog.is_partial = true;
+    let mut harness = MergeHarness::new(
+        executor,
+        provider(Vec::new()),
+        TestConfig {
+            cloud_skill_enabled: false,
+            ..default_config()
+        },
+    )
+    .await?;
+    harness.snapshots = None;
+    harness.discovery = Some(ExecutorCapabilityDiscoverySnapshot::new(
+        &harness.roots,
+        vec![Err("discovery unavailable".to_string())],
+        Default::default(),
+    ));
+    for step in ["step-1", "step-2"] {
+        harness.tools(&ExtensionData::new(step)).await;
+    }
+    assert_eq!(
+        harness.catalog_metrics.samples(),
+        vec![expected_executor_entries("v1", "partial", /*count*/ 0)]
     );
     Ok(())
 }

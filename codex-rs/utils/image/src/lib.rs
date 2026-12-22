@@ -19,7 +19,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
+use image::metadata::Orientation;
 
+const IMAGE_HEADER_BYTES: usize = 96 * 1024;
 const DATA_URL_PREFIX: &str = "data:";
 pub const PROMPT_IMAGE_PATCH_SIZE: u32 = 32;
 /// Maximum width or height used when resizing images before uploading.
@@ -47,6 +49,8 @@ pub struct EncodedImage {
     pub source_height: u32,
     pub width: u32,
     pub height: u32,
+    /// Set by the sanitizer only. Legacy encodes and unchanged sources have no claim.
+    pub sanitized_color: Option<image::ColorType>,
 }
 
 impl EncodedImage {
@@ -57,8 +61,13 @@ impl EncodedImage {
 
 /// Wraps image bytes in a data URL without decoding or validating them.
 pub fn data_url_from_bytes(mime: &str, bytes: &[u8]) -> String {
-    let encoded = BASE64_STANDARD.encode(bytes);
-    format!("data:{mime};base64,{encoded}")
+    // Deferred inputs may still be large. Encode directly into the URL buffer.
+    let mut url = format!("data:{mime};base64,");
+    if let Some(encoded_len) = base64::encoded_len(bytes.len(), /*padding*/ true) {
+        url.reserve_exact(encoded_len);
+    }
+    BASE64_STANDARD.encode_string(bytes, &mut url);
+    url
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,6 +162,7 @@ impl PreparedImage {
                 source_height: *height,
                 width: *width,
                 height: *height,
+                sanitized_color: None,
             },
             Self::Encoded(image) => image.clone(),
         }
@@ -260,6 +270,7 @@ fn prepare_for_prompt(
         source_height: height,
         width: output.width(),
         height: output.height(),
+        sanitized_color: None,
     }))
 }
 
@@ -314,6 +325,33 @@ pub fn load_data_url_for_prompt_uncached(
         prepare_for_prompt(Path::new("<data-url-image>"), &bytes, mode, decoder)?
             .resolve(&mut bytes),
     )
+}
+
+/// Reads display dimensions from at most a header's worth of base64, without decoding pixels.
+pub fn encoded_dimensions(encoded: &str) -> Option<[u32; 2]> {
+    let prefix = &encoded.as_bytes()[..encoded.len().min(IMAGE_HEADER_BYTES / 3 * 4)];
+    image_dimensions(&BASE64_STANDARD.decode(prefix).ok()?)
+}
+
+/// Reads display dimensions from the same bounded header for already decoded image bytes.
+pub fn image_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    let header = &bytes[..bytes.len().min(IMAGE_HEADER_BYTES)];
+    let mut decoder = ImageReader::new(Cursor::new(header))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(match decoder.orientation().ok()? {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => [height, width],
+        _ => [width, height],
+    })
 }
 
 /// Borrows the payload of a base64 image data URL without validating or decoding it.

@@ -8,6 +8,7 @@ use crate::environment_selection::combine_selected_capability_roots;
 use crate::mcp::McpRuntimeProjection;
 use crate::mcp_tool_call::McpToolApprovalContext;
 use crate::mcp_tool_call::capture_environment_permissions;
+use crate::state::ActiveTurn;
 use anyhow::Context;
 use codex_exec_server::ExecutorCapabilityDiscoveryCache;
 use codex_exec_server::ExecutorCapabilityDiscoverySnapshot;
@@ -77,7 +78,24 @@ impl ElicitationReviewer for GuardianMcpElicitationReviewer {
             let Some(session) = session.upgrade() else {
                 return Ok(None);
             };
-            review_guardian_mcp_elicitation(session, request).await
+            let deny_user_fallback = request.server_name == CODEX_APPS_MCP_SERVER_NAME
+                && session
+                    .services
+                    .thread_extension_data
+                    .get::<crate::DenyUserReviewedAppActions>()
+                    .is_some()
+                && request.elicitation.meta().is_some_and(|meta| {
+                    metadata_str(meta, MCP_ELICITATION_APPROVAL_KIND_KEY)
+                        == Some(MCP_ELICITATION_APPROVAL_KIND_MCP_TOOL_CALL)
+                        && meta.get(MCP_ELICITATION_STRICT_AUTO_REVIEW_KEY)
+                            != Some(&Value::Bool(true))
+                });
+            let response = review_guardian_mcp_elicitation(session, request).await?;
+            // None would ask the MCP router to prompt the user.
+            if deny_user_fallback && response.is_none() {
+                return Ok(Some(mcp_elicitation_decline_without_message()));
+            }
+            Ok(response)
         })
     }
 }
@@ -541,13 +559,14 @@ impl Session {
             let active_turn = self.active_turn.lock().await;
             active_turn
                 .as_ref()
-                .and_then(|turn| turn.task.as_ref())
+                .and_then(ActiveTurn::task)
                 .is_some_and(|task| {
                     task.kind == TaskKind::Regular
                         && task.turn_context.sub_id == turn_context.sub_id
                 })
         };
         if is_active_regular_turn {
+            self.mark_cloud_discovery_started();
             // Refresh cloud catalogs without holding the MCP permit or active-turn lock.
             futures::future::join_all(
                 self.services
@@ -582,6 +601,17 @@ impl Session {
             .map_err(|_| CodexErr::TurnAborted)?;
         self.reconcile_mcp_runtime(captured_executor_discovery_v2)
             .await;
+        // The refresh permit serializes retries with publication and binding capture.
+        struct FirstMcpCapture;
+        if is_active_regular_turn
+            && turn_context
+                .extension_data
+                .insert_if(FirstMcpCapture, |seen| seen.is_none())
+        {
+            AuthStorageOriginator::from_client_name(&turn_context.originator)
+                .scope(self.services.mcp_runtime.retry_failed_http_startups())
+                .await;
+        }
         let search_model = (turn_context.config.use_search_mcp == Some(true)
             && turn_context.apps_enabled()
             && crate::search_mcp::check_web_run_policy(&turn_context.config).is_ok())
@@ -790,7 +820,12 @@ impl Session {
         self.mcp_elicitation_lifecycle_handle
             .get_or_init(|| {
                 let elicitations = self.services.elicitations.clone();
-                codex_mcp::ElicitationLifecycle::new(move || elicitations.register())
+                codex_mcp::ElicitationLifecycle::with_policy(move |policy| match policy {
+                    codex_mcp::ElicitationPolicy::BlockToolResults => elicitations.register(),
+                    codex_mcp::ElicitationPolicy::KeepTurnOpenOnSteer => {
+                        elicitations.register_retained()
+                    }
+                })
             })
             .clone()
     }
@@ -845,7 +880,7 @@ impl Session {
             // A yielded cell can outlive its turn. A task-bound confirmation
             // must never register its reply on a different task.
             if let Some(expected) = expected_task
-                && !expected.matches(active.as_ref()?.task.as_ref()?)
+                && expected.task(active.as_ref()?).is_none()
             {
                 return None;
             }
@@ -1017,7 +1052,7 @@ async fn review_guardian_mcp_elicitation(
 ) -> anyhow::Result<Option<ElicitationResponse>> {
     let (turn_context, cancellation_token) = {
         let active = session.active_turn.lock().await;
-        let Some(task) = active.as_ref().and_then(|turn| turn.task.as_ref()) else {
+        let Some(task) = active.as_ref().and_then(ActiveTurn::task) else {
             return Ok(None);
         };
         (
@@ -1207,7 +1242,7 @@ async fn review_guardian_mcp_elicitation(
         };
         return Ok(Some(mcp_elicitation_response_from_guardian_decision(
             decision,
-            turn_context.model_info(),
+            &review_context.model_info,
         )));
     }
 
@@ -1394,6 +1429,7 @@ async fn review_guardian_mcp_elicitation(
     };
     // Release the registry entry before awaiting review. The tool owns its lifetime.
     drop(approval_context);
+    let issuing_model = Arc::clone(&review_context.model_info);
     let decision = crate::guardian::decide_approval(
         session,
         review_context,
@@ -1420,7 +1456,7 @@ async fn review_guardian_mcp_elicitation(
                 "declining Guardian MCP elicitation before review");
             return mcp_elicitation_decline_without_message();
         }
-        mcp_elicitation_response_from_guardian_decision(decision, turn_context.model_info())
+        mcp_elicitation_response_from_guardian_decision(decision, &issuing_model)
     }))
 }
 

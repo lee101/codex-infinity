@@ -91,11 +91,12 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
         Box::pin(async move {
             let ToolInvocation {
                 session,
-                turn,
+                step_context,
                 call_id,
                 payload,
                 ..
             } = invocation;
+            let turn = step_context.turn.clone();
             let ToolPayload::Function { arguments } = payload else {
                 return Err(FunctionCallError::RespondToModel(format!(
                     "{TOOL_NAME} handler received unsupported payload"
@@ -127,6 +128,7 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
             }
 
             let item = TurnItem::AgentMessage(AgentMessageItem {
+                file_environment: step_context.environments.message_file_environment(),
                 moderation: None,
                 id: call_id.into(),
                 content: vec![AgentMessageContent::Text {
@@ -136,6 +138,8 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
                 memory_citation: None,
                 delivery: Some(AgentMessageDelivery::Async),
                 questions: Some(args.questions),
+                content_format: None,
+                rendering: None,
             });
             session.emit_turn_item_started(turn.as_ref(), &item).await;
             session.emit_turn_item_completed(turn.as_ref(), item).await;

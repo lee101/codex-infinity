@@ -76,6 +76,7 @@ pub(super) async fn completed_history_app(
                 }],
             }),
             TurnItem::AgentMessage(AgentMessageItem {
+                file_environment: None,
                 moderation: None,
                 id: format!("answer-{index}"),
                 content: vec![AgentMessageContent::Text {
@@ -85,6 +86,8 @@ pub(super) async fn completed_history_app(
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                content_format: None,
+                rendering: None,
             }),
         ];
         events.extend(items.into_iter().map(|item| {
@@ -128,7 +131,8 @@ pub(super) async fn completed_history_app(
 
 #[tokio::test]
 async fn older_page_updates_the_parked_parent_without_moving_focus() -> Result<()> {
-    let (mut app, _codex_home, thread_id) = completed_history_app(&["Oldest", "Newest"]).await?;
+    let (mut app, _codex_home, thread_id) =
+        completed_history_app(&["Oldest", "Middle", "Newest"]).await?;
     let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let started = app_server
         .resume_thread(
@@ -178,11 +182,33 @@ async fn older_page_updates_the_parked_parent_without_moving_focus() -> Result<(
     );
     side_frame(&mut app, &mut tui, size)?;
     let wheel = mouse(MouseEventKind::ScrollUp, /*column*/ 4, /*row*/ 3);
-    assert!(app.handle_owned_transcript_event(&mut tui, &mut app_server, &wheel)?);
+    for _ in 0..3 {
+        assert!(app.handle_owned_transcript_event(&mut tui, &mut app_server, &wheel)?);
+    }
+    let mut first_page = true;
     loop {
         let event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
             .await?
             .expect("wheel on the parent requests its older page");
+        if first_page && let AppEvent::OlderThreadHistoryLoaded { cursor, .. } = &event {
+            // Keep a real continuation cursor but model a page with no visible rows.
+            let mut page = app_server
+                .thread_items_page(
+                    thread_id,
+                    /*turn_id*/ None,
+                    Some(cursor.clone()),
+                    /*limit*/ 1,
+                )
+                .await?;
+            let next = page.next_cursor.clone().expect("another page");
+            page.data.clear();
+            app.handle_older_history_page(&mut tui, &mut app_server, thread_id, cursor, Ok(page))
+                .await?;
+            assert!(app_server.is_older_history_page_pending(thread_id, &next));
+            assert!(side_frame(&mut app, &mut tui, size)?.contains("Loading earlier messages"));
+            first_page = false;
+            continue;
+        }
         let loaded = matches!(event, AppEvent::OlderThreadHistoryLoaded { .. });
         if loaded {
             // The request can finish while the focused thread is replaying its own history.
@@ -682,7 +708,7 @@ async fn closing_the_first_preview_restores_the_draft_and_keeps_the_file_availab
         thread_id,
         original_path,
         path,
-        /*location*/ None,
+        crate::markdown_render::PreviewTarget::Unknown,
         /*focus*/ true,
     ))
     .await?;
@@ -711,7 +737,7 @@ async fn closing_the_first_preview_restores_the_draft_and_keeps_the_file_availab
         .entries
         .iter()
         .map(|file| {
-            std::path::Path::new(&file.path)
+            std::path::Path::new(file.as_str())
                 .file_name()
                 .and_then(|name| name.to_str())
         })
@@ -777,7 +803,7 @@ async fn sidebar_files_load_older_items_without_advancing_transcript_history() -
                 files
                     .entries
                     .iter()
-                    .any(|entry| entry.path.ends_with("earlier.md"))
+                    .any(|entry| entry.as_str().ends_with("earlier.md"))
             })
     };
     assert!(!has_earlier_file(&app));

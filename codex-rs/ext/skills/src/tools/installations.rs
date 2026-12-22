@@ -10,6 +10,7 @@ use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolExecutorFuture;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolSpec;
+use codex_tools::ToolExposure;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -19,6 +20,7 @@ use crate::aliases::SkillLocator;
 use super::InstallationLocation;
 use super::InstallationSource;
 use super::MAX_HANDLE_BYTES;
+use super::PackageLookup;
 use super::SkillToolAuthoritySelector;
 use super::SkillToolContext;
 use super::parse_args;
@@ -59,6 +61,10 @@ impl ToolExecutor for InstallationsTool {
         skill_tool_name(TOOL_NAME)
     }
 
+    fn exposure(&self) -> ToolExposure {
+        self.context.exposure
+    }
+
     fn supports_parallel_tool_calls(&self) -> bool {
         true
     }
@@ -66,7 +72,11 @@ impl ToolExecutor for InstallationsTool {
     fn spec(&self) -> ToolSpec {
         skill_function_tool::<InstallationsArgs, InstallationsResponse>(
             TOOL_NAME,
-            "Find a skill's enabled Cloud and executor locations, including those omitted by skills.read. Pass its provided package directly; root aliases are resolved automatically. Use source {kind: cloud} for Cloud or {kind: executor, environment_id: ...} for one environment. Omit source for all locations. Cloud locations return package and resource: pass both directly to skills.read to read the main instruction file, usually SKILL.md. Executor locations return environment_id and skill_root, the absolute directory containing instructions and supporting files such as scripts. Pass next_cursor back as cursor with the same package and source to continue listing locations. Omit cursor to start again. An empty list without next_cursor means no enabled location matches.",
+            if self.context.short_descriptions {
+                "List enabled locations for a package or alias, optionally by source. Cloud returns package and resource for skills.read. Executors return environment_id and skill_root."
+            } else {
+                "Find a skill's enabled Cloud and executor locations, including those omitted by skills.read. Pass its provided package directly; root aliases are resolved automatically. Use source {kind: cloud} for Cloud or {kind: executor, environment_id: ...} for one environment. Omit source for all locations. Cloud locations return package and resource: pass both directly to skills.read to read the main instruction file, usually SKILL.md. Executor locations return environment_id and skill_root, the absolute directory containing instructions and supporting files such as scripts. Pass next_cursor back as cursor with the same package and source to continue listing locations. Omit cursor to start again. An empty list without next_cursor means no enabled location matches."
+            },
         )
     }
 
@@ -91,7 +101,7 @@ impl ToolExecutor for InstallationsTool {
                 }
                 let matches = self
                     .context
-                    .matching_packages(&args.package, /*reads*/ None, /*source*/ None)
+                    .matching_packages(&args.package, PackageLookup::Installations)
                     .inspect_err(|_| outcome = "ambiguous_name")?;
                 let (entry, _) = matches.first().ok_or_else(|| {
                     outcome = if args.package.alias_source().is_some()

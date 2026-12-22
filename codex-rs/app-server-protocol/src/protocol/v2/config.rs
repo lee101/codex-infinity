@@ -392,6 +392,9 @@ pub enum ConfigWriteErrorCode {
 pub struct ConfigReadParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_layers: bool,
+    /// Return an empty `origins` map when only the configuration values are needed.
+    #[ts(optional = nullable)]
+    pub exclude_origins: Option<bool>,
     /// Optional working directory to resolve project config layers. If specified,
     /// return the effective config as seen from that directory (i.e., including any
     /// project layers between `cwd` and the project/repo root).
@@ -426,6 +429,8 @@ pub struct ConfigRequirements {
     pub cli_auth_credentials_store: Option<CliAuthCredentialsStoreMode>,
     pub chatgpt_base_url: Option<String>,
     pub additional_developer_instructions: Option<String>,
+    /// Managed workspace announcements in display order.
+    pub workspace_announcements: Option<Vec<WorkspaceAnnouncement>>,
     #[experimental(nested)]
     pub allowed_approval_policies: Option<Vec<AskForApproval>>,
     #[experimental("configRequirements/read.allowedApprovalsReviewers")]
@@ -482,6 +487,16 @@ pub enum CliAuthCredentialsStoreMode {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub struct WorkspaceAnnouncement {
+    pub id: String,
+    pub message: String,
+    pub title: Option<String>,
+    pub button_label: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct AutoReviewRequirements {
     pub required_on_models: Option<Vec<String>>,
     pub ignore_rules: Option<Vec<String>>,
@@ -526,6 +541,7 @@ pub struct OtelRequirements {
     pub trace_exporter: Option<OtelExporter>,
     pub metrics_exporter: Option<OtelExporter>,
     pub span_attributes: Option<HashMap<String, String>>,
+    pub resource_attributes: Option<HashMap<String, String>>,
     pub tracestate: Option<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
@@ -597,6 +613,7 @@ pub struct ComputerUseRequirements {
 pub struct BrowserUseRequirements {
     pub extension: Option<BrowserUseExtensionRequirements>,
     pub allow_webmcp: Option<bool>,
+    pub bypass_network_sandbox_policy: Option<bool>,
     pub allow_history_access: Option<bool>,
     pub disable_auto_review: Option<bool>,
     pub allow_global_persistent_approval: Option<bool>,

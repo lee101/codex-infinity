@@ -475,6 +475,79 @@ impl WorldStateSection for MixedOutputSection {
     }
 }
 
+#[tokio::test]
+async fn only_eligible_typed_sections_defer_and_extensions_keep_their_snapshots() {
+    let (session, mut turn) = crate::session::tests::make_session_and_context().await;
+    Arc::make_mut(&mut turn.config)
+        .features
+        .enable(Feature::AdditionalContextGetter)
+        .unwrap();
+    let mut state = WorldState::default();
+    state.add_section(MixedOutputSection(1));
+    state.add_section(ContextWindowGuidanceState::new(Some("guidance")));
+    let extension = WorldStateSectionContribution::new("host_skills", |_| {
+        (
+            Some(json!("snapshot")),
+            Some(RenderedWorldStateFragment::new(
+                "developer",
+                ("", ""),
+                input_text("available skills".to_string()),
+            )),
+        )
+    });
+    state.add_extension_section(extension);
+    state.add_extension_section(WorldStateSectionContribution::new("checkpoint", |_| {
+        (Some(json!("pending")), None)
+    }));
+    let mut model = turn.capture_current_model_info().model.as_ref().clone();
+    model.injected_additional_context_keys = None;
+    state.defer_unlisted(&turn, &model).await;
+    assert_eq!(
+        serde_json::to_value(state.render_full().0).unwrap(),
+        json!({
+            "context_window_guidance": "guidance",
+            "host_skills": "snapshot",
+            "checkpoint": "pending",
+        })
+    );
+    let deferred = state.deferred.as_ref().unwrap();
+    assert_eq!(deferred.get("host_skills"), None);
+    assert!(
+        deferred
+            .get(MixedOutputSection::ID)
+            .unwrap()
+            .contains("before tools")
+    );
+
+    let mut index = deferred.index_state(&turn, &session.context_ids);
+    index.defer_unlisted(&turn, &model).await;
+    assert!(index.deferred.as_ref().unwrap().is_empty());
+    let (snapshot, updates) = index.render_full();
+    assert_eq!(updates.len(), 1);
+    assert!(snapshot.section(DeferredWorldStateKeys::ID).is_some());
+    assert!(snapshot.section(AdditionalContextState::ID).is_none());
+    let (unchanged, updates) = index.render_input(Some(&snapshot), &[]);
+    assert_eq!(unchanged, snapshot);
+    assert!(updates.is_empty());
+
+    model.injected_additional_context_keys =
+        Some(vec![MixedOutputSection::ID.into(), "host_skills".into()]);
+    state.add_section(MixedOutputSection(2));
+    state.defer_unlisted(&turn, &model).await;
+    assert!(state.sections.contains_key(MixedOutputSection::ID));
+    assert_eq!(
+        state.render_full().0.sections["host_skills"],
+        json!("snapshot")
+    );
+    let deferred = state.deferred.as_ref().unwrap();
+    assert!(deferred.is_empty());
+    let (cleared, updates) = deferred
+        .index_state(&turn, &session.context_ids)
+        .render_input(Some(&snapshot), &[]);
+    assert_eq!(cleared, WorldStateSnapshot::default());
+    assert!(updates.is_empty());
+}
+
 #[test]
 fn mixed_output_preserves_order_and_restores_its_snapshot() {
     use crate::context_manager::updates::merge_world_state_updates;

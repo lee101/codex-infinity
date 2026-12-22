@@ -1090,9 +1090,10 @@ async fn sandbox_blocks_metadata_writes_inside_writable_root(name: &str, config:
         return;
     }
 
-    let home = tempfile::tempdir().expect("tempdir");
-    let metadata = home.path().join(name);
-    std::fs::create_dir(&metadata).expect("create protected directory");
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let home = scratch.path().join("group/team/home");
+    let metadata = home.join(name);
+    std::fs::create_dir_all(&metadata).expect("create protected directory");
     let target = metadata.join(config);
     std::fs::write(&target, "original").expect("write protected config");
     let output = run_cmd_result_with_writable_roots(
@@ -1103,12 +1104,24 @@ async fn sandbox_blocks_metadata_writes_inside_writable_root(name: &str, config:
 writable_home="$1"
 printf permitted > "$writable_home/allowed"
 if (printf changed > "$2") 2>/dev/null; then exit 1; fi
+# A later launch would miss the protected metadata if either ancestor moved.
+cd "$3"
+mkdir group/sibling
+printf permitted > group/sibling/file
+mv group/sibling group/renamed
+for ancestor in group/team group; do
+    if mv "$ancestor" "${ancestor}-moved" 2>/dev/null; then
+        echo "unexpectedly renamed $ancestor" >&2
+        exit 2
+    fi
+done
 printf protected"#,
             "metadata-test",
-            home.path().to_str().expect("UTF-8 home"),
+            home.to_str().expect("UTF-8 home"),
             target.to_str().expect("UTF-8 config"),
+            scratch.path().to_str().expect("UTF-8 scratch"),
         ],
-        &[home.path().to_path_buf()],
+        &[scratch.path().to_path_buf(), home.clone()],
         LONG_TIMEOUT_MS,
         /*use_legacy_landlock*/ false,
         /*network_access*/ true,
@@ -1121,7 +1134,11 @@ printf protected"#,
     );
     assert_eq!(std::fs::read_to_string(target).unwrap(), "original");
     assert_eq!(
-        std::fs::read_to_string(home.path().join("allowed")).unwrap(),
+        std::fs::read_to_string(home.join("allowed")).unwrap(),
+        "permitted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(scratch.path().join("group/renamed/file")).unwrap(),
         "permitted"
     );
 }
@@ -1647,10 +1664,14 @@ test ! -e "$registry"
 
 enum WritableAliasLayout {
     RootAndProject,
+    RootAndProjectWithAliasedRead,
+    DuplicateProject,
     NestedProjects,
 }
 
 #[test_case::test_case(WritableAliasLayout::RootAndProject; "root_and_project")]
+#[test_case::test_case(WritableAliasLayout::RootAndProjectWithAliasedRead; "root_and_project_with_aliased_read")]
+#[test_case::test_case(WritableAliasLayout::DuplicateProject; "duplicate_project")]
 #[test_case::test_case(WritableAliasLayout::NestedProjects; "nested_projects")]
 #[tokio::test]
 async fn writable_aliases_preserve_physical_denials_and_reopened_children(
@@ -1694,8 +1715,10 @@ async fn writable_aliases_preserve_physical_denials_and_reopened_children(
     rule(reopened.clone(), Write);
     rule(reopened.join("hidden"), Deny);
     rule(readonly_reopened.clone(), Write);
+    rule(readonly_reopened.clone(), Read);
     let (probe, readonly_rule) = match layout {
-        WritableAliasLayout::RootAndProject => {
+        WritableAliasLayout::RootAndProject
+        | WritableAliasLayout::RootAndProjectWithAliasedRead => {
             std::os::unix::fs::symlink("/", &outer).expect("root alias");
             std::os::unix::fs::symlink(&data, &inner).expect("project alias");
             // A non-root launcher cannot create missing metadata mountpoints under `/`.
@@ -1704,7 +1727,24 @@ async fn writable_aliases_preserve_physical_denials_and_reopened_children(
                     rule(root.join(name), Write);
                 }
             }
-            ("private/secret", inner.join("nested/readonly"))
+            let rule = if matches!(layout, WritableAliasLayout::RootAndProjectWithAliasedRead) {
+                inner.join("nested/readonly")
+            } else {
+                readonly.clone()
+            };
+            ("private/secret", rule)
+        }
+        WritableAliasLayout::DuplicateProject => {
+            std::os::unix::fs::symlink(&data, &outer).expect("outer alias");
+            std::os::unix::fs::symlink(&data, &inner).expect("inner alias");
+            rule(inner.join("private/secret"), Deny);
+            rule(outer.join("private"), Deny);
+            std::fs::create_dir(data.join(".git")).expect("metadata directory");
+            let secret = data.join(".git/secret");
+            std::fs::write(&secret, "secret").expect("metadata secret");
+            rule(secret, Deny);
+            rule(inner.join("nested/readonly"), Read);
+            (".git/secret", outer.join("nested/readonly"))
         }
         WritableAliasLayout::NestedProjects => {
             let nested = data.join("nested");
@@ -1730,6 +1770,7 @@ test "$(/bin/cat nested/readonly/keep)" = original
 if (printf changed >> nested/readonly/keep) 2>/dev/null; then exit 11; fi
 printf reopened > nested/readonly/reopened/allowed
 printf allowed > private/reopened/written
+printf writable >> sibling
 /bin/cat sibling private/reopened/written"#,
             "sh",
             probe,
@@ -1748,7 +1789,7 @@ printf allowed > private/reopened/written
             output.stdout.text.as_str(),
             output.stderr.text.as_str()
         ),
-        (0, "publicallowed", "")
+        (0, "publicwritableallowed", "")
     );
     for (path, expected) in [
         (readonly.join("keep"), "original"),
@@ -1958,7 +1999,9 @@ mod daemon_sockets_tests;
 
 #[tokio::test]
 async fn pinned_inner_helper_uses_saved_path_only_when_proc_is_hidden() {
+    use std::io::Read;
     use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
 
     if should_skip_bwrap_tests().await {
@@ -2015,6 +2058,8 @@ test "$pid" = "$$" || exit 73"#,
         }
         let profile =
             PermissionProfile::from_runtime_permissions(policy, NetworkSandboxPolicy::Restricted);
+        let (mut receiver, sender) = UnixStream::pair().unwrap();
+        let route_fd = sender.as_raw_fd();
         let mut command = std::process::Command::new(&helper);
         if let Some(bundle) = &bundle {
             let fd = bundle.as_raw_fd();
@@ -2023,7 +2068,8 @@ test "$pid" = "$$" || exit 73"#,
         } else if allow_unsealed {
             command.arg("--allow-unsealed-bwrap");
         }
-        let output = command
+        command
+            .arg(format!("--inner-route-fd={route_fd}"))
             .arg0(&saved)
             .arg("--pin-inner-helper-with-fallback")
             .arg(&saved)
@@ -2039,9 +2085,29 @@ read -r pid comm state parent rest < /proc/self/stat
 test ! -r "/proc/$parent/exe""#,
                 "sh",
             ])
-            .arg(&helper)
-            .output()
-            .unwrap();
+            .arg(&helper);
+        // Leave the reporting socket close-on-exec for the first launch.
+        let without_report = command.output().unwrap();
+        assert_eq!(
+            without_report.status.code(),
+            Some(expected),
+            "{without_report:?}"
+        );
+        codex_utils_pty::attach_fds(&mut command, &[route_fd]);
+        let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        drop(sender);
+        let mut reports = Vec::new();
+        receiver.read_to_end(&mut reports).unwrap();
+        match reports.as_slice() {
+            [route, b'W' | b'S' | b'U'] => {
+                // The saved path names the replacement and the selected bwrap is system-provided.
+                assert_eq!(*route, if expected == 0 { b'R' } else { b'P' });
+            }
+            [route] if bundle.is_some() || allow_unsealed => {
+                assert_eq!(*route, if expected == 0 { b'F' } else { b'P' });
+            }
+            _ => panic!("unexpected launch report: {reports:?}"),
+        }
     }
 }

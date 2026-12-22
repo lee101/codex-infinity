@@ -62,6 +62,7 @@ fn goal_accounting_ignores_plan_mode_turns() {
 #[test]
 fn empty_continuations_require_three_turns_without_activity_or_goal_changes() {
     let empty_final = TurnItem::AgentMessage(AgentMessageItem {
+        file_environment: None,
         moderation: None,
         id: "empty".into(),
         content: vec![AgentMessageContent::Text { text: " \n".into() }],
@@ -69,6 +70,8 @@ fn empty_continuations_require_three_turns_without_activity_or_goal_changes() {
         memory_citation: None,
         delivery: None,
         questions: None,
+        content_format: None,
+        rendering: None,
     });
     for (interruption, blocking_turn) in [
         ("none", 3),

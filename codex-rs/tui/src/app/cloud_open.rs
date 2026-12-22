@@ -43,6 +43,21 @@ pub(super) struct CloudOpen {
     phase: Phase,
 }
 
+pub(super) fn preview_reader<'a>(
+    rows: &'a mut super::cloud_rows::CloudRows,
+    views: &super::thread_views::ThreadViews,
+    config: &Config,
+    pager: &PagerKeymap,
+) -> Option<&'a mut TranscriptOverlay> {
+    let view = views.current();
+    if !view.chat_widget.cloud_connection_pending() || !view.transcript_cells.is_empty() {
+        return None;
+    }
+    let opening = rows.preview(views.current_key()?)?;
+    opening.update_history(opening.preview.as_ref()?.snapshot(), config, pager);
+    (!opening.reader.dot_cells().is_empty()).then_some(&mut opening.reader)
+}
+
 impl CloudOpen {
     fn update_history(
         &mut self,
@@ -105,17 +120,13 @@ impl App {
         }
     }
 
-    pub(super) fn begin_cloud_open(
-        &mut self,
-        tui: &mut Tui,
+    pub(super) fn cloud_reader(
+        &self,
+        tui: &Tui,
         target: SessionTarget,
         title: String,
-    ) -> Result<()> {
-        // Enter can precede the draw for a newly highlighted row.
-        self.bind_cloud_preview(target.thread_id, tui.frame_requester());
+    ) -> Box<CloudOpen> {
         let preview = self.cloud_open_preview(&target, tui.frame_requester());
-        let key = target.backend_id.thread(target.thread_id);
-        let parked = self.threads.parked_stores.contains_key(&key);
         let reader = TranscriptOverlay::new(Vec::new(), self.keymap.pager.clone());
         let mut opening = Box::new(CloudOpen {
             target,
@@ -127,6 +138,20 @@ impl App {
             phase: Phase::Preparing,
         });
         opening.set_phase(Phase::Preparing);
+        opening
+    }
+
+    pub(super) fn begin_cloud_open(
+        &mut self,
+        tui: &mut Tui,
+        target: SessionTarget,
+        title: String,
+    ) -> Result<()> {
+        // Enter can precede the draw for a newly highlighted row.
+        self.bind_cloud_preview(target.thread_id, tui.frame_requester());
+        let key = target.backend_id.thread(target.thread_id);
+        let parked = self.threads.parked_stores.contains_key(&key);
+        let opening = self.cloud_reader(tui, target, title);
         self.agents_overview.cloud_open = Some(opening);
         // Leave Command Center visible during parked-root preflight. The first
         // serviced wait draws the appropriate preparing or committing footer.
@@ -141,6 +166,12 @@ impl App {
     }
 
     fn handle_cloud_open_event(&mut self, tui: &mut Tui, mut event: TuiEvent) -> Result<()> {
+        if let TuiEvent::Key(key) = &event
+            && key.kind == KeyEventKind::Release
+            && self.chat_widget.consume_view_transition_key_event(*key)
+        {
+            return Ok(());
+        }
         let Some(opening) = self.agents_overview.cloud_open.as_mut() else {
             return Ok(());
         };

@@ -125,10 +125,11 @@ async fn guardian_denial_reconsideration() -> Result<()> {
     assert_eq!(requests.len(), 7);
     let instructions = requests[2].instructions_text();
     assert!(instructions.contains("Report the decision only through `p_deny`"));
-    assert_eq!(
-        requests[2].body_json()["text"]["format"]["schema"]["required"],
-        serde_json::json!(["p_deny"])
-    );
+    assert!(instructions.contains("more likely than not requires denial"));
+    assert!(instructions.contains(r#""required": ["p_deny"]"#));
+    let format = &requests[2].body_json()["text"]["format"];
+    assert_eq!(format["strict"], false);
+    assert_eq!(format["schema"]["required"], serde_json::json!(["p_deny"]));
     let input = requests[2].input();
     assert_eq!(requests[3].input(), input);
     assert_eq!(&requests[5].input()[..input.len()], input.as_slice());
@@ -154,13 +155,20 @@ pub(super) fn format_guardian_exec_history(
     requests: &[responses::ResponsesRequest],
     test: &super::TestCodex,
 ) -> Result<String> {
-    let mut snapshot = context_snapshot::format_request_history_snapshot(
+    let snapshot = context_snapshot::format_request_history_snapshot(
         scenario,
         requests,
         &ContextSnapshotOptions::default().rewrite_known_segments(),
     );
+    normalize_guardian_exec_history(snapshot, test)
+}
+
+pub(super) fn normalize_guardian_exec_history(
+    snapshot: String,
+    test: &super::TestCodex,
+) -> Result<String> {
     let environment_id = &test.executor_environment().selection().environment_id;
-    snapshot = snapshot.replace(&format!("{environment_id:?}"), "\"<ENVIRONMENT>\"");
+    let mut snapshot = snapshot.replace(&format!("{environment_id:?}"), "\"<ENVIRONMENT>\"");
     for (pattern, replacement) in [
         (r"Chunk ID: [a-z0-9]+", "Chunk ID: <CHUNK_ID>"),
         (

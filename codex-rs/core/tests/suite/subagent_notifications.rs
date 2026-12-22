@@ -58,6 +58,7 @@ use core_test_support::responses::ResponseMock;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::assert_parent_turn;
 use core_test_support::responses::assert_root_turn;
+use core_test_support::responses::canonical_turn_metadata;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
@@ -107,6 +108,9 @@ use super::direct_tool_metadata::tool_call_metadata;
 
 #[path = "spawn_settings_tests.rs"]
 mod spawn_settings_tests;
+
+#[path = "collab_local_media_tests.rs"]
+mod collab_local_media_tests;
 
 #[path = "guardian_subagent_notification_tests.rs"]
 mod guardian_subagent_notification_tests;
@@ -2250,18 +2254,28 @@ async fn spawn_v2_child_with_fork_turns(
 ) -> Result<(ResponsesRequest, ResponsesRequest)> {
     let server = start_mock_server().await;
     let test = builder
-        .with_config(|config| {
-            config
-                .features
-                .enable(Feature::Collab)
-                .expect("enable collab");
-            config
-                .features
-                .enable(Feature::MultiAgentV2)
-                .expect("enable V2 spawn");
-        })
+        .with_config(enable_v2_spawn)
         .build_with_auto_env(&server)
         .await?;
+    spawn_v2_child(&server, &test, fork_turns).await
+}
+
+fn enable_v2_spawn(config: &mut Config) {
+    config
+        .features
+        .enable(Feature::Collab)
+        .expect("enable collab");
+    config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .expect("enable V2 spawn");
+}
+
+async fn spawn_v2_child(
+    server: &MockServer,
+    test: &TestCodex,
+    fork_turns: &str,
+) -> Result<(ResponsesRequest, ResponsesRequest)> {
     let mut spawn = ev_function_call_with_namespace(
         SPAWN_CALL_ID,
         MULTI_AGENT_V2_NAMESPACE,
@@ -2279,7 +2293,7 @@ async fn spawn_v2_child_with_fork_turns(
         ])
     };
     let responses = mount_sse_sequence(
-        &server,
+        server,
         vec![
             sse(vec![
                 ev_response_created("spawn"),
@@ -2307,6 +2321,66 @@ async fn spawn_v2_child_with_fork_turns(
         .find(|request| request.header("thread-id") == Some(child_id.to_string()))
         .expect("request from the spawned child");
     Ok((parent_request, child_request))
+}
+
+#[test_case("all", false, true, None; "full fork enables budgeting")]
+#[test_case("all", true, false, None; "full fork disables budgeting")]
+#[test_case("none", false, true, None; "fresh child enables budgeting")]
+#[test_case("all", false, true, Some(false); "explicit off overrides child model")]
+#[test_case("all", true, false, Some(true); "explicit on overrides child model")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_token_budget_uses_own_model(
+    fork_turns: &str,
+    parent_enabled: bool,
+    child_enabled: bool,
+    configured: Option<bool>,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let mut builder = test_codex();
+    for (model, enabled) in [
+        (INHERITED_MODEL, parent_enabled),
+        (V2_DEFAULT_MODEL, child_enabled),
+    ] {
+        builder = builder.with_model_info_override(model, move |model| {
+            // Keep the copied history intact across the model change.
+            model.comp_hash = None;
+            model.model_messages.get_or_insert_default().token_budget = enabled.then(|| {
+                let mut budget = super::token_budget::model_token_budget_config();
+                budget.enabled = true;
+                budget
+            });
+        });
+    }
+    if let Some(enabled) = configured {
+        builder = builder.with_pre_build_hook(move |home| {
+            std::fs::write(
+                home.join("config.toml"),
+                format!("[features.token_budget]\nenabled = {enabled}\n"),
+            )
+            .expect("write token-budget setting");
+        });
+    }
+
+    let builder = builder.with_model(INHERITED_MODEL).with_config(|config| {
+        config.model_context_window = Some(128_000);
+        config.agent_default_subagent_model = Some(V2_DEFAULT_MODEL.to_string());
+    });
+    let (parent, child) = spawn_v2_child_with_fork_turns(builder, fork_turns).await?;
+    assert_eq!(parent.body_json()["model"], INHERITED_MODEL);
+    assert_eq!(child.body_json()["model"], V2_DEFAULT_MODEL);
+    assert_eq!(
+        !super::token_budget::token_budget_contexts(&parent).is_empty(),
+        configured.unwrap_or(parent_enabled)
+    );
+    // A fork may still contain the parent's window. Only count the child's own window.
+    assert_eq!(
+        super::token_budget::token_budget_contexts(&child)
+            .iter()
+            .filter(|text| text.contains("Agent name: /root/worker\n"))
+            .count(),
+        usize::from(configured.unwrap_or(child_enabled))
+    );
+    Ok(())
 }
 
 #[test_case("all", 1; "forked history")]
@@ -2347,6 +2421,35 @@ async fn persistent_child_receives_budget_only_through_history(
     let parent_budget = budgets(&parent);
     assert_eq!(parent_budget.len(), 1);
     assert_eq!(budgets(&child), parent_budget[..inherited_budgets]);
+    Ok(())
+}
+
+#[test_case(None; "same effort")]
+#[test_case(Some(ReasoningEffort::High); "changed effort")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forked_child_only_appends_a_changed_reasoning_effort(
+    child_effort: Option<ReasoningEffort>,
+) -> Result<()> {
+    use super::reasoning_effort_override::effort_update;
+
+    skip_if_no_network!(Ok(()));
+    // HTTP leaves the child without a prewarmed request baseline.
+    let child_update = child_effort.clone().map(effort_update);
+    let builder = super::reasoning_effort_override::override_builder().with_config(move |config| {
+        config.agent_default_subagent_reasoning_effort = child_effort;
+    });
+    let server = start_mock_server().await;
+    let test = super::reasoning_effort_override::thread_with_changed_effort(
+        &server,
+        builder.with_config(enable_v2_spawn),
+        ReasoningEffort::Medium,
+    )
+    .await?;
+    let (parent, child) = spawn_v2_child(&server, &test, "all").await?;
+    let mut expected = vec![effort_update(ReasoningEffort::Medium)];
+    assert_eq!(parent.inputs_of_type("configuration_update"), expected);
+    expected.extend(child_update);
+    assert_eq!(child.inputs_of_type("configuration_update"), expected);
     Ok(())
 }
 
@@ -2774,6 +2877,8 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     );
     // If the child is still running when the parent turn starts, wait_agent blocks
     // until mailbox delivery. The follow-up request must then contain that delivery.
+    // Use a valid predecessor so the wait itself cannot make the list unknown.
+    const WAIT_ID: &str = "resp_33333333333333333333333333333333";
     mount_sse_once_match(
         &server,
         |req: &wiremock::Request| {
@@ -2781,14 +2886,14 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
                 && !body_contains(req, "Message Type: FINAL_ANSWER")
         },
         sse(vec![
-            ev_response_created("resp-parent-3"),
+            ev_response_created(WAIT_ID),
             ev_function_call_with_namespace(
                 "wait-agent-call",
                 MULTI_AGENT_V2_NAMESPACE,
                 "wait_agent",
                 "{}",
             ),
-            ev_completed("resp-parent-3"),
+            ev_completed(WAIT_ID),
         ]),
     )
     .await;
@@ -2820,6 +2925,7 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(0);
             config.model_provider.supports_websockets = false;
+            config.model_provider.include_internal_metadata = true;
         })
         .with_history_mode(history_mode)
         .build(&server)
@@ -2828,11 +2934,7 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     test.submit_turn(TURN_1_PROMPT).await?;
     let child_body = wait_for_child_request(&child_request).await?.body_json();
     let expected_completed_activity = if matches!(scenario, CompletionScenario::Completed) {
-        let child_turn_metadata: Value = serde_json::from_str(
-            child_body["client_metadata"]["x-codex-turn-metadata"]
-                .as_str()
-                .expect("child turn metadata"),
-        )?;
+        let child_turn_metadata = canonical_turn_metadata(&child_body)?;
         let parent_turn_id = child_turn_metadata["parent_turn_id"]
             .as_str()
             .expect("child parent turn ID")
@@ -2907,6 +3009,11 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
         .expect("timed out waiting for parent turn completion");
 
     let request = agent_request.single_request();
+    if matches!(scenario, CompletionScenario::TerminalError) {
+        let metadata = canonical_turn_metadata(&request.body_json())?;
+        assert!(metadata["sampling_request_id"].is_string());
+        assert_eq!(metadata.get("predecessor_response_ids"), None);
+    }
     assert_eq!(
         strip_response_item_ids_from_json(strip_metadata_from_json(Value::Array(
             request.inputs_of_type("agent_message"),
