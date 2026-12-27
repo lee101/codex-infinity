@@ -1,9 +1,9 @@
 ---
 source: tui/src/app/tests/safety_buffering.rs
-assertion_line: 279
+assertion_line: 296
 expression: "format!(\"{loading}\\n\\n{notice}\")"
 ---
-• I can’t help with this request. Preparing alternative suggestions…
+I can’t help with this request. Preparing alternative suggestions…
 
 ⓘ This content can’t be shown
   We take extra caution with requests that could enable access to accounts or

@@ -1,0 +1,15 @@
+---
+source: tui/src/chatwidget/tests/app_server.rs
+expression: confirmation(80)
+---
+Work  Stop this attempt and retry?
+  └                                                                         ry
+      This will stop the current attempt and retry in a new thread. Any     .
+      file changes or other actions already taken will remain.
+
+› As  Your message will be sent again using Faster Model, which may be
+      less capable on complex tasks.
+  gp
+
+    › 1. Keep waiting
+      2. Stop and retry

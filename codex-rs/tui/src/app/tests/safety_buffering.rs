@@ -412,8 +412,51 @@ async fn open_local_task(
     Ok(tui)
 }
 
+// Each case boots an embedded server. Keep related scenarios together
+// without charging all eight server lifetimes to a single test timeout.
+#[derive(Clone, Copy)]
+enum Timing {
+    BeforeFirstEvent,
+    DuringTurn,
+    AfterCompletion,
+    AgentDuringTurn,
+    AgentAfterCompletion,
+    IdleAgent,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn returning_to_a_running_task_restores_its_partial_reply() -> Result<()> {
+async fn returning_to_a_running_task_restores_its_partial_reply_during_turn() -> Result<()> {
+    check_task_restoration(&[(false, Timing::DuringTurn), (true, Timing::DuringTurn)]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_to_a_running_task_restores_its_partial_reply_across_backends() -> Result<()> {
+    check_task_restoration(&[
+        (true, Timing::BeforeFirstEvent),
+        (true, Timing::AfterCompletion),
+    ])
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_to_a_running_task_restores_its_partial_reply_same_backend() -> Result<()> {
+    check_task_restoration(&[
+        (false, Timing::AfterCompletion),
+        (false, Timing::AgentDuringTurn),
+    ])
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_to_a_running_task_restores_its_partial_reply_finished_agents() -> Result<()> {
+    check_task_restoration(&[
+        (true, Timing::AgentAfterCompletion),
+        (true, Timing::IdleAgent),
+    ])
+    .await
+}
+
+async fn check_task_restoration(cases: &[(bool, Timing)]) -> Result<()> {
     use crate::app::agents_overview::tests::overview_thread;
     use crate::app::app_server_event_targets::ServerNotificationThreadTarget;
     use crate::app::app_server_event_targets::server_notification_thread_target;
@@ -423,25 +466,8 @@ async fn returning_to_a_running_task_restores_its_partial_reply() -> Result<()> 
     use codex_app_server_protocol as protocol;
 
     core_test_support::skip_if_no_network!(Ok(()));
-    enum Timing {
-        BeforeFirstEvent,
-        DuringTurn,
-        AfterCompletion,
-        AgentDuringTurn,
-        AgentAfterCompletion,
-        IdleAgent,
-    }
     let plan_opening = "<proposed_plan>\nCount in order.\n- 1\n- 2\n- 3\n- 4\n- 5\n- 6\n- 7\n- 8\n- 9\n</proposed_plan>\nStarting.\n\nOne";
-    for (switch_backend, timing) in [
-        (false, Timing::DuringTurn),
-        (true, Timing::DuringTurn),
-        (true, Timing::BeforeFirstEvent),
-        (false, Timing::AfterCompletion),
-        (true, Timing::AfterCompletion),
-        (false, Timing::AgentDuringTurn),
-        (true, Timing::AgentAfterCompletion),
-        (true, Timing::IdleAgent),
-    ] {
+    for &(switch_backend, timing) in cases {
         let running_agent = matches!(timing, Timing::AgentDuringTurn);
         let completed_agent = matches!(timing, Timing::AgentAfterCompletion | Timing::IdleAgent);
         let select_agent = running_agent || completed_agent;
