@@ -30,7 +30,7 @@ fn search_lens(round: usize) -> &'static str {
         return "Check recent changes against documented promises. Find missing tests.";
     }
     if index == 2 {
-        return "Find a shared cause behind recurring failures.";
+        return "Find why failures recur together.";
     }
     if index == 3 {
         return "Test data shape, order or ownership at a component boundary.";
@@ -50,19 +50,19 @@ fn search_lens(round: usize) -> &'static str {
 fn execution_lens(round: usize) -> &'static str {
     let index = round % 6;
     if index == 0 {
-        return "Start with the top unfinished item. Reproduce its failure.";
+        return "Reproduce the top unfinished item’s failure.";
     }
     if index == 1 {
-        return "Resolve the biggest prerequisite, then finish dependent work.";
+        return "Resolve the main prerequisite. Finish dependent work.";
     }
     if index == 2 {
         return "Fix failing acceptance checks in order and rerun them.";
     }
     if index == 3 {
-        return "Complete the user journey, including integration and failure handling.";
+        return "Complete the user flow including integration and failures.";
     }
     if index == 4 {
-        return "Reproduce the last review failure. Fix its cause and test adjacent cases.";
+        return "Reproduce review failure, fix cause, test nearby cases.";
     }
     "Reconcile open deliverables with current evidence. Advance independent work."
 }
@@ -70,10 +70,10 @@ fn execution_lens(round: usize) -> &'static str {
 fn verification_lens(round: usize) -> &'static str {
     let index = round % 4;
     if index == 0 {
-        return "Test from the user entry point. Check for missing integration or masked failures.";
+        return "Test user flow for integration gaps and hidden failures.";
     }
     if index == 1 {
-        return "Challenge the weakest claim with a test that fails before the fix.";
+        return "Test the weakest claim. Confirm failure before fixing.";
     }
     if index == 2 {
         return "Match requirements to observed outputs, including failure paths.";
@@ -92,11 +92,11 @@ pub fn idea_prompt(phase: usize, round: usize) -> String {
             "Rank up to four new ideas by user impact, confidence, effort and reversibility. ",
         );
         text.push_str(search_lens(round));
-        text.push_str(" Per idea: ID, evidence, action, test.");
+        text.push_str(" Each needs ID/evidence/action/test.");
     } else if phase == 2 {
         text.push_str("Finish ranked priorities. ");
         text.push_str(execution_lens(round));
-        text.push_str(" Verify each ID. Only report changes, checks, blockers.");
+        text.push_str(" Verify each ID. Report only changes/checks/blockers.");
     } else {
         text.push_str("Review: ");
         text.push_str(verification_lens(round));
@@ -115,7 +115,7 @@ fn recovery_lens(attempt: usize, round: usize) -> &'static str {
             return "Reproduce the smallest failure. Fix the mismatch.";
         }
         if index == 1 {
-            return "Compare against the last verified state. Restore the first missing change.";
+            return "Compare with last verified state. Restore first missing change.";
         }
         return "Retest the diagnosis with fresh evidence at the failure.";
     }
@@ -124,9 +124,9 @@ fn recovery_lens(attempt: usize, round: usize) -> &'static str {
             return "Test two rival causes cheaply. Act on the evidence.";
         }
         if index == 1 {
-            return "Trace the failed check back to the first broken contract.";
+            return "Trace failure to the first broken contract.";
         }
-        return "Vary one input from a passing case. Fix the first divergence.";
+        return "Change one passing input. Fix first divergence.";
     }
     if attempt == 3 {
         if index == 0 {
@@ -135,10 +135,10 @@ fn recovery_lens(attempt: usize, round: usize) -> &'static str {
         if index == 1 {
             return "Isolate the blocker. Verify independent components before reconnecting.";
         }
-        return "Challenge a shared assumption. Revise if disproved.";
+        return "Test a shared assumption. Revise if disproved.";
     }
     if index == 0 {
-        return "Name the blocking dependency. Finish the top independent item.";
+        return "Name blocker. Finish top independent item.";
     }
     if index == 1 {
         return "Deliver a working slice. Identify unmet acceptance criteria.";
@@ -149,7 +149,7 @@ fn recovery_lens(attempt: usize, round: usize) -> &'static str {
 pub fn recovery_prompt(attempt: usize, round: usize) -> String {
     let mut text = "Recovery: Same IDs, new tactic. ".to_string();
     text.push_str(recovery_lens(attempt, round));
-    text.push_str(" Check prior effects before retry. Report verified changes.");
+    text.push_str(" Check effects before retry. Report verified changes.");
     text.push_str(bounds());
     text
 }
