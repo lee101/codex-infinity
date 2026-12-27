@@ -14,12 +14,12 @@ fn sanitize_auto_next_goal_objective(objective: String) -> String {
 
 fn local_steps_prompt(index: usize, review: bool) -> String {
     let action = if review {
-        "Review: Check the main risk against existing evidence. Fix one verified gap."
+        "Review: Check the main risk. Fix a proven gap."
     } else {
         AUTO_NEXT_STEPS_TEMPLATES[index % AUTO_NEXT_STEPS_TEMPLATES.len()]
     };
     format!(
-        "{action} Reuse context, narrow tool output, report changes and checks only. Original authority only. Stop, approval needed, blocked or exhausted: end [auto-next-stop]. Batch verified with useful work remaining: end [priorities-verified]."
+        "{action} Reuse context. Limit tool output. Report changes and checks only. Original permissions only. Stop request, pending approval, blocked or done: end [auto-next-stop]. Batch verified, more work: end [priorities-verified]."
     )
 }
 

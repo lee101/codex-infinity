@@ -502,14 +502,14 @@ const AUTO_NEXT_REVIEW_INTERVAL: usize = 3;
 const AUTO_NEXT_DONE_SUFFIX_STEPS: &str =
     "\n\nWhen there are no more meaningful next steps, create this file exactly: ";
 const AUTO_NEXT_STEPS_TEMPLATES: &[&str] = &[
-    "Trace the unfinished requirement from entry point to output. Fix the first demonstrated gap and test it.",
-    "Reproduce the most consequential outstanding failure with a minimal case. Verify the fix against that case.",
-    "Compare current changes with the requested acceptance criteria. Close the largest verified gap.",
-    "Inspect callers and existing tests for a missed edge case. Exercise it before changing behavior.",
-    "Check the weakest assumption in the current approach against real project evidence. Use the result to choose the next action.",
-    "Find the smallest end-to-end check that distinguishes success from partial completion. Run it and address the result.",
-    "Identify the blocking dependency and test an independent safe path toward the same objective.",
-    "Review recent failed attempts. Choose a different diagnostic and carry its finding through verification.",
+    "Trace the unfinished workflow. Fix and test the first proven gap.",
+    "Minimize the main failure. Verify the fix against that case.",
+    "Check acceptance criteria. Close the largest verified gap.",
+    "Inspect callers and tests. Reproduce a missed edge case before editing.",
+    "Test the weakest assumption against project evidence. Act on the result.",
+    "Run a minimal end-to-end check. Fix partial results.",
+    "Isolate the blocker. Test an independent path to the same goal.",
+    "Try a fresh diagnostic for recent failures. Verify the fix.",
 ];
 const AUTO_NEXT_STEPS_REVIEW_TEMPLATE: &str = "Review: Step back and assess the recent reasoning summaries, tool trace, and original task. Decide whether the agent is on track, what code search or context would help, and then take the best next step.";
 

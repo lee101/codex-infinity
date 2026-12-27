@@ -24,81 +24,81 @@ pub fn recovery_limit() -> usize {
 fn search_lens(round: usize) -> &'static str {
     let index = round % 8;
     if index == 0 {
-        return "Trace the user's most common workflow. Where does a real input first produce an incomplete or surprising result?";
+        return "Trace a common user input to its first wrong result.";
     }
     if index == 1 {
-        return "Compare documented promises to actual outputs and recent changes. Find a promise that lacks a convincing check.";
+        return "Check recent changes against documented promises. Find missing tests.";
     }
     if index == 2 {
-        return "Sample recurring failures and near misses. Separate their shared cause from incidental symptoms.";
+        return "Find a shared cause behind recurring failures.";
     }
     if index == 3 {
-        return "Look at boundaries between components. Test an assumption about data shape, ordering or ownership.";
+        return "Test data shape, order or ownership at a component boundary.";
     }
     if index == 4 {
-        return "Find a measurable source of latency or wasted resources. Require a baseline and a correctness guard before optimizing.";
+        return "Measure waste. Establish baseline and correctness checks first.";
     }
     if index == 5 {
-        return "Inspect interruption, retry and resume behavior. Look for lost work, duplicate effects or misleading success.";
+        return "Test retry and resume for lost work, duplicates or false success.";
     }
     if index == 6 {
-        return "Find a repeated manual workaround. Check which underlying constraint makes it necessary and who benefits from removing it.";
+        return "Trace a recurring workaround to its cause and affected users.";
     }
-    "Compare the strongest prior solution with a substantially different design. Identify the cheapest observation that could change the choice."
+    "Compare rival designs. What cheap test could reverse the choice?"
 }
 
 fn execution_lens(round: usize) -> &'static str {
     let index = round % 6;
     if index == 0 {
-        return "Start with the highest-ranked unfinished item. Carry it from the first failing example through a verified result.";
+        return "Start with the top unfinished item. Reproduce its failure.";
     }
     if index == 1 {
-        return "Resolve the prerequisite that unlocks the most remaining work, then finish the dependent items.";
+        return "Resolve the biggest prerequisite, then finish dependent work.";
     }
     if index == 2 {
-        return "Take the acceptance checks in order. Turn each missing result into a concrete fix and rerun the check.";
+        return "Fix failing acceptance checks in order and rerun them.";
     }
     if index == 3 {
-        return "Close the gap between the current implementation and the actual user journey, including integration and failure handling.";
+        return "Complete the user journey, including integration and failure handling.";
     }
     if index == 4 {
-        return "Use the last review's counterexample as the first regression case. Fix the cause and check adjacent cases.";
+        return "Reproduce the last review failure. Fix its cause and test adjacent cases.";
     }
-    "Reconcile the ranked list with the latest evidence. Complete each open deliverable, working around independent blockers."
+    "Reconcile open deliverables with current evidence. Advance independent work."
 }
 
 fn verification_lens(round: usize) -> &'static str {
     let index = round % 4;
     if index == 0 {
-        return "Check the finished result from the user's entry point. Look for a missing integration step or a fallback masking failure.";
+        return "Test from the user entry point. Check for missing integration or masked failures.";
     }
     if index == 1 {
-        return "Challenge the weakest claim with a negative example. Confirm that the check would fail on the earlier behavior.";
+        return "Challenge the weakest claim with a test that fails before the fix.";
     }
     if index == 2 {
-        return "Trace each requirement to a concrete artifact and observed outcome. Check the paths that the happy case skips.";
+        return "Match requirements to observed outputs, including failure paths.";
     }
-    "Independently reproduce the highest-impact result and check that the change preserved the original constraints."
+    "Reproduce the main result independently and recheck constraints."
 }
 
 fn bounds() -> &'static str {
-    " Original scope and permissions only. Stop request, approval needed, exhausted or blocked: end [auto-next-stop]."
+    " Original scope and permissions only. Stop request, pending approval, blocked or done: end [auto-next-stop]."
 }
 
 pub fn idea_prompt(phase: usize, round: usize) -> String {
     let mut text = String::new();
     if phase == 1 {
-        text.push_str("Rank ideas. Reuse evidence, check gaps. ");
+        text.push_str("Rank ideas. ");
         text.push_str(search_lens(round));
-        text.push_str(" Rank up to four new options by impact, confidence, effort and reversibility. User needs first. One line each: ID, evidence, action, success check.");
+        text.push_str(" Order up to four new options by user impact, confidence, effort and reversibility. Each line: ID, evidence, action, test.");
     } else if phase == 2 {
-        text.push_str("Work through our ranked priorities. Keep IDs. ");
+        text.push_str("Work through our ranked priorities. ");
         text.push_str(execution_lens(round));
-        text.push_str(" Finish and verify each. Skip blocked items after naming the blocker. Report only changes and checks.");
+        text.push_str(" Finish and verify each ID. Report only changes, checks and blockers.");
     } else {
-        text.push_str("Review: Check the same IDs. ");
+        text.push_str("Review: ");
         text.push_str(verification_lens(round));
-        text.push_str(" Fix gaps. Name open IDs and actions. If all verified and useful scope remains, end [priorities-verified].");
+        text.push_str(" Fix gaps. List open IDs and actions. All verified with work remaining: end [priorities-verified].");
     }
     text.push_str(bounds());
     text
@@ -108,44 +108,44 @@ fn recovery_lens(attempt: usize, round: usize) -> &'static str {
     let index = round % 3;
     if attempt == 1 {
         if index == 0 {
-            return "Reproduce the smallest failing case and compare expected to observed output. Use the difference to make one targeted correction.";
+            return "Reproduce the smallest failure. Fix the mismatch.";
         }
         if index == 1 {
-            return "Locate the last verified state. Compare it with the current artifact and isolate the first missing change.";
+            return "Compare against the last verified state. Restore the first missing change.";
         }
-        return "Check a new source of evidence at the point of failure. Test whether the previous diagnosis still holds.";
+        return "Retest the diagnosis with fresh evidence at the failure.";
     }
     if attempt == 2 {
         if index == 0 {
-            return "List two competing causes. Run the cheapest check that would disprove one, then act on the surviving evidence.";
+            return "Test two rival causes cheaply. Act on the evidence.";
         }
         if index == 1 {
-            return "Work backward from the acceptance check. Inspect the first input or dependency that does not match its contract.";
+            return "Trace the failed check back to the first broken contract.";
         }
-        return "Find a known-good example and vary one input at a time. Use the first divergence to choose the fix.";
+        return "Vary one input from a passing case. Fix the first divergence.";
     }
     if attempt == 3 {
         if index == 0 {
-            return "Drop the failing tactic. Try a reversible alternative through a different interface and compare its outcome.";
+            return "Switch interfaces. Test a reversible alternative.";
         }
         if index == 1 {
-            return "Separate the blocked component from the rest. Verify an independent part against its real contract before reconnecting it.";
+            return "Isolate the blocker. Verify independent components before reconnecting.";
         }
-        return "Question the assumption shared by earlier attempts. Construct a counterexample and use it to revise the implementation.";
+        return "Challenge a shared assumption. Revise if disproved.";
     }
     if index == 0 {
-        return "Move to the highest-ranked independent unfinished item. Complete and verify it. Record the exact dependency preventing the original item.";
+        return "Name the blocking dependency. Finish the top independent item.";
     }
     if index == 1 {
-        return "Produce the smallest useful end-to-end result still possible. Check it against the original acceptance criteria and identify the precise remaining gap.";
+        return "Deliver a working slice. Identify unmet acceptance criteria.";
     }
-    "Audit the evidence for each open ID once. Finish any actionable gap now. If none can advance, report the specific missing input and stop."
+    "Audit open IDs once. Close actionable gaps or name the missing input."
 }
 
 pub fn recovery_prompt(attempt: usize, round: usize) -> String {
-    let mut text = "Recovery: Keep IDs. Change tactics. ".to_string();
+    let mut text = "Recovery: Same IDs, new tactic. ".to_string();
     text.push_str(recovery_lens(attempt, round));
-    text.push_str(" Verify prior effects before retrying. Report the delta and check.");
+    text.push_str(" Check prior effects before retrying. Verify and report changes.");
     text.push_str(bounds());
     text
 }
