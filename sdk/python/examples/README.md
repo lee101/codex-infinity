@@ -5,7 +5,8 @@ Each example folder contains runnable versions:
 - `sync.py` (public sync surface: `Codex`)
 - `async.py` (public async surface: `AsyncCodex`)
 
-All examples intentionally use only public SDK exports from `codex_app_server`.
+All examples intentionally use only public SDK exports from `openai_codex`
+and `openai_codex.types`.
 
 Examples use plain strings for text-only turns and typed input objects for
 multimodal or structured input lists.
@@ -38,16 +39,9 @@ uv sync --group dev
 source .venv/bin/activate
 ```
 
-When running examples from this repo checkout, the SDK source uses the local
-tree and does not bundle a runtime binary. The helper in `examples/_bootstrap.py`
-uses the installed `openai-codex-cli-bin` runtime package.
-
-If the pinned `openai-codex-cli-bin` runtime is not already installed, the bootstrap
-will download the matching GitHub release artifact, stage a temporary local
-`openai-codex-cli-bin` package, install it into your active interpreter, and clean up
-the temporary files afterward.
-
-The pinned runtime version comes from the SDK package version.
+The examples bootstrap local SDK imports from `sdk/python/src`. If the pinned
+runtime is not already installed, the bootstrap installs the matching runtime
+package for the active interpreter and cleans up temporary files afterward.
 
 ## Run examples
 

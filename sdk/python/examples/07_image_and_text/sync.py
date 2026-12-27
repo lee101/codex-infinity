@@ -5,15 +5,11 @@ _EXAMPLES_ROOT = Path(__file__).resolve().parents[1]
 if str(_EXAMPLES_ROOT) not in sys.path:
     sys.path.insert(0, str(_EXAMPLES_ROOT))
 
-from _bootstrap import (
-    ensure_local_sdk_src,
-    generated_sample_image_data_url,
-    runtime_config,
-)
+from _bootstrap import ensure_local_sdk_src, generated_sample_image_data_url, runtime_config
 
 ensure_local_sdk_src()
 
-from codex_app_server import Codex, ImageInput, TextInput
+from openai_codex import Codex, ImageInput, TextInput
 
 IMAGE_DATA_URL = generated_sample_image_data_url()
 

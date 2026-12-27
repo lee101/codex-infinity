@@ -4,12 +4,12 @@ import base64
 import json
 
 from app_server_harness import AppServerHarness
+
+from openai_codex import Codex, CodexConfig
 from openai_codex.generated.v2_all import (
     ChatgptAuthTokensLoginAccountParams,
     LoginAccountParams,
 )
-
-from openai_codex import Codex, CodexConfig
 
 
 def _app_server_config(harness: AppServerHarness) -> CodexConfig:

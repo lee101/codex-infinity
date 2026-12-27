@@ -2,11 +2,9 @@
 #   filename:  codex_app_server_protocol.v2.schemas.json
 
 from __future__ import annotations
-
-from enum import Enum
+from pydantic import ValidationError, model_validator, BaseModel, ConfigDict, Field, RootModel
 from typing import Annotated, Any, Literal
-
-from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, model_validator
+from enum import Enum
 
 
 class CodexAppServerProtocolV2(BaseModel):
@@ -12674,6 +12672,7 @@ class AgentMessageDisplay(
 
 
 class AgentMessageModeration(BaseModel):
+
     @model_validator(mode="before")
     @classmethod
     def _read_display(cls, data: Any) -> Any:

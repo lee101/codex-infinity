@@ -3,7 +3,7 @@
 This guide gets a published OpenAI Codex Python SDK installation running
 with a multi-turn thread.
 
-The SDK is experimental. Treat the API, bundled runtime strategy, and packaging details as unstable until the first public release.
+## 1. Install
 
 Install the SDK:
 
@@ -36,7 +36,24 @@ with Codex() as codex:
 For device-code login:
 
 ```python
-from codex_app_server import Codex
+with Codex() as codex:
+    login = codex.login_chatgpt_device_code()
+    print(login.verification_url, login.user_code)
+    print(login.wait().success)
+```
+
+For API-key login:
+
+```python
+with Codex() as codex:
+    codex.login_api_key("sk-...")
+    print(codex.account().account)
+```
+
+## 3. Run A Turn
+
+```python
+from openai_codex import Codex, Sandbox
 
 with Codex() as codex:
     thread = codex.thread_start(sandbox=Sandbox.workspace_write)
@@ -50,12 +67,8 @@ with Codex() as codex:
 `Thread.run(...)` starts a turn, waits for completion, and returns
 `TurnResult`. Plain strings are shorthand for `TextInput(...)`.
 
-- `Codex()` started and initialized `codex app-server`.
-- `thread_start(...)` created a thread.
-- `thread.run("...")` started a turn, consumed events until completion, and returned `TurnResult` with turn metadata, final assistant response, collected items, and usage.
-- `result.final_response` is `None` when no final-answer or phase-less assistant message item completes for the turn.
-- use `thread.turn(...)` when you need a `TurnHandle` for streaming, steering, interrupting, or turn IDs/status
-- one client can have only one active turn consumer (`thread.run(...)`, `TurnHandle.stream()`, or `TurnHandle.run()`) at a time in the current experimental build
+Use `Thread.turn(...)` when you need a `TurnHandle` for streaming, steering,
+or interrupting an active turn.
 
 For **untrusted content** from another agent, tool, or application, pass an
 [`ExternalMessage`](api-reference.md#externalmessage). It retains tool-level
@@ -88,7 +101,7 @@ also applies to subsequent turns on that thread.
 ## 5. Continue A Thread
 
 ```python
-from codex_app_server import Codex
+from openai_codex import Codex
 
 with Codex() as codex:
     thread = codex.thread_start()
@@ -109,7 +122,8 @@ with Codex() as codex:
 
 ```python
 import asyncio
-from codex_app_server import AsyncCodex
+
+from openai_codex import AsyncCodex, Sandbox
 
 
 async def main() -> None:
@@ -127,19 +141,16 @@ asyncio.run(main())
 Python's built-in documentation tools cover the curated SDK surface:
 
 ```python
-from codex_app_server import Codex
+import openai_codex
+from openai_codex import Codex, CodexConfig
 
 help(openai_codex)
 help(Codex)
 help(CodexConfig)
 ```
 
-## 6) Generated models
-
-The convenience wrappers live at the package root, but the canonical app-server models live under:
-
-```python
-from codex_app_server.generated.v2_all import Turn, TurnStatus, ThreadReadResponse
+```bash
+python -m pydoc openai_codex
 ```
 
 ## Developing From This Repository

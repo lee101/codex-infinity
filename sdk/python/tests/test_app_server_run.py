@@ -16,9 +16,9 @@ from app_server_helpers import (
     agent_message_texts_from_items,
     assistant_message_with_phase,
 )
-from openai_codex.generated.v2_all import MessagePhase
 
 from openai_codex import AsyncCodex, Codex
+from openai_codex.generated.v2_all import MessagePhase
 
 
 def test_sync_thread_run_uses_mock_responses(

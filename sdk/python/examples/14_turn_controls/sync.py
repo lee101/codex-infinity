@@ -9,18 +9,12 @@ from _bootstrap import ensure_local_sdk_src, runtime_config
 
 ensure_local_sdk_src()
 
-from codex_app_server import Codex, TextInput
+from openai_codex import Codex
 
 with Codex(config=runtime_config()) as codex:
     thread = codex.thread_start(model="gpt-5.4", config={"model_reasoning_effort": "high"})
-    steer_turn = thread.turn(
-        TextInput("Count from 1 to 40 with commas, then one summary sentence.")
-    )
-    steer_result = "sent"
-    try:
-        _ = steer_turn.steer(TextInput("Keep it brief and stop after 10 numbers."))
-    except Exception as exc:
-        steer_result = f"skipped {type(exc).__name__}"
+    steer_turn = thread.turn("Count from 1 to 40 with commas, then one summary sentence.")
+    steer_result = steer_turn.steer("Keep it brief and stop after 10 numbers.")
 
     steer_event_count = 0
     steer_completed_status = None
@@ -31,23 +25,14 @@ with Codex(config=runtime_config()) as codex:
             steer_deltas.append(event.payload.delta)
             continue
         if event.method == "turn/completed":
-            steer_completed_turn = event.payload.turn
-            steer_completed_status = getattr(
-                event.payload.turn.status, "value", str(event.payload.turn.status)
-            )
+            steer_completed_status = event.payload.turn.status.value
 
     if steer_completed_status is None:
         raise RuntimeError("stream ended without turn/completed")
     steer_preview = "".join(steer_deltas).strip()
 
-    interrupt_turn = thread.turn(
-        TextInput("Count from 1 to 200 with commas, then one summary sentence.")
-    )
-    interrupt_result = "sent"
-    try:
-        _ = interrupt_turn.interrupt()
-    except Exception as exc:
-        interrupt_result = f"skipped {type(exc).__name__}"
+    interrupt_turn = thread.turn("Count from 1 to 200 with commas, then one summary sentence.")
+    interrupt_result = interrupt_turn.interrupt()
 
     interrupt_event_count = 0
     interrupt_completed_status = None
@@ -58,14 +43,11 @@ with Codex(config=runtime_config()) as codex:
             interrupt_deltas.append(event.payload.delta)
             continue
         if event.method == "turn/completed":
-            interrupt_completed_turn = event.payload.turn
-            interrupt_completed_status = getattr(
-                event.payload.turn.status, "value", str(event.payload.turn.status)
-            )
+            interrupt_completed_status = event.payload.turn.status.value
 
-    interrupt_preview = (
-        assistant_text_from_turn(interrupt_completed_turn).strip() or "[no assistant text]"
-    )
+    if interrupt_completed_status is None:
+        raise RuntimeError("stream ended without turn/completed")
+    interrupt_preview = "".join(interrupt_deltas).strip()
 
     print("steer.result:", steer_result.model_dump(mode="json", by_alias=True))
     print("steer.final.status:", steer_completed_status)

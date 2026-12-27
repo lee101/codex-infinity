@@ -11,7 +11,7 @@ ensure_local_sdk_src()
 
 import asyncio
 
-from codex_app_server import AsyncCodex, TextInput
+from openai_codex import AsyncCodex
 
 
 async def main() -> None:
@@ -19,7 +19,7 @@ async def main() -> None:
         thread = await codex.thread_start(
             model="gpt-5.4", config={"model_reasoning_effort": "high"}
         )
-        turn = await thread.turn(TextInput("Explain SIMD in 3 short bullets."))
+        turn = await thread.turn("Explain SIMD in 3 short bullets.")
 
         event_count = 0
         saw_started = False
@@ -47,9 +47,7 @@ async def main() -> None:
                     completed_texts.append(root.text)
                 continue
             if event.method == "turn/completed":
-                completed_status = getattr(
-                    event.payload.turn.status, "value", str(event.payload.turn.status)
-                )
+                completed_status = event.payload.turn.status.value
 
         if completed_status is None:
             raise RuntimeError("stream ended without turn/completed")

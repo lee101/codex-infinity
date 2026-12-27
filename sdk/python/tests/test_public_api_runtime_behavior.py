@@ -6,8 +6,9 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
-import openai_codex.api as public_api_module
 import pytest
+
+import openai_codex.api as public_api_module
 from openai_codex.api import (
     ApprovalMode,
     AsyncCodex,
