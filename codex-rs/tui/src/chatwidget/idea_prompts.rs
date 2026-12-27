@@ -82,23 +82,27 @@ fn verification_lens(round: usize) -> &'static str {
 }
 
 fn bounds() -> &'static str {
-    " Original scope and permissions only. Stop request, pending approval, blocked or done: end [auto-next-stop]."
+    " Keep scope and permissions. Stop requested, approval pending, blocked or done: end [auto-next-stop]."
 }
 
 pub fn idea_prompt(phase: usize, round: usize) -> String {
     let mut text = String::new();
     if phase == 1 {
-        text.push_str("Rank ideas. ");
+        text.push_str(
+            "Rank up to four new ideas by user impact, confidence, effort and reversibility. ",
+        );
         text.push_str(search_lens(round));
-        text.push_str(" Order up to four new options by user impact, confidence, effort and reversibility. Each line: ID, evidence, action, test.");
+        text.push_str(" Per idea: ID, evidence, action, test.");
     } else if phase == 2 {
-        text.push_str("Work through our ranked priorities. ");
+        text.push_str("Finish ranked priorities. ");
         text.push_str(execution_lens(round));
-        text.push_str(" Finish and verify each ID. Report only changes, checks and blockers.");
+        text.push_str(" Verify each ID. Only report changes, checks, blockers.");
     } else {
         text.push_str("Review: ");
         text.push_str(verification_lens(round));
-        text.push_str(" Fix gaps. List open IDs and actions. All verified with work remaining: end [priorities-verified].");
+        text.push_str(
+            " Fix gaps. List open IDs/actions. All verified, more work: end [priorities-verified].",
+        );
     }
     text.push_str(bounds());
     text
@@ -145,7 +149,7 @@ fn recovery_lens(attempt: usize, round: usize) -> &'static str {
 pub fn recovery_prompt(attempt: usize, round: usize) -> String {
     let mut text = "Recovery: Same IDs, new tactic. ".to_string();
     text.push_str(recovery_lens(attempt, round));
-    text.push_str(" Check prior effects before retrying. Verify and report changes.");
+    text.push_str(" Check prior effects before retry. Report verified changes.");
     text.push_str(bounds());
     text
 }
