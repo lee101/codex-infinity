@@ -408,6 +408,7 @@ impl ChatWidget {
             auto_next_idea,
             auto_next_goal,
             auto_next_counter: 0,
+            auto_progress: Default::default(),
             auto_next_generation_in_flight: false,
             auto_next_goal_generation_in_flight: false,
             last_auto_next_completed_goal: None,

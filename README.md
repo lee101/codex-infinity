@@ -5,7 +5,7 @@
 
 <p align="center"><code>curl -fsSL https://codexinfinitystatic.codex-infinity.com/cli/latest/install.sh | bash</code></p>
 
-<p align="center"><strong>Codex Infinity</strong> is a smarter coding agent that can run forever.</p>
+<p align="center"><strong>Codex Infinity</strong> is a coding agent for long-running tasks.</p>
 
 <p align="center">Based on <a href="https://github.com/openai/codex">OpenAI Codex CLI</a> with autonomous workflow extensions.</p>
 
@@ -23,7 +23,7 @@ Three arguments turn Codex into a fully autonomous coding agent:
 # Autonomous coding -- completes tasks then moves to the next one
 codex-infinity --auto-next-steps "fix all lint errors and add tests"
 
-# Fully autonomous -- dreams up and implements improvements forever
+# Finish current steps, then look for further improvements
 codex-infinity --auto-next-steps --auto-next-idea
 
 # Goal loop -- finish a goal, then automatically create the next one
@@ -32,6 +32,18 @@ codex-infinity --auto-next-goal "/goal improve startup parity with installed Cod
 # Full auto mode with autonomous continuation
 codex-infinity --full-auto --auto-next-steps
 ```
+
+### How automatic continuation handles stalls
+
+With both flags enabled, Codex starts in steps mode. When the completion marker appears, it runs a final review and switches to ideas. Follow-ups rotate through search strategies and use the initial request and recent evidence to choose a checkable next action.
+
+Idea mode asks for up to four distinct options with evidence, stable IDs, first actions and completion checks. It ranks them by impact, confidence, effort and reversibility. The next turn works through the list. A review sends open priorities back for execution. A review ending in `[priorities-verified]` opens another round. Ending a reply with `[auto-next-stop]` stops automatic steps and ideas. With both flags enabled, a steps reply ending in `[priorities-verified]` switches to final verification and then idea mode. These markers control scheduling only and cannot authorize work.
+
+Set `CODEX_INFINITY_LOCAL_NEXT=1` to use local ranking prompts and, with both flags enabled, local step prompts. This skips the additional follow-up model request. The main agent still uses its conversation and tools for evidence. The environment option leaves persisted goal generation unchanged.
+
+Idea mode rotates eight discovery strategies, six execution strategies and four review strategies. A generated contextual lead is optional. After 30 seconds steps and ideas fall back to their local prompts. Three idle turns, consecutive matching outcomes or a third matching outcome within nine turns trigger recovery. A third identical sequence of successful commands and outputs in nine turns also triggers recovery, even if the summary changes. A successful edit or other non-command action resets command history. Only hashes of command sequences are held in memory by this check. A normal ranking turn may use prior evidence without a tool. Recovery moves through reproduction, competing explanations, a different approach and independent remaining work. Each stage has three variants. A fresh outcome backed by successful tool activity resets recovery. Four unsuccessful attempts stop idea mode. The separate steps mode retains its two attempts and existing review cadence.
+
+This is a heuristic. Text-only work can trigger recovery, and changing summaries with tool activity can escape detection. The history resets when the widget is recreated. The separate goal loop is outside this guard.
 
 ## Quickstart
 

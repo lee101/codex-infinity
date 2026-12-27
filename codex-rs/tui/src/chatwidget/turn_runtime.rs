@@ -236,7 +236,7 @@ impl ChatWidget {
             self.transcript.saw_plan_item_this_turn = false;
         }
         if !from_replay {
-            self.maybe_auto_next();
+            self.maybe_auto_next(&notification_response);
             // Emit a notification only when the live agent is waiting for the user.
             if !self.maybe_send_next_queued_input()
                 && self.can_notify_turn_complete(self.last_turn_id())

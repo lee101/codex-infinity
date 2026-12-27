@@ -99,7 +99,7 @@ pub struct Cli {
     #[arg(long = "auto-next-steps", default_value_t = false)]
     pub auto_next_steps: bool,
 
-    /// After each Codex response, automatically ask it to brainstorm follow-on project improvements.
+    /// Rank evidence-backed ideas, work through the priorities, and verify them before proposing more.
     #[arg(long = "auto-next-idea", default_value_t = false)]
     pub auto_next_idea: bool,
 

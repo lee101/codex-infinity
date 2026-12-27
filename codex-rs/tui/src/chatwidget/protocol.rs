@@ -914,6 +914,43 @@ impl ChatWidget {
         {
             return;
         }
+        // A rejected command or failed sandbox launch cannot clear a stall.
+        if replay_kind.is_none()
+            && matches!(
+                &notification.item.payload,
+                ThreadItemPayload::CommandExecution {
+                    status: codex_app_server_protocol::CommandExecutionStatus::Completed,
+                    exit_code: None | Some(0),
+                    ..
+                } | ThreadItemPayload::FileChange {
+                    status: codex_app_server_protocol::PatchApplyStatus::Completed,
+                    ..
+                } | ThreadItemPayload::McpToolCall {
+                    status: codex_app_server_protocol::McpToolCallStatus::Completed,
+                    ..
+                } | ThreadItemPayload::DynamicToolCall {
+                    status: codex_app_server_protocol::DynamicToolCallStatus::Completed,
+                    success: None | Some(true),
+                    ..
+                } | ThreadItemPayload::WebSearch(_)
+                    | ThreadItemPayload::ImageGeneration(_)
+            )
+        {
+            self.auto_progress.used_tool = true;
+            if self.auto_next_steps || self.auto_next_idea {
+                match &notification.item.payload {
+                    ThreadItemPayload::CommandExecution {
+                        command,
+                        aggregated_output,
+                        ..
+                    } => {
+                        self.auto_progress
+                            .command(command, aggregated_output.as_deref());
+                    }
+                    _ => self.auto_progress.other_action(),
+                }
+            }
+        }
         let was_finished =
             std::mem::replace(&mut self.transcript.recording_finished_cloud_text, true);
         match notification.item.payload {

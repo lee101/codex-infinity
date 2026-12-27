@@ -2847,6 +2847,9 @@ fn merge_interactive_cli_flags(interactive: &mut TuiCli, mut subcommand_cli: Tui
         });
     }
 
+    interactive.auto_next_steps |= subcommand_cli.auto_next_steps;
+    interactive.auto_next_idea |= subcommand_cli.auto_next_idea;
+    interactive.auto_next_goal |= subcommand_cli.auto_next_goal;
     let TuiCli {
         mut cloud,
         shared,
@@ -4166,6 +4169,19 @@ enabled = true
         assert!(!interactive.resume_last);
         assert_eq!(interactive.resume_session_id.as_deref(), Some("1234"));
         assert_eq!(interactive.prompt.as_deref(), Some("continue here"));
+    }
+
+    #[test]
+    fn session_commands_keep_auto_next_flags_on_both_sides() {
+        for command in ["fork", "resume"] {
+            let args = ["codex", "--auto-next-steps", command, "--auto-next-idea"];
+            let cli = if command == "fork" {
+                finalize_fork_from_args(&args)
+            } else {
+                finalize_resume_from_args(&args)
+            };
+            assert!(cli.auto_next_steps && cli.auto_next_idea);
+        }
     }
 
     #[test]

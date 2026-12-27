@@ -256,6 +256,7 @@ use crate::tui::FrameRequester;
 mod activity_groups;
 mod activity_presentation;
 mod auto_next;
+mod auto_progress;
 mod cloud_plugins;
 mod command_lifecycle;
 mod config_panel;
@@ -264,6 +265,7 @@ mod connectors;
 mod constructor;
 mod dynamic_activity;
 mod empty_state_policy;
+mod idea_prompts;
 pub(crate) use self::connectors::ConnectorScopeGeneration;
 use self::connectors::ConnectorsState;
 mod exec_state;
@@ -500,17 +502,16 @@ const AUTO_NEXT_REVIEW_INTERVAL: usize = 3;
 const AUTO_NEXT_DONE_SUFFIX_STEPS: &str =
     "\n\nWhen there are no more meaningful next steps, create this file exactly: ";
 const AUTO_NEXT_STEPS_TEMPLATES: &[&str] = &[
-    "Continue with the most valuable next implementation step. Include focused verification before stopping.",
-    "Inspect the current state, fix the next concrete issue, and verify the result.",
-    "Carry the work forward pragmatically: implement the next useful change, then test it.",
+    "Trace the unfinished requirement from entry point to output. Fix the first demonstrated gap and test it.",
+    "Reproduce the most consequential outstanding failure with a minimal case. Verify the fix against that case.",
+    "Compare current changes with the requested acceptance criteria. Close the largest verified gap.",
+    "Inspect callers and existing tests for a missed edge case. Exercise it before changing behavior.",
+    "Check the weakest assumption in the current approach against real project evidence. Use the result to choose the next action.",
+    "Find the smallest end-to-end check that distinguishes success from partial completion. Run it and address the result.",
+    "Identify the blocking dependency and test an independent safe path toward the same objective.",
+    "Review recent failed attempts. Choose a different diagnostic and carry its finding through verification.",
 ];
 const AUTO_NEXT_STEPS_REVIEW_TEMPLATE: &str = "Review: Step back and assess the recent reasoning summaries, tool trace, and original task. Decide whether the agent is on track, what code search or context would help, and then take the best next step.";
-const AUTO_NEXT_IDEA_META_TEMPLATES: &[&str] = &[
-    "Review the current project state and pursue the highest-value follow-up improvement.",
-    "Find a concrete improvement opportunity in this codebase, implement it, and verify it.",
-    "Continue productively from the recent work with one focused, useful improvement.",
-];
-const AUTO_NEXT_IDEA_REVIEW_TEMPLATE: &str = "Review: Step back and assess the recent reasoning summaries, tool trace, and broader system fit. If the current thread is complete, choose a fresh high-value improvement; otherwise pivot or continue with the best next action.";
 
 /// Common initialization parameters shared by all `ChatWidget` constructors.
 pub(crate) struct ChatWidgetInit {
@@ -909,6 +910,7 @@ pub(crate) struct ChatWidget {
     auto_next_idea: bool,
     auto_next_goal: bool,
     auto_next_counter: usize,
+    auto_progress: auto_progress::Progress,
     auto_next_generation_in_flight: bool,
     auto_next_goal_generation_in_flight: bool,
     last_auto_next_completed_goal: Option<(String, String)>,
