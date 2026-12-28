@@ -31,7 +31,24 @@ def replace_link(link: Path, target: Path) -> None:
         staged.replace(link)
 
 
-def activate(package: Path, home: Path) -> None:
+def check_sandbox(binary: Path) -> None:
+    marker = "infinity-sandbox-ready"
+    with tempfile.TemporaryDirectory() as tmp:
+        result = subprocess.run(
+            [binary, "sandbox", "--", "/bin/echo", marker],
+            cwd=tmp,
+            env={**os.environ, "CODEX_HOME": str(Path(tmp).resolve())},
+            capture_output=True,
+            timeout=20,
+        )
+    if result.returncode or result.stdout.strip() != marker.encode():
+        reason = "sandbox command did not return the expected marker"
+        if b"bwrap: loopback: Failed RTM_NEWADDR" in result.stderr:
+            reason = "bubblewrap could not configure sandbox loopback (RTM_NEWADDR)"
+        raise RuntimeError(f"Sandbox preflight failed: {reason}")
+
+
+def activate(package: Path, home: Path, *, require_sandbox: bool = False) -> None:
     root = home / ".local/share/codex-infinity"
     releases = (root / "releases").resolve()
     package = package.resolve(strict=True)
@@ -51,6 +68,8 @@ def activate(package: Path, home: Path) -> None:
     if "-infinity." not in version or metadata["version"] != version:
         raise RuntimeError(f"Expected an Infinity package matching {version}")
     check_version(package / "bin/codex", version)
+    if require_sandbox:
+        check_sandbox(package / "bin/codex")
 
     current = root / "current"
     local = home / ".local/bin/codex-infinity"
@@ -91,4 +110,10 @@ def activate(package: Path, home: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    activate(parser.parse_args().package, Path.home())
+    parser.add_argument(
+        "--require-sandbox",
+        action="store_true",
+        help="Require a working sandbox before switching launchers",
+    )
+    args = parser.parse_args()
+    activate(args.package, Path.home(), require_sandbox=args.require_sandbox)

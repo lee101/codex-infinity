@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from activate_infinity import activate
+from activate_infinity import activate, check_sandbox
 
 from codex_package.layout import build_package_dir
 from codex_package.targets import (
@@ -49,6 +49,30 @@ class ActivationTest(unittest.TestCase):
                 exe, exe, exe, exe, exe if spec.is_linux else None, None, None
             ),
         )
+
+    def test_wrong_marker_leaves_current_unchanged(self):
+        before = self.current.resolve()
+        with self.assertRaisesRegex(RuntimeError, "expected marker"):
+            activate(self.package, self.home, require_sandbox=True)
+        self.assertEqual(self.current.resolve(), before)
+
+    def test_loopback_failure_does_not_echo_arbitrary_output(self):
+        probe = self.home / "probe"
+        probe.write_text(
+            "#!/bin/sh\necho 'bwrap: loopback: Failed RTM_NEWADDR: private' >&2\nexit 1\n"
+        )
+        probe.chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, "RTM_NEWADDR") as failure:
+            check_sandbox(probe)
+        self.assertNotIn("private", str(failure.exception))
+
+    def test_probe_runs_command_with_isolated_home(self):
+        probe = self.home / "probe"
+        probe.write_text(
+            '#!/bin/sh\ntest "$CODEX_HOME" = "$PWD" || exit 1\nshift 2\nexec "$@"\n'
+        )
+        probe.chmod(0o755)
+        check_sandbox(probe)
 
     def test_all_managed_launchers_follow_current(self):
         for _ in range(2):

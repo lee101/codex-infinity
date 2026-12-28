@@ -136,6 +136,11 @@ test ! -e "$release" && mv /tmp/codex-infinity-package "$release" &&
   python3 scripts/activate_infinity.py "$release"
 ```
 
+For unattended agents use `--require-sandbox` before the release path.
+This also runs a local echo command through the candidate's native sandbox
+in a temporary Codex home. An unsuccessful probe stops activation before
+any launcher changes. It tests startup, not the complete security policy.
+
 Activation checks the manifest, helpers and executable version, then
 switches the managed launchers to the same `current` link. A failed
 post-install version check restores the old links. Configure scheduled jobs
