@@ -50,7 +50,7 @@ fn search_lens(round: usize) -> &'static str {
 fn execution_lens(round: usize) -> &'static str {
     let index = round % 6;
     if index == 0 {
-        return "Reproduce the top unfinished item’s failure.";
+        return "Replay the highest priority failure with minimal context.";
     }
     if index == 1 {
         return "Resolve the main prerequisite. Finish dependent work.";
@@ -70,7 +70,7 @@ fn execution_lens(round: usize) -> &'static str {
 fn verification_lens(round: usize) -> &'static str {
     let index = round % 4;
     if index == 0 {
-        return "Test user flow for integration gaps and hidden failures.";
+        return "Replay real inputs. Check for duplicate effects.";
     }
     if index == 1 {
         return "Test the weakest claim. Confirm failure before fixing.";
@@ -117,7 +117,7 @@ fn recovery_lens(attempt: usize, round: usize) -> &'static str {
         if index == 1 {
             return "Compare with last verified state. Restore first missing change.";
         }
-        return "Retest the diagnosis with fresh evidence at the failure.";
+        return "Retry with exact inputs and expected behavior.";
     }
     if attempt == 2 {
         if index == 0 {
