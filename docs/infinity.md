@@ -124,6 +124,26 @@ The package builder verifies and downloads the pinned Codex V8 artifacts for
 the code-mode host. Keep the executables together so Codex can find the host.
 Updating the installed binaries takes effect for newly started sessions.
 
+On Linux or macOS, assemble into a fresh directory under
+`~/.local/share/codex-infinity/releases`, then activate the complete trusted
+package from the corresponding source checkout. For example, after building
+the package above on Linux, run
+
+```sh
+release="$HOME/.local/share/codex-infinity/releases/$(git rev-parse HEAD)"
+mkdir -p "$(dirname "$release")"
+test ! -e "$release" && mv /tmp/codex-infinity-package "$release" &&
+  python3 scripts/activate_infinity.py "$release"
+```
+
+Activation checks the manifest, helpers and executable version, then
+switches the managed launchers to the same `current` link. A failed
+post-install version check restores the old links. Configure scheduled jobs
+to call `$HOME/.local/bin/codex-infinity` so they follow the same release.
+Check `--version` through the actual job launcher when diagnosing an Astra
+upgrade error. An explicit override or an older build-tree binary may
+still select a different version.
+
 Empty background polls default to 30 seconds to reduce model turns. Explicit
 short waits remain available, with a five-second minimum; stdin writes default
 to 250 milliseconds. Setting a provider's `stream_max_retries = 0` disables

@@ -19,7 +19,7 @@ set -e
 
 [ -f "$HOME/.cron-env" ] && source "$HOME/.cron-env"
 
-CODEX_LOCAL="${CODEX_LOCAL:-$HOME/code/codex/codex-rs/target/release/codex}"
+CODEX_LOCAL="${CODEX_LOCAL:-$HOME/.local/bin/codex-infinity}"
 
 # verify required tools
 for cmd in cargo npm git; do
