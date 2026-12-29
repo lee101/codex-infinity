@@ -138,6 +138,7 @@
 //! Esc or Ctrl+C restores that prompt, including recovered answers and interrupted input.
 //! Enter accepts a matching preview and discards the saved prompt; without a match, search stays open.
 //! Vim undo/redo snapshots complete drafts and groups direct edits with active Vim transactions.
+//! A nonempty `~` command gets one undo step even when it only crosses digits or punctuation.
 //! An active edit keeps one separately capped snapshot; canceling does not evict committed history.
 //! Canceled history previews restore history and active commands; accepting another prompt resets them.
 //! Normal-mode Ctrl+R redoes an edit, or does nothing when redo is empty. Insert-mode Ctrl+R
@@ -9600,8 +9601,7 @@ mod tests {
         let (result, _needs_redraw) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        // When a slash command is dispatched, the composer should return a
-        // Command result (not submit literal text) and clear its textarea.
+        // Dispatch checks whether the turn allows queueing before consuming the draft.
         match result {
             InputResult::Command(cmd) => {
                 assert_eq!(cmd.command(), "init");
@@ -9623,10 +9623,7 @@ mod tests {
             }
             InputResult::None => panic!("expected Command result for '/init'"),
         }
-        assert!(
-            composer.draft.textarea.is_empty(),
-            "composer should be cleared"
-        );
+        assert_eq!(composer.draft.textarea.text(), "/init");
     }
 
     #[test]
@@ -9736,16 +9733,13 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         composer.set_task_running(/*running*/ true);
-        composer
-            .draft
-            .textarea
-            .set_text_clearing_elements("/compact");
+        composer.draft.textarea.set_text_clearing_elements("/cd");
 
         let (result, _needs_redraw) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(InputResult::None, result);
-        assert_eq!("/compact", composer.draft.textarea.text());
+        assert_eq!("/cd", composer.draft.textarea.text());
 
         let mut found_error = false;
         while let Ok(event) = rx.try_recv() {

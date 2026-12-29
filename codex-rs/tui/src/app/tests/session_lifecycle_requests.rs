@@ -2,6 +2,8 @@
 mod archived_thread_tests;
 #[path = "cloud_rows_tests.rs"]
 mod cloud_rows;
+#[path = "daybreak_selection_tests.rs"]
+mod daybreak_selection;
 #[path = "dynamic_tool_test_support.rs"]
 mod dynamic_tool_test_support;
 
@@ -1252,7 +1254,8 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
                 drive_automatic_recovery(select, &mut commands).await?;
             }
             if case == Unchanged {
-                app.chat_widget.show_transcript_export_file_prompt();
+                app.chat_widget
+                    .show_transcript_export_file_prompt(/*loaded_only*/ false);
                 app.chat_widget.handle_paste(".draft".into());
             }
             let mut area = tui.terminal.viewport_area;
@@ -1359,7 +1362,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             assert_eq!(rendered, 1);
         }
         if case == Unchanged {
-            assert!(app_events.iter().any(|e| matches!(e,AppEvent::ExportTranscript {destination:TranscriptExportDestination::File(p)} if p.to_string_lossy().contains(".draft"))));
+            assert!(app_events.iter().any(|e| matches!(e,AppEvent::ExportTranscript {destination:TranscriptExportDestination::File(p), loaded_only: false} if p.to_string_lossy().contains(".draft"))));
         }
         if let LongSteer(receipt) = case {
             let expected = match receipt {
@@ -2120,7 +2123,7 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
         let late_answer = catch_up_answer != NoQuestion;
         let (mut app, mut app_events, mut ops) = make_test_app_with_channels().await;
         let metrics = Collector::new();
-        app.statusline_metrics = metrics.metrics(&mut app.config);
+        app.statusline_metrics = metrics.metrics();
         app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
         let native = matches!(pages, NativeCursor | TurnCursor);
         let malformed = matches!(pages, MissingTurn | RepeatedTurn | EndlessTurns);
@@ -4623,383 +4626,6 @@ fn is_recording_client_disconnect(error: &WebSocketError) -> bool {
     }
 }
 
-#[tokio::test]
-async fn daybreak_refusal_switch_changes_only_the_offered_thread_without_resending() -> Result<()> {
-    use crate::chatwidget::tests::helpers::set_test_model_catalog;
-    use crate::test_support::DAYBREAK_PROGRAMS;
-    use codex_protocol::turn_input::CyberAccessProgram;
-
-    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
-    app.config.model = Some("gpt-5.5".into());
-    let (mut server, requests, proxy) = start_recording_app_server(
-        &app.config,
-        /*blocked_thread_list*/ None,
-        /*failed_thread_name*/ None,
-    )
-    .await?;
-    let started = server.start_thread(&app.config).await?;
-    let thread_id = started.session.thread_id;
-    let mut missing = started.session.clone();
-    missing.thread_id = ThreadId::new();
-    let missing_id = missing.thread_id;
-    app.bind_thread_view(Some(missing_id));
-    app.chat_widget.handle_thread_session_quiet(missing);
-    app.chat_widget.update_account_state(
-        /*status_account_display*/ None, /*plan_type*/ None,
-        /*has_chatgpt_account*/ true, /*has_codex_backend_auth*/ true,
-    );
-    let mut current = crate::test_support::TEST_MODEL_PRESETS[0].clone();
-    current.model = app.chat_widget.current_model().to_owned();
-    let mut target = current.clone();
-    target.model = "gpt-5.6-terra".into();
-    target.model_specialty = None;
-    target.show_in_picker = true;
-    target.available_access_programs = Some(DAYBREAK_PROGRAMS.clone());
-    let mut standard = DAYBREAK_PROGRAMS.clone();
-    standard.cyber = vec![CyberAccessProgram::Standard];
-    current.available_access_programs = Some(standard);
-    set_test_model_catalog(&mut app.chat_widget, vec![current.clone(), target.clone()]);
-    let defaults = recorded_params(&requests, "config/batchWrite");
-    app.switch_to_daybreak_model(&mut server, thread_id, target.model.clone())
-        .await;
-    assert_eq!(app.chat_widget.current_model(), current.model);
-    assert!(!app.chat_widget.daybreak_enabled);
-    while events.try_recv().is_ok() {}
-    app.switch_to_daybreak_model(&mut server, missing_id, target.model.clone())
-        .await;
-    assert!(next_history_message(&mut events).contains("Failed to read the thread"));
-    assert_eq!(app.chat_widget.current_model(), current.model);
-    assert!(!app.chat_widget.daybreak_enabled);
-
-    app.bind_thread_view(Some(thread_id));
-    app.chat_widget.handle_thread_session_quiet(started.session);
-    app.switch_to_daybreak_model(&mut server, thread_id, target.model.clone())
-        .await;
-    assert_eq!(app.chat_widget.current_model(), target.model);
-    assert_eq!(
-        app.daybreak_program_for_turn(thread_id, &target.model),
-        Ok(Some(CyberAccessProgram::DaybreakBlue))
-    );
-    assert_eq!(
-        server
-            .thread_read(thread_id, /*include_turns*/ false)
-            .await?
-            .daybreak_enabled,
-        Some(true)
-    );
-    assert_eq!(recorded_params(&requests, "config/batchWrite"), defaults);
-    assert!(recorded_params(&requests, "turn/start").is_empty());
-    server.shutdown().await?;
-    proxy.await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn daybreak_command_persists_and_confirms_each_selection() -> Result<()> {
-    use codex_protocol::openai_models::ModelAccessPrograms;
-    use codex_protocol::turn_input::CyberAccessProgram;
-
-    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
-    let (mut server, requests, proxy) = start_recording_app_server(
-        &app.config,
-        /*blocked_thread_list*/ None,
-        /*failed_thread_name*/ None,
-    )
-    .await?;
-    let mut enabled_config = app.config.clone();
-    enabled_config.daybreak_enabled = true;
-    let startup = crate::app_server_session::start_thread_with_request_handle(
-        server.request_handle(),
-        &app.local_settings,
-        enabled_config.clone(),
-        crate::app_server_session::ThreadParamsMode::Embedded,
-        /*remote_cwd_override*/ None,
-        server.thread_tool_transport(),
-        crate::app_server_session::StartupLaunchChoices::default(),
-    )
-    .await?;
-    assert!(startup.session.daybreak_enabled);
-    enabled_config.ephemeral = true;
-    let ephemeral = server.start_thread(&enabled_config).await?;
-    assert!(ephemeral.session.daybreak_enabled);
-    let starts = recorded_params(&requests, "thread/start");
-    assert_eq!(starts[0]["daybreakEnabled"], true);
-    assert!(starts[1]["daybreakEnabled"].is_null());
-
-    let started = server.start_thread(&app.config).await?;
-    let thread_id = started.session.thread_id;
-    app.bind_thread_view(Some(thread_id));
-    app.chat_widget.handle_thread_session_quiet(started.session);
-    app.chat_widget.update_account_state(
-        /*status_account_display*/ None, /*plan_type*/ None,
-        /*has_chatgpt_account*/ true, /*has_codex_backend_auth*/ true,
-    );
-    app.chat_widget.open_model_popup();
-    let request_id = std::iter::from_fn(|| events.try_recv().ok())
-        .find_map(|event| match event {
-            AppEvent::FetchModels { request_id } => Some(request_id),
-            _ => None,
-        })
-        .expect("model catalog request");
-    let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
-    model.model = app.chat_widget.current_model().to_string();
-    model.available_access_programs = Some(ModelAccessPrograms {
-        daybreak_availability: Default::default(),
-        has_unknown_cyber_programs: false,
-        cyber: vec![
-            CyberAccessProgram::Standard,
-            CyberAccessProgram::DaybreakBlue,
-        ],
-    });
-    let mut unsupported_model = model.clone();
-    unsupported_model.model = "standard-only".into();
-    unsupported_model.available_access_programs = Some(ModelAccessPrograms {
-        daybreak_availability: Default::default(),
-        has_unknown_cyber_programs: false,
-        cyber: vec![CyberAccessProgram::Standard],
-    });
-    app.chat_widget
-        .on_models_loaded(request_id, Ok(vec![model, unsupported_model]));
-    app.chat_widget
-        .handle_key_event(KeyEvent::from(KeyCode::Esc));
-
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    let mut confirmations = Vec::new();
-    for enabled in [true, false] {
-        app.chat_widget.insert_str("/daybreak");
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::Esc));
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::Enter));
-        let selection = std::iter::from_fn(|| events.try_recv().ok())
-            .find(|event| matches!(event, AppEvent::PersistDaybreakSelection { .. }))
-            .expect("Daybreak selection event");
-        app.handle_event(&mut tui, &mut server, selection).await?;
-        confirmations.push(next_history_message(&mut events));
-        assert_eq!(
-            server
-                .thread_read(thread_id, /*include_turns*/ false)
-                .await?
-                .daybreak_enabled,
-            Some(enabled)
-        );
-        assert_eq!(app.config.daybreak_enabled, enabled);
-        let writes = recorded_params(&requests, "config/batchWrite");
-        let edit = &writes.last().expect("config write")["edits"][0];
-        assert_eq!(edit["keyPath"], "daybreak");
-        assert_eq!(edit["value"], enabled);
-    }
-    insta::assert_snapshot!("daybreak_toggle_confirmations", confirmations.join("\n\n"));
-
-    app.chat_widget.set_daybreak_enabled(/*enabled*/ true);
-    app.chat_widget
-        .handle_key_event(KeyEvent::from(KeyCode::Esc));
-    app.chat_widget
-        .apply_external_edit("side prompt".to_string());
-    app.chat_widget
-        .handle_key_event(KeyEvent::from(KeyCode::Enter));
-    let turn = next_user_turn_op(&mut ops);
-    let mut unsupported_turn = turn.clone();
-    let Op::UserTurn { model, .. } = &mut unsupported_turn else {
-        unreachable!("expected user turn");
-    };
-    *model = "standard-only".into();
-    while events.try_recv().is_ok() {}
-    app.submit_thread_op(&mut server, thread_id, unsupported_turn.clone())
-        .await?;
-    assert!(recorded_params(&requests, "turn/start").is_empty());
-    assert!(next_history_message(&mut events).contains("Daybreak support for model standard-only"));
-
-    app.chat_widget
-        .set_side_conversation_active(/*active*/ true);
-    app.submit_thread_op(&mut server, thread_id, turn.clone())
-        .await?;
-    app.chat_widget
-        .set_side_conversation_active(/*active*/ false);
-    app.submit_thread_op(&mut server, thread_id, turn.clone())
-        .await?;
-    let background_thread_id = server.start_thread(&app.config).await?.session.thread_id;
-    app.threads.side_threads.insert(
-        background_thread_id,
-        crate::app::side::SideThreadState::new(thread_id),
-    );
-    app.submit_thread_op(&mut server, background_thread_id, turn.clone())
-        .await?;
-    let turns = recorded_params(&requests, "turn/start");
-    assert_eq!(turns.len(), 3);
-    assert_eq!(turns[0]["cyberAccessProgram"], "standard");
-    assert_eq!(turns[1]["cyberAccessProgram"], "daybreakBlue");
-    assert_eq!(turns[2]["cyberAccessProgram"], "standard");
-    app.chat_widget
-        .set_feature_enabled(Feature::CliDaybreak, /*enabled*/ false);
-    for target in [thread_id, background_thread_id] {
-        app.submit_thread_op(&mut server, target, turn.clone())
-            .await?;
-    }
-    let turns = recorded_params(&requests, "turn/start");
-    assert!(turns[3]["cyberAccessProgram"].is_null());
-    assert!(turns[4]["cyberAccessProgram"].is_null());
-    app.chat_widget
-        .set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
-    app.chat_widget.set_daybreak_enabled(/*enabled*/ true);
-    app.chat_widget
-        .set_feature_enabled(Feature::ApiKeyCyberAccessPrograms, /*enabled*/ false);
-    let mut models = app.chat_widget.model_catalog().models().to_vec();
-    for (name, cyber) in [
-        ("red", vec![CyberAccessProgram::DaybreakRed]),
-        ("empty", vec![]),
-    ] {
-        models.push(ModelPreset {
-            model: name.into(),
-            available_access_programs: Some(ModelAccessPrograms {
-                cyber,
-                daybreak_availability: Default::default(),
-                has_unknown_cyber_programs: false,
-            }),
-            ..models[0].clone()
-        });
-    }
-    app.chat_widget.update_account_state(
-        Some(crate::status::StatusAccountDisplay::ApiKey),
-        /*plan_type*/ None,
-        /*has_chatgpt_account*/ false,
-        /*has_codex_backend_auth*/ false,
-    );
-    assert!(!app.chat_widget.daybreak_enabled);
-    let request_id = std::iter::from_fn(|| events.try_recv().ok())
-        .filter_map(|event| match event {
-            AppEvent::FetchModels { request_id } => Some(request_id),
-            _ => None,
-        })
-        .last()
-        .expect("account model refresh");
-    let next_disable = |events: &mut tokio::sync::mpsc::UnboundedReceiver<_>| {
-        std::iter::from_fn(|| events.try_recv().ok())
-            .find(|event| matches!(event, AppEvent::DisableUnavailableDaybreak { .. }))
-    };
-    // A switch during discovery must wait for the current account's catalog.
-    app.chat_widget
-        .set_feature_enabled(Feature::ApiKeyCyberAccessPrograms, /*enabled*/ true);
-    app.chat_widget.set_daybreak_enabled(/*enabled*/ true);
-    let original_model = app.chat_widget.current_model().to_owned();
-    app.chat_widget.set_model("standard-only");
-    assert!(next_disable(&mut events).is_none());
-    assert!(app.chat_widget.on_models_loaded(request_id, Ok(models)));
-    assert!(matches!(next_disable(&mut events),
-        Some(AppEvent::DisableUnavailableDaybreak { thread_id: id, model })
-            if id == thread_id && model == "standard-only"
-    ));
-    for model in ["red", "empty", "unlisted", &original_model] {
-        app.chat_widget.set_model(model);
-    }
-    assert!(next_disable(&mut events).is_none());
-    for (cli_daybreak, api_key_cyber_access_programs, enabled) in [
-        (false, false, true),
-        (false, true, true),
-        (true, false, true),
-        (true, true, true),
-        (true, true, false),
-    ] {
-        app.chat_widget
-            .set_feature_enabled(Feature::CliDaybreak, cli_daybreak);
-        app.chat_widget.set_feature_enabled(
-            Feature::ApiKeyCyberAccessPrograms,
-            api_key_cyber_access_programs,
-        );
-        app.chat_widget.set_daybreak_enabled(enabled);
-        app.submit_thread_op(&mut server, thread_id, turn.clone())
-            .await?;
-    }
-    let turns = recorded_params(&requests, "turn/start");
-    assert_eq!(
-        turns[5..]
-            .iter()
-            .map(|turn| turn["cyberAccessProgram"].as_str())
-            .collect::<Vec<_>>(),
-        vec![None, None, None, Some("daybreakBlue"), Some("standard")]
-    );
-    while events.try_recv().is_ok() {}
-
-    let missing_thread_id = ThreadId::new();
-    app.bind_thread_view(Some(missing_thread_id));
-    assert!(
-        !app.persist_daybreak_selection(&mut server, missing_thread_id, /*enabled*/ true)
-            .await
-    );
-    assert!(next_history_message(&mut events).contains("Failed to read the thread"));
-    assert!(!app.chat_widget.daybreak_enabled);
-    assert!(!app.config.daybreak_enabled);
-
-    app.bind_thread_view(Some(thread_id));
-    app.persist_daybreak_selection(&mut server, thread_id, /*enabled*/ true)
-        .await;
-    assert!(next_history_message(&mut events).contains("Daybreak on"));
-    let defaults = recorded_params(&requests, "config/batchWrite");
-    app.chat_widget.set_model("standard-only");
-    let disable = next_disable(&mut events).expect("model switch disables Daybreak");
-    assert!(app.chat_widget.daybreak_enabled);
-    app.handle_event(&mut tui, &mut server, disable).await?;
-    let warning = next_history_message(&mut events);
-    insta::assert_snapshot!("daybreak_model_switch_warning", warning);
-    assert_eq!(
-        server
-            .thread_read(thread_id, /*include_turns*/ false)
-            .await?
-            .daybreak_enabled,
-        Some(false)
-    );
-    assert!(app.config.daybreak_enabled);
-    assert_eq!(recorded_params(&requests, "config/batchWrite"), defaults);
-    app.submit_thread_op(&mut server, thread_id, unsupported_turn)
-        .await?;
-    assert_eq!(
-        recorded_params(&requests, "turn/start")[turns.len()]["cyberAccessProgram"],
-        "standard"
-    );
-    app.chat_widget.set_model(&original_model);
-    assert!(!app.chat_widget.daybreak_enabled);
-    app.chat_widget.set_model("red");
-    while events.try_recv().is_ok() {}
-    app.chat_widget
-        .dispatch_command(crate::slash_command::SlashCommand::Daybreak);
-    insta::assert_snapshot!(
-        next_history_message(&mut events),
-        @"• red requires Daybreak. Use /model to choose a model with Standard access."
-    );
-    assert!(
-        !std::iter::from_fn(|| events.try_recv().ok())
-            .any(|event| matches!(event, AppEvent::PersistDaybreakSelection { .. }))
-    );
-    let mut required_turn = turn;
-    let Op::UserTurn { model, .. } = &mut required_turn else {
-        unreachable!("expected user turn");
-    };
-    *model = "red".into();
-    let before = recorded_params(&requests, "turn/start");
-    app.chat_widget
-        .set_side_conversation_active(/*active*/ true);
-    app.submit_thread_op(&mut server, thread_id, required_turn.clone())
-        .await?;
-    insta::assert_snapshot!(
-        next_history_message(&mut events),
-        @"■ red requires Daybreak. Side chats need a model with Standard access."
-    );
-    app.chat_widget
-        .set_side_conversation_active(/*active*/ false);
-    app.submit_thread_op(&mut server, background_thread_id, required_turn.clone())
-        .await?;
-    assert_eq!(recorded_params(&requests, "turn/start"), before);
-    app.submit_thread_op(&mut server, thread_id, required_turn)
-        .await?;
-    assert_eq!(
-        recorded_params(&requests, "turn/start").last().unwrap()["cyberAccessProgram"],
-        "daybreakRed"
-    );
-    server.shutdown().await?;
-    proxy.await??;
-    Ok(())
-}
-
 async fn complete_managed_worktree_creation(
     app: &mut App,
     tui: &mut crate::tui::Tui,
@@ -5836,6 +5462,47 @@ async fn make_history_test_app() -> Result<(Box<App>, tempfile::TempDir)> {
 }
 
 #[tokio::test]
+async fn fork_keeps_a_collapsed_question_draft_in_the_source_chat() -> Result<()> {
+    let (mut app, _home) = make_history_test_app().await?;
+    let source = create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "original")?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.bind_test_backend(server.backend_id());
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let session = test_thread_session(source, app.config.cwd.to_path_buf());
+    app.enqueue_primary_thread_session(session, vec![]).await?;
+    let question = serde_json::from_value(serde_json::json!({
+        "type": "agentMessage", "id": "question", "text": "Where?",
+        "questions": [{"title": "Which region?"}]
+    }))?;
+    app.enqueue_thread_notification(source, turn_started_notification(source, "turn"))
+        .await?;
+    app.enqueue_thread_notification(source, completed_item(source, "turn", question))
+        .await?;
+    app.drain_active_thread_events(&mut tui).await?;
+    let expand = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+    app.chat_widget.handle_key_event(expand);
+    app.chat_widget.handle_paste("Northern Europe".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+    assert!(app.chat_widget.composer_is_empty());
+
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::ForkCurrentSession { name: None },
+    ))
+    .await?;
+    assert_ne!(app.chat_widget.thread_id(), Some(source));
+    assert!(!app.chat_widget.needs_question_answer_history());
+    Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, source)).await?;
+    app.chat_widget.handle_key_event(expand);
+    let popup = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    assert_eq!(popup.matches("Northern Europe").count(), 1, "{popup}");
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn oss_daemon_resume_rejects_a_loaded_thread_using_another_provider() -> Result<()> {
     use crate::app_server_session::ResumeModelSettings;
 
@@ -6050,7 +5717,7 @@ async fn first_prompt_counts_once_before_and_after_resume() -> Result<()> {
         .rebuild_config_for_cwd(app.config.cwd.to_path_buf())
         .await?;
     let metrics = Collector::new();
-    app.statusline_metrics = metrics.metrics(&mut app.config);
+    app.statusline_metrics = metrics.metrics();
     let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let saved = create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "saved prompt")?;
@@ -8431,6 +8098,7 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
         &mut app_server,
         AppEvent::ExportTranscript {
             destination: TranscriptExportDestination::File(export_path.clone()),
+            loaded_only: false,
         },
     ))
     .await?;

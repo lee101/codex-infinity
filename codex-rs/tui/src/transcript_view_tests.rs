@@ -2082,6 +2082,39 @@ fn tool_groups_expand_independently_inside_a_completed_turn() {
     • The fixture is missing.
     ");
 
+    // The initial page may include the completed work but omit the prompt
+    // that owns its disclosure. Keep the answers visible while paging.
+    let split = &cells[1..];
+    let mut paged = TranscriptView {
+        history: TranscriptHistoryState::Partial,
+        ..Default::default()
+    };
+    paged.sync_turn_details(split, /*enabled*/ true, /*active*/ None);
+    assert!(turn_screen(&mut paged, split).contains("Checking stderr."));
+    paged.preloaded_cloud = true;
+    insta::assert_snapshot!(turn_screen(&mut paged, split).trim(), @r"
+    • The path is valid.
+
+    • The fixture is missing.
+    ");
+    assert!(paged.begin_select_mode(split));
+    assert!(!paged.needs_history(split));
+    paged.handle_select_mode_key(KeyCode::PageUp.into(), split);
+    assert!(paged.needs_history(split));
+    paged.jump_to_latest();
+    paged.history = TranscriptHistoryState::LoadingOlder;
+    assert!(!turn_screen(&mut paged, split).contains("Checking stderr."));
+    paged.set_presentation(/*detailed*/ true, HistoryRenderMode::Rich);
+    assert!(turn_screen(&mut paged, split).contains("Checking stderr."));
+    paged.set_presentation(/*detailed*/ false, HistoryRenderMode::Rich);
+    for state in [
+        TranscriptHistoryState::Failed,
+        TranscriptHistoryState::Complete,
+    ] {
+        paged.history = state;
+        assert!(turn_screen(&mut paged, split).contains("Checking stderr."));
+    }
+
     // The wrapped prompt is taller than this viewport. Keyboard expansion keeps its control visible.
     let narrow = |view: &mut TranscriptView| {
         text(&render(view, &cells, /*width*/ 25, /*height*/ 3))
@@ -2259,6 +2292,7 @@ fn live_search_group_keeps_its_summary_in_the_parked_pane() {
         CommandExecutionSource::Agent,
         /*interaction_input*/ None
     ));
+    let mut declined = command.clone();
     let summary = view.sync_live_tool_summary(&[], /*enabled*/ true, Some(&command));
     view.sync_tool_tail(
         /*width*/ 40,
@@ -2303,5 +2337,24 @@ fn live_search_group_keeps_its_summary_in_the_parked_pane() {
         ▾ 2 tool calls · Searching for FIXME
           Searching for TODO in src
           Searching for FIXME in src
+    ");
+
+    let mut view = TranscriptView::default();
+    let refusal = crate::exec_cell::CommandOutput::from_execution(
+        codex_app_server_protocol::CommandExecutionStatus::Declined,
+        /*exit_code*/ None,
+        CommandExecutionSource::Agent,
+        /*output*/ None,
+    );
+    declined.complete_call("first", refusal.clone(), std::time::Duration::ZERO);
+    let mixed = parked_screen(&mut view, &[], Some(&declined));
+    declined.complete_call("second", refusal, std::time::Duration::ZERO);
+    let heading = declined.display_lines(/*width*/ 80)[0].to_string();
+    let cells: &[Arc<dyn HistoryCell>] = &[Arc::new(declined)];
+    let summary = parked_screen(&mut view, cells, /*active*/ None);
+    insta::assert_snapshot!(format!("{}\n{}\n{heading}", mixed.trim(), summary.trim()), @r"
+        ⌕ 2 tool calls · 1 declined · Search
+        ▸ Declined 2 commands
+        • Declined
     ");
 }

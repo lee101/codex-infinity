@@ -10,10 +10,9 @@ use crate::AgentTurnAdmission;
 use crate::AgentTurnAdmissionRequest;
 use crate::ThreadManager;
 use crate::agent::host::AgentRuntimeServices;
-use crate::session::tests::HeldStepTask;
 use crate::session::tests::finish_active_task;
 use crate::session::tests::make_session_and_context;
-use crate::state::TaskKind;
+use crate::state::TurnKind;
 use codex_login::CodexAuth;
 use codex_protocol::error::Result as CodexResult;
 use pretty_assertions::assert_eq;
@@ -30,14 +29,7 @@ async fn held_turn(session: &Arc<Session>) -> (LiveTurn, Arc<Notify>) {
     let finish = Arc::new(Notify::new());
     let turn = Arc::clone(&prepared);
     session
-        .spawn_task(
-            prepared,
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Compact,
-                finish: Arc::clone(&finish),
-            },
-        )
+        .spawn_held_turn(prepared, TurnKind::Compact, Arc::clone(&finish))
         .await;
     let target = session
         .live_turn_settings(&turn.sub_id)
@@ -78,7 +70,7 @@ async fn contended_confirmation_releases_the_active_turn_before_waiting() {
         Err("This proposal is no longer active.".to_string())
     );
     assert!(Arc::ptr_eq(
-        &target.turn.next_step_settings.load(),
+        &target.turn.next_step_settings(),
         &target.current
     ));
     assert!(Arc::ptr_eq(

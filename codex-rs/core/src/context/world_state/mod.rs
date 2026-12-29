@@ -11,6 +11,7 @@ mod environments_instructions;
 mod managed_developer_instructions;
 mod model;
 mod model_catalog;
+mod model_ids;
 mod multi_agent_mode;
 mod multi_agent_usage_hint;
 mod permissions;
@@ -32,6 +33,8 @@ use codex_extension_api::RenderedWorldStateFragment;
 use codex_extension_api::WorldStateSectionContribution;
 use codex_features::Feature;
 use codex_otel::AdditionalContextKeyEvent;
+use codex_otel::SessionTelemetry;
+use codex_otel::WorldStateKeyEvent;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
@@ -40,6 +43,7 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind;
 use codex_thread_context_ids::ThreadContextIds;
+use codex_utils_string::serialized_json_bytes;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde::Serialize;
@@ -78,6 +82,7 @@ pub(crate) use managed_developer_instructions::validate_managed_developer_instru
 pub(crate) use model::ModelInstructionsState;
 pub(crate) use model_catalog::ModelCatalogChange;
 pub(crate) use model_catalog::ModelCatalogState;
+pub(crate) use model_ids::ModelIds;
 pub(crate) use multi_agent_mode::MultiAgentModeState;
 pub(crate) use multi_agent_usage_hint::MultiAgentUsageHintState;
 pub(crate) use permissions::PermissionDescription;
@@ -124,6 +129,36 @@ impl WorldStateUpdateContent {
 }
 
 impl WorldStateUpdate {
+    // Count model-visible payload bytes, excluding the message envelope and any late-bound roster.
+    fn byte_count(&self) -> usize {
+        let content_byte_count = |content: &ContentItem| match content {
+            ContentItem::InputText { text } => text.len(),
+            other => serialized_json_bytes(other).unwrap_or_default(),
+        };
+        let fragment: &dyn ContextualUserFragment = match &self.content {
+            WorldStateUpdateContent::Fragment(fragment) => fragment.as_ref(),
+            WorldStateUpdateContent::Environment(environment) => environment.as_ref(),
+            WorldStateUpdateContent::Item(item) => {
+                return match item.as_ref() {
+                    ResponseItem::Message { content, .. } => {
+                        content.iter().map(content_byte_count).sum()
+                    }
+                    ResponseItem::AdditionalTools { tools, .. } => {
+                        serialized_json_bytes(tools).unwrap_or_default()
+                    }
+                    other => serialized_json_bytes(other).unwrap_or_default(),
+                };
+            }
+        };
+        match fragment.body() {
+            ContentItem::InputText { text } => {
+                let (start, end) = fragment.markers();
+                start.len() + text.len() + end.len()
+            }
+            other => content_byte_count(&other),
+        }
+    }
+
     pub(crate) fn fragment(fragment: impl ContextualUserFragment + Send + 'static) -> Self {
         Self::boxed_fragment(Box::new(fragment))
     }
@@ -515,16 +550,43 @@ fn hash_component(hasher: &mut Sha1, value: &str) {
     hasher.update(value.as_bytes());
 }
 
-/// Live model-visible state, keyed by the same stable section IDs used in rollouts.
+/// Live context sections and the data needed to restore this step.
 #[derive(Default)]
 pub(crate) struct WorldState {
+    pub(crate) model_ids: Option<ModelIds>,
     pub(crate) host_roster_reader: Option<Arc<dyn AgentSessionReader>>,
     sections: IndexMap<&'static str, Box<dyn ErasedWorldStateSection>>,
     pub(crate) with_input: bool,
     pub(crate) deferred: Option<DeferredWorldState>,
     input_step: Option<Arc<WorldState>>,
+    coverage: Option<Box<SectionCoverage>>,
     // Initialized only when the step leaves an environment update for input.
     input_roster: std::sync::OnceLock<Option<String>>,
+}
+
+/// The static section ID survives here, before fragments from different sections are merged.
+/// The submitted additional-context map never supplies an ID to this path.
+struct SectionCoverage {
+    telemetry: SessionTelemetry,
+    turn_id: String,
+    slug: String,
+    listed: Option<Vec<String>>,
+    getter_enabled: bool,
+}
+
+impl SectionCoverage {
+    fn record(&self, key: &'static str, can_defer: bool, byte_count: usize) {
+        let listed = is_listed(self.listed.as_deref(), key);
+        self.telemetry.world_state_key(WorldStateKeyEvent {
+            turn_id: &self.turn_id,
+            key,
+            slug: &self.slug,
+            listed,
+            getter_enabled: self.getter_enabled,
+            can_defer,
+            byte_count,
+        });
+    }
 }
 
 type DeferredValues = BTreeMap<String, Arc<str>>;
@@ -587,6 +649,11 @@ impl DeferredWorldState {
     }
 }
 
+/// Keep an absent catalog distinct from an empty list in both telemetry paths.
+fn is_listed(keys: Option<&[String]>, key: &str) -> Option<bool> {
+    keys.map(|keys| keys.iter().any(|listed| listed == key))
+}
+
 /// Report catalog membership and eligibility independently, even with the getter off.
 fn should_defer_key(
     turn: &TurnContext,
@@ -596,10 +663,7 @@ fn should_defer_key(
     can_defer: bool,
     submitted_value_bytes: Option<usize>,
 ) -> bool {
-    let listed = model
-        .injected_additional_context_keys
-        .as_ref()
-        .map(|keys| keys.iter().any(|listed| listed == key));
+    let listed = is_listed(model.injected_additional_context_keys.as_deref(), key);
     let getter_enabled = turn
         .config
         .features
@@ -621,8 +685,13 @@ fn should_defer_key(
 
 const INPUT_SECTIONS: [&str; 2] = [AdditionalContextState::ID, DeferredWorldStateKeys::ID];
 const DEFERRED_VALUES: &str = "deferred_world_state_values";
+const PRIVATE_CHECKPOINTS: [&str; 2] = [DEFERRED_VALUES, ModelIds::ID];
 
-/// Comparison state and private recovery data for the active input.
+fn is_reserved_section(id: &str) -> bool {
+    id == plugins_instructions::RETIRED_CHECKPOINT_ID || PRIVATE_CHECKPOINTS.contains(&id)
+}
+
+/// Comparison state and private recovery data.
 #[derive(Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct WorldStateSnapshot {
@@ -690,7 +759,7 @@ impl WorldStateSnapshot {
     pub(crate) fn comparison_state(&self) -> Map<String, Value> {
         self.sections
             .iter()
-            .filter(|(id, _)| id.as_str() != DEFERRED_VALUES)
+            .filter(|(id, _)| !PRIVATE_CHECKPOINTS.contains(&id.as_str()))
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect()
     }
@@ -855,7 +924,7 @@ impl WorldState {
     pub(crate) fn add_section<S: WorldStateSection>(&mut self, section: S) {
         let id = S::ID;
         assert!(
-            id != plugins_instructions::RETIRED_CHECKPOINT_ID && !self.sections.contains_key(id),
+            !is_reserved_section(id) && !self.sections.contains_key(id),
             "duplicate world-state section ID: {id}"
         );
         self.sections.insert(id, Box::new(section));
@@ -864,10 +933,7 @@ impl WorldState {
     pub(crate) fn add_extension_section(&mut self, section: WorldStateSectionContribution) {
         let id = section.id();
         assert!(
-            !matches!(
-                id,
-                plugins_instructions::RETIRED_CHECKPOINT_ID | DEFERRED_VALUES
-            ) && !self.sections.contains_key(id),
+            !is_reserved_section(id) && !self.sections.contains_key(id),
             "duplicate world-state section ID: {id}"
         );
         let section = Box::new(ExtensionWorldStateSection(section));
@@ -881,6 +947,21 @@ impl WorldState {
     }
 
     pub(crate) async fn defer_unlisted(&mut self, turn: &TurnContext, model: &ModelInfo) {
+        self.coverage = turn
+            .session_telemetry
+            .world_state_telemetry_enabled()
+            .then(|| {
+                Box::new(SectionCoverage {
+                    telemetry: turn.session_telemetry.clone(),
+                    turn_id: turn.sub_id.clone(),
+                    slug: model.slug.clone(),
+                    listed: model.injected_additional_context_keys.clone(),
+                    getter_enabled: turn
+                        .config
+                        .features
+                        .enabled(Feature::AdditionalContextGetter),
+                })
+            });
         let sections = self
             .sections
             .extract_if(.., |key, section| {
@@ -904,6 +985,9 @@ impl WorldState {
                 section.render_diff(PreviousSectionState::Absent, /*retained*/ None);
             self.resolve_host_roster(&mut updates).await;
             if updates.is_empty() {
+                if let Some(coverage) = &self.coverage {
+                    coverage.record(key, section.can_defer(), /*byte_count*/ 0);
+                }
                 continue;
             }
             let value = updates
@@ -917,6 +1001,9 @@ impl WorldState {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            if let Some(coverage) = &self.coverage {
+                coverage.record(key, section.can_defer(), value.len());
+            }
             deferred.step.insert(key.to_owned(), value.into());
         }
         self.deferred = Some(deferred);
@@ -1105,6 +1192,9 @@ impl WorldState {
         ) -> (PreviousSectionState<'a, Value>, Option<&'a str>),
     ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         let mut snapshot = WorldStateSnapshot::default();
+        if let Some(ids) = &self.model_ids {
+            snapshot.insert_section(ModelIds::ID, serde_json::json!(ids));
+        }
         let mut updates = Vec::new();
         let mut group_environment = false;
         for (id, section) in self.sections() {
@@ -1141,6 +1231,21 @@ impl WorldState {
             // new window. Keep the snapshot here so the next step sees that it was announced.
             if matches!(scope, RenderScope::FullContext) && id == TokenBudgetContext::ID {
                 continue;
+            }
+            if !INPUT_SECTIONS.contains(&id)
+                && let Some(coverage) = self
+                    .coverage
+                    .as_deref()
+                    .or_else(|| self.input_step.as_ref()?.coverage.as_deref())
+            {
+                coverage.record(
+                    id,
+                    section.can_defer(),
+                    section_updates
+                        .iter()
+                        .map(WorldStateUpdate::byte_count)
+                        .sum(),
+                );
             }
             updates.extend(section_updates);
         }

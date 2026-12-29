@@ -5,7 +5,7 @@ import asyncio
 from app_server_harness import AppServerHarness
 from app_server_helpers import request_kind
 
-from openai_codex import AsyncCodex, Codex
+from openai_codex import ApprovalMode, AsyncCodex, Codex, Sandbox
 
 
 def _thread_message_summary(read_response) -> list[tuple[str, str]]:
@@ -65,37 +65,37 @@ def test_sync_and_async_initialization_round_trip_metadata(tmp_path) -> None:
             }
         async_summary = asyncio.run(async_scenario(harness))
 
+    for summary in (sync_summary, async_summary):
+        version = summary["server_version"]
+        assert isinstance(version, str) and version.split() == [version]
+
     assert {
         "sync": {
             "thread_id_present": bool(sync_summary["thread_id"]),
             "user_agent_present": bool(sync_summary["user_agent"]),
             "server_name_present": bool(sync_summary["server_name"]),
-            "server_version_present": bool(sync_summary["server_version"]),
         },
         "async": {
             "thread_id_present": bool(async_summary["thread_id"]),
             "user_agent_present": bool(async_summary["user_agent"]),
             "server_name_present": bool(async_summary["server_name"]),
-            "server_version_present": bool(async_summary["server_version"]),
         },
     } == {
         "sync": {
             "thread_id_present": True,
             "user_agent_present": True,
             "server_name_present": True,
-            "server_version_present": True,
         },
         "async": {
             "thread_id_present": True,
             "user_agent_present": True,
             "server_name_present": True,
-            "server_version_present": True,
         },
     }
 
 
-def test_thread_list_filters_archived_threads(tmp_path) -> None:
-    """Thread listing should reflect archive state through app-server."""
+def test_thread_list_filters_by_title_and_archive_state(tmp_path) -> None:
+    """Find a saved conversation by part of its title before archiving the other one."""
     with AppServerHarness(tmp_path) as harness:
         harness.responses.enqueue_assistant_message("active", response_id="list-active")
         harness.responses.enqueue_assistant_message(
@@ -108,17 +108,22 @@ def test_thread_list_filters_archived_threads(tmp_path) -> None:
             archived_thread = codex.thread_start()
             active_thread.run("keep this listed")
             archived_thread.run("archive this")
+            active_thread.set_name("Review first(items)")
+            archived_thread.set_name("Review last(items)")
+            matches = codex.thread_list(search_term="Review first", limit=10)
             codex.thread_archive(archived_thread.id)
             active_list = codex.thread_list(archived=False)
             archived_list = codex.thread_list(archived=True)
 
     expected_ids = {active_thread.id, archived_thread.id}
     assert {
+        "matches": [(thread.id, thread.name) for thread in matches.data],
         "active_ids": sorted(thread.id for thread in active_list.data if thread.id in expected_ids),
         "archived_ids": sorted(
             thread.id for thread in archived_list.data if thread.id in expected_ids
         ),
     } == {
+        "matches": [(active_thread.id, "Review first(items)")],
         "active_ids": [active_thread.id],
         "archived_ids": [archived_thread.id],
     }
@@ -154,6 +159,7 @@ def test_async_lifecycle_methods_round_trip(tmp_path) -> None:
                 "async materialized",
                 response_id="async-lifecycle",
             )
+            harness.responses.enqueue_assistant_message("continued", response_id="async-restored")
 
             async with AsyncCodex(config=harness.app_server_config()) as codex:
                 thread = await codex.thread_start()
@@ -164,6 +170,8 @@ def test_async_lifecycle_methods_round_trip(tmp_path) -> None:
                 forked = await codex.thread_fork(thread.id)
                 archive_response = await codex.thread_archive(thread.id)
                 unarchived = await codex.thread_unarchive(thread.id)
+                turn = await unarchived.turn("continue after restore")
+                continued = await turn.run()
 
         assert {
             "turn_final_response": turn_result.final_response,
@@ -172,6 +180,7 @@ def test_async_lifecycle_methods_round_trip(tmp_path) -> None:
             "forked_is_distinct": forked.id != thread.id,
             "archive_response": archive_response.model_dump(by_alias=True, mode="json"),
             "unarchived_id": unarchived.id,
+            "continued_response": continued.final_response,
         } == {
             "turn_final_response": "async materialized",
             "named_thread": "async lifecycle",
@@ -179,6 +188,7 @@ def test_async_lifecycle_methods_round_trip(tmp_path) -> None:
             "forked_is_distinct": True,
             "archive_response": {},
             "unarchived_id": thread.id,
+            "continued_response": "continued",
         }
 
     asyncio.run(scenario())
@@ -207,25 +217,60 @@ def test_archive_unarchive_round_trip_uses_materialized_rollout(tmp_path) -> Non
     """Archive helpers should work once the app-server has persisted a rollout."""
     with AppServerHarness(tmp_path) as harness:
         harness.responses.enqueue_assistant_message("materialized", response_id="archive-seed")
+        harness.responses.enqueue_assistant_message("continued", response_id="archive-restored")
 
         with Codex(config=harness.app_server_config()) as codex:
             thread = codex.thread_start()
             seeded = thread.run("materialize this thread before archive")
             archived = codex.thread_archive(thread.id)
             unarchived = codex.thread_unarchive(thread.id)
+            continued = unarchived.turn(
+                "continue after restore",
+                approval_mode=ApprovalMode.deny_all,
+                sandbox=Sandbox.read_only,
+            ).run()
             read = unarchived.read()
+            settings = codex._client.thread_resume(thread.id)
+
+        follow_up = harness.responses.requests()[-1]
+        assert "materialize this thread before archive" in follow_up.message_input_texts("user")
 
     assert {
         "seeded_response": seeded.final_response,
         "archive_response": archived.model_dump(by_alias=True, mode="json"),
         "unarchived_id": unarchived.id,
         "read_id": read.thread.id,
+        "continued_response": continued.final_response,
+        "permissions": (settings.approval_policy.root.value, settings.sandbox.root.type),
     } == {
         "seeded_response": "materialized",
         "archive_response": {},
         "unarchived_id": thread.id,
         "read_id": thread.id,
+        "continued_response": "continued",
+        "permissions": ("never", "readOnly"),
     }
+
+
+def test_explicit_resume_after_unarchive_applies_permissions(tmp_path) -> None:
+    with AppServerHarness(tmp_path) as harness:
+        harness.responses.enqueue_assistant_message("seeded", response_id="seed")
+        harness.responses.enqueue_assistant_message("continued", response_id="continued")
+        with Codex(config=harness.app_server_config()) as codex:
+            thread = codex.thread_start()
+            thread.run("save this conversation")
+            codex.thread_archive(thread.id)
+            restored = codex.thread_unarchive(thread.id)
+            assert restored.read().thread.status.root.type == "notLoaded"
+            codex.thread_resume(
+                restored.id, approval_mode=ApprovalMode.deny_all, sandbox=Sandbox.read_only
+            )
+            assert restored.run("continue").final_response == "continued"
+            settings = codex._client.thread_resume(restored.id)
+            assert (settings.approval_policy.root.value, settings.sandbox.root.type) == (
+                "never",
+                "readOnly",
+            )
 
 
 def test_models_rpc(tmp_path) -> None:

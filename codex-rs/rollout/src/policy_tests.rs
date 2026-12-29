@@ -51,11 +51,19 @@ fn legacy_keeps_viewed_image_owner_when_the_transient_event_cannot() {
             completed_at_ms: 1,
         })
     };
-    assert!(persisted_event_msg(&completed(image.clone()), ThreadHistoryMode::Legacy).is_none());
+    assert!(
+        persisted_event_msg(
+            &completed(image.clone()),
+            ThreadHistoryMode::Legacy,
+            /*metadata*/ None
+        )
+        .is_none()
+    );
     image.environment_id = Some("lab-linux".into());
     let event = completed(image);
     for mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
-        let persisted = persisted_event_msg(&event, mode).expect("qualified view");
+        let persisted =
+            persisted_event_msg(&event, mode, /*metadata*/ None).expect("qualified view");
         assert_eq!(
             serde_json::to_value(persisted).unwrap(),
             serde_json::to_value(&event).unwrap()
@@ -78,8 +86,9 @@ fn paginated_image_generation_preserves_file_reference() {
         completed_at_ms: 2,
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Paginated)
-        .expect("expected persisted image-generation item");
+    let persisted =
+        persisted_event_msg(&event, ThreadHistoryMode::Paginated, /*metadata*/ None)
+            .expect("expected persisted image-generation item");
     let EventMsg::ItemCompleted(persisted) = persisted.as_ref() else {
         panic!("expected persisted image-generation item");
     };
@@ -113,7 +122,7 @@ fn legacy_image_generation_preserves_file_reference() {
         image_metadata: Default::default(),
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Legacy)
+    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Legacy, /*metadata*/ None)
         .expect("expected persisted legacy image-generation event");
     let EventMsg::ImageGenerationEnd(persisted) = persisted.as_ref() else {
         panic!("expected persisted legacy image-generation event");
@@ -142,8 +151,9 @@ fn inline_image_generation_result_is_preserved() {
         completed_at_ms: 2,
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Paginated)
-        .expect("expected persisted inline image-generation item");
+    let persisted =
+        persisted_event_msg(&event, ThreadHistoryMode::Paginated, /*metadata*/ None)
+            .expect("expected persisted inline image-generation item");
     let EventMsg::ItemCompleted(persisted) = persisted.as_ref() else {
         panic!("expected persisted inline image-generation item");
     };
@@ -171,7 +181,7 @@ fn persisted_mcp_call(call: McpToolCallItem) -> McpToolCallItem {
     let EventMsg::ItemCompleted(ItemCompletedEvent {
         item: TurnItem::McpToolCall(call),
         ..
-    }) = persisted_event_msg(&event, ThreadHistoryMode::Paginated)
+    }) = persisted_event_msg(&event, ThreadHistoryMode::Paginated, /*metadata*/ None)
         .unwrap()
         .into_owned()
     else {
@@ -196,9 +206,10 @@ fn mcp_history_omits_auth_challenges() {
     let mut expected = call.clone();
     expected.result.as_mut().unwrap().meta = Some(json!({"other": "keep"}));
     assert_eq!(persisted_mcp_call(call.clone()), expected);
-    let EventMsg::McpToolCallEnd(stored) = persisted_event_msg(&legacy, ThreadHistoryMode::Legacy)
-        .unwrap()
-        .into_owned()
+    let EventMsg::McpToolCallEnd(stored) =
+        persisted_event_msg(&legacy, ThreadHistoryMode::Legacy, /*metadata*/ None)
+            .unwrap()
+            .into_owned()
     else {
         panic!("expected legacy MCP completion");
     };
@@ -232,7 +243,7 @@ fn paginated_mcp_arguments_use_encoded_bytes_and_preserve_widget_account_checks(
 
     call.link_id = Some("other".to_string());
     let projected = persisted_mcp_call(call.clone());
-    call.arguments = json!(null);
+    call.arguments = json!({"link_id": "requested"});
     call.mcp_app_resource_uri = None;
     call.mcp_app_ui = None;
     assert_eq!(projected, call);
@@ -255,6 +266,25 @@ fn paginated_mcp_caps_arguments_and_results_independently() {
             .len()
             <= 64 * 1024
     );
+    assert_eq!(persisted_mcp_call(call.clone()), call);
+}
+
+#[test]
+fn paginated_mcp_keeps_links_and_account_mismatches_in_large_calls() {
+    let link = json!({"type": "resource_link", "uri": "package://one", "name": "one"});
+    let call = persisted_mcp_call(
+        serde_json::from_value(json!({
+            "id": "call", "server": "codex_apps", "tool": "export", "status": "completed",
+            "connectorId": "app", "linkId": "personal",
+            "arguments": {"link_id": "work", "q": "x".repeat(256 * 1024)},
+            "result": {"content": [{"type": "text", "text": "y".repeat(128 * 1024)}, link]}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(call.arguments, json!({"link_id": "work"}));
+    let result = call.result.as_ref().unwrap();
+    assert!(result.content.contains(&link));
+    assert!(serde_json::to_vec(result).unwrap().len() <= 64 * 1024);
     assert_eq!(persisted_mcp_call(call.clone()), call);
 }
 

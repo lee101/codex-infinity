@@ -2,11 +2,10 @@
 //! Admission remains bound to the original turn, including while delivery is pending.
 
 use super::*;
-use crate::session::tests::HeldStepTask;
 use crate::session::tests::finish_active_task;
 use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
 use crate::session::tests::submit_steer_only;
-use crate::state::TaskKind;
+use crate::state::TurnKind;
 use codex_login::CodexAuth;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::protocol::TurnSettingsUpdate;
@@ -172,13 +171,10 @@ async fn running_turn() -> (Arc<Session>, Arc<StepContext>, Arc<Admission>, Arc<
     let (session, step, admission) = fixture().await;
     let finish = Arc::new(Notify::new());
     session
-        .spawn_task(
+        .spawn_held_turn(
             Arc::clone(&step.turn),
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Regular,
-                finish: Arc::clone(&finish),
-            },
+            TurnKind::Regular,
+            Arc::clone(&finish),
         )
         .await;
     step.turn.extension_data.insert(admission);
@@ -201,8 +197,8 @@ async fn cancelling_while_settings_wait_for_state_prevents_publication() {
         let _busy = session.state.lock().await;
         assert!(update.as_mut().now_or_never().is_none());
         let active = session.active_turn.try_lock().unwrap();
-        let task = active.as_ref().unwrap().task().unwrap();
-        task.cancellation_token.cancel();
+        let running = active.as_ref().unwrap().running().unwrap();
+        running.cancellation_token.cancel();
     }
     assert_eq!(update.await, TurnSettingsUpdateOutcome::TargetUnavailable);
     finish.notify_one();

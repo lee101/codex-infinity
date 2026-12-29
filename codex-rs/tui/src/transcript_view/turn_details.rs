@@ -2,6 +2,7 @@
 //! and scrollback retain their original cells, including command output.
 
 use super::*;
+use crate::exec_cell::ExecCell;
 use crate::history_cell::AgentMarkdownCell;
 use crate::history_cell::AgentMessageCell;
 use crate::history_cell::FinalMessageSeparator;
@@ -108,11 +109,12 @@ impl TurnRow {
 
 #[derive(Default)]
 pub(super) struct TurnDetails {
+    preview: bool,
     // Rows follow canonical cell order, followed by one slot for the live tail.
     rows: Vec<Entry>,
     start: usize,
     source: Option<(usize, Option<EntryKey>)>,
-    live: (Vec<String>, Vec<String>, bool),
+    live: (Vec<String>, Vec<String>, bool, usize),
     pending: Vec<(usize, Vec<String>)>,
     indexed_snapshot: bool,
     // Counts before the mutable tail, which is rebuilt whenever live activity changes.
@@ -122,6 +124,7 @@ pub(super) struct TurnDetails {
 struct Entry {
     key: EntryKey,
     parent: Option<usize>,
+    awaiting_prompt: bool,
     row: Option<TurnRow>,
 }
 
@@ -133,13 +136,14 @@ pub(crate) struct ToolGroup {
     ids: Vec<String>,
     call_count: usize,
     last_call: Option<String>,
+    declined: usize,
     explored: usize,
     ran: usize,
 }
 
 pub(super) fn is_command(cell: &dyn HistoryCell) -> bool {
     cell.as_any()
-        .downcast_ref::<crate::exec_cell::ExecCell>()
+        .downcast_ref::<ExecCell>()
         .is_some_and(|exec| !exec.is_exploring_cell())
 }
 
@@ -201,6 +205,9 @@ impl ToolGroup {
                 _ => format!("Explored files · ran {ran} {noun}"),
             };
         }
+        if count > 1 && self.declined == count {
+            return format!("Declined {count} commands");
+        }
         let mut lines = self.last_call.as_deref().unwrap_or_default().lines();
         let mut label = lines
             .next()
@@ -208,6 +215,9 @@ impl ToolGroup {
             .replace(char::is_control, " ");
         if lines.next().is_some() {
             label.push_str(" …");
+        }
+        if count > 1 && self.declined > 0 {
+            label = format!("{} declined · {label}", self.declined);
         }
         if count > 1 {
             return format!("{count} tool calls · {label}");
@@ -245,11 +255,13 @@ impl TurnDetails {
         rows.extend(keys.map(|key| Entry {
             key,
             parent: None,
+            awaiting_prompt: false,
             row: None,
         }));
         let rows = &mut rows[start..];
         let mut group = ToolGroup::default();
         if latest && !self.live.0.is_empty() {
+            group.declined = self.live.3;
             group.push(rows, cells.len(), self.live.1.clone(), self.live.0.clone());
         }
         let mut completion = None;
@@ -295,21 +307,30 @@ impl TurnDetails {
                     && ((markdown.is_some() && phase.is_none())
                         || any.is::<crate::history_cell::ProposedPlanCell>()))
             {
-                // An answer item can finish before its turn succeeds.
-                fold |= separator.is_some();
+                // The immutable preview has no turn metadata. Only there can
+                // an explicit final answer stand in for the completion marker.
+                fold |= self.preview || separator.is_some();
             } else if fold
                 && phase != Some(&MessagePhase::PartialAnswer)
-                && has_prompt
                 && (!calls.is_empty()
                     || markdown.is_some()
                     || any.is::<AgentMessageCell>()
                     || any.is::<ReasoningSummaryCell>())
             {
-                rows[index].parent = Some(start);
-                hidden_count += calls.len().max(1);
-                if let Some((at, done)) = separator.take() {
-                    rows[at].row = Some(TurnRow::Hidden);
-                    completion.get_or_insert(done);
+                if self.preview {
+                    rows[index].row = Some(TurnRow::Hidden);
+                    continue;
+                }
+                if has_prompt {
+                    rows[index].parent = Some(start);
+                    hidden_count += calls.len().max(1);
+                    if let Some((at, done)) = separator.take() {
+                        rows[at].row = Some(TurnRow::Hidden);
+                        completion.get_or_insert(done);
+                    }
+                } else {
+                    // Only the leading fragment can gain a prompt from an earlier page.
+                    rows[index].awaiting_prompt = start == 0;
                 }
             }
             if cell.is_pending_tool() {
@@ -319,12 +340,14 @@ impl TurnDetails {
             if calls.is_empty() || any.is::<crate::history_cell::PatchHistoryCell>() {
                 group.finish(rows, cells);
             } else {
-                if let Some(exec) = any.downcast_ref::<crate::exec_cell::ExecCell>()
+                let exec = any.downcast_ref::<ExecCell>();
+                group.declined += exec.map_or(0, ExecCell::declined_count);
+                if let Some(exec) = exec
                     && !exec.is_active()
                     && exec.iter_calls().all(|call| {
                         call.output
                             .as_ref()
-                            .is_some_and(|output| output.exit_code == 0)
+                            .is_some_and(|output| output.exit_code == Some(0))
                     })
                 {
                     if exec.is_exploring_cell() {
@@ -404,6 +427,16 @@ impl TurnDetails {
 }
 
 impl TranscriptView {
+    pub(crate) fn sync_cloud_preview(&mut self, cells: &[Arc<dyn HistoryCell>], enabled: bool) {
+        if enabled && self.turn_details.is_none() {
+            self.turn_details = Some(TurnDetails {
+                preview: true,
+                ..Default::default()
+            });
+        }
+        self.sync_turn_details(cells, enabled, /*active*/ None);
+    }
+
     pub(crate) fn sync_live_tool_summary(
         &mut self,
         cells: &[Arc<dyn HistoryCell>],
@@ -471,7 +504,18 @@ impl TranscriptView {
         let cells = replaced_history.unwrap_or(cells);
         let source = (cells.len(), cells.last().map(EntryKey::cell));
         let live = active
-            .map(|cell| (cell.tool_call_labels(), summary_ids(cell), is_command(cell)))
+            .map(|cell| {
+                let declined = cell
+                    .as_any()
+                    .downcast_ref::<ExecCell>()
+                    .map_or(0, ExecCell::declined_count);
+                (
+                    cell.tool_call_labels(),
+                    summary_ids(cell),
+                    is_command(cell),
+                    declined,
+                )
+            })
             .unwrap_or_default();
         let changed_tool = details.pending.iter().any(|(index, labels)| {
             cells
@@ -528,6 +572,13 @@ impl TranscriptView {
         let details = self.turn_details.as_ref()?;
         let key = cells.get(index).map_or(EntryKey::Live, EntryKey::cell);
         let entry = details.rows.get(index).filter(|entry| entry.key == key)?;
+        // A failed or exhausted page can leave these cells without a prompt.
+        if self.preloaded_cloud
+            && entry.awaiting_prompt
+            && (self.history == TranscriptHistoryState::Partial || self.is_loading_history())
+        {
+            return Some(TurnRow::Hidden);
+        }
         if let Some(parent) = entry.parent
             && let Some(TurnRow::Prompt { id, .. }) = &details.rows[parent].row
             && !self.disclosure.expanded.contains(id)

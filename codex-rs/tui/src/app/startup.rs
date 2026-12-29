@@ -431,6 +431,7 @@ impl App {
         mut config: Config,
         local_settings: crate::local_settings::LocalSettings,
         statusline_metrics: crate::statusline_metrics::StatuslineMetrics,
+        log_user_prompt: bool,
         launch_cwd: PathBuf,
         backend_preference_context: backend_selection::BackendPreferenceContext,
         cli_kv_overrides: Vec<(String, TomlValue)>,
@@ -746,7 +747,7 @@ impl App {
         }
         let mut check_daemon_update =
             matches!(app_server_target, AppServerTarget::LocalDaemon { .. })
-                && config.check_for_update_on_startup
+                && local_settings.check_for_update_on_startup
                 && config.features.enabled(Feature::DaemonUpdates)
                 && app_server.server_version().is_some_and(|server| {
                     crate::update_versions::server_version_notice_kind(CODEX_CLI_VERSION, server)
@@ -868,7 +869,7 @@ impl App {
             bootstrap.account_email.clone(),
             auth_mode,
             codex_login::default_client::originator().value,
-            config.otel.log_user_prompt,
+            log_user_prompt,
             user_agent(),
             serde_json::from_value(serde_json::json!("cli"))
                 .unwrap_or_else(|err| panic!("cli session source should deserialize: {err}")),
@@ -1373,7 +1374,10 @@ See the Codex keymap documentation for supported actions and examples."
         });
         let runtime_keymap = startup_try!(runtime_keymap);
         #[cfg(not(debug_assertions))]
-        let upgrade_version = crate::updates::get_upgrade_version(&config);
+        let upgrade_version = crate::updates::get_upgrade_version(
+            &local_settings,
+            environment_manager.http_client_factory().network_policy(),
+        );
 
         let agents_overview =
             agents_overview::AgentsOverviewState::new(local_settings.tui.agents_overview_grouping);
@@ -1459,6 +1463,7 @@ See the Codex keymap documentation for supported actions and examples."
                     .map(AppServerSession::backend_id)
                     .collect(),
             ),
+            navigation: Default::default(),
             agents_overview,
             saved_openings,
             model_preview_load: None,
@@ -1778,6 +1783,21 @@ See the Codex keymap documentation for supported actions and examples."
                     app.repaint_agents_overview();
                 }
                 app.release_abandoned_startup(&mut backends).await;
+                app.record_main_view();
+                if let Some(direction) = app.navigation.pending.take() {
+                    match Box::pin(app.navigate_views(tui, &mut backends, direction)).await {
+                        Ok(AppRunControl::Continue) => {}
+                        Ok(AppRunControl::Exit(reason)) => break Ok(reason),
+                        Err(err) if app.recover_transport_error(&err) => {}
+                        Err(err) => break Err(err),
+                    }
+                    if app.chat_widget.has_active_modal()
+                        && let Err(err) = app.render_startup_frame(tui, &app_event_rx)
+                    {
+                        break Err(err);
+                    }
+                    continue;
+                }
                 let displayed_owner = app.selected_backend_id();
                 let displayed_session = backends.registered_slot(displayed_owner);
                 app.refresh_model_policy(backends.session_at(displayed_session));
@@ -1990,9 +2010,7 @@ See the Codex keymap documentation for supported actions and examples."
                 // The screen cache is physical geometry, not the inline viewport. This also
                 // notices the final size after returning from a standalone nested screen.
                 let size = tui.terminal.last_known_screen_size;
-                if !crate::terminal_size_telemetry::enabled(&app.config)
-                    || app.terminal_size_tags.is_empty()
-                {
+                if app.terminal_size_tags.labels.is_empty() {
                     pending_resize = None;
                     settled_size_tags = crate::terminal_size_telemetry::tags(size);
                 } else if size != last_screen_size {
@@ -2431,7 +2449,6 @@ See the Codex keymap documentation for supported actions and examples."
                     }
                     Some(_) = deadline(pending_resize.map(|(_, at)| at)) => {
                         if let Some((expected, _)) = pending_resize.take()
-                            && crate::terminal_size_telemetry::enabled(&app.config)
                         {
                             let actual = crate::terminal_size_telemetry::read_size();
                             if actual != expected {
@@ -2439,7 +2456,7 @@ See the Codex keymap documentation for supported actions and examples."
                             } else {
                                 let tags = crate::terminal_size_telemetry::tags(actual);
                                 if tags != settled_size_tags {
-                                    crate::terminal_size_telemetry::record(&app.terminal_size_tags, &app.config, "resize", actual);
+                                    crate::terminal_size_telemetry::record(&app.terminal_size_tags, "resize", actual);
                                 }
                                 settled_size_tags = tags;
                             }

@@ -21,6 +21,7 @@ use crate::context::world_state::EnvironmentsState;
 use crate::context::world_state::ManagedDeveloperInstructionsState;
 use crate::context::world_state::ModelCatalogChange;
 use crate::context::world_state::ModelCatalogState;
+use crate::context::world_state::ModelIds;
 use crate::context::world_state::ModelInstructionsState;
 use crate::context::world_state::MultiAgentModeState;
 use crate::context::world_state::MultiAgentUsageHintState;
@@ -36,6 +37,7 @@ use crate::context::world_state::TopLevelToolsState;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSection;
 use crate::context::world_state::format_agent_paths;
+use crate::tools::handlers::WAIT_FOR_ENVIRONMENT_TOOL_NAME;
 use crate::tools::handlers::list_agent_models::agent_model_listing;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
 use codex_connectors::AppToolPolicyEvaluator;
@@ -244,6 +246,15 @@ impl Session {
             String::new()
         };
         let mut world_state = WorldState::default();
+        if let codex_environment_id::EnvironmentNames::Assigned(pairs) =
+            &step_context.environment_names
+        {
+            let state = self.state.lock().await;
+            world_state.model_ids = Some(ModelIds::for_step(
+                pairs,
+                state.history.world_state_baseline(),
+            )?);
+        }
         let sessions = if turn_context
             .config
             .features
@@ -320,11 +331,11 @@ impl Session {
             realtime
                 .mode_instructions
                 .as_ref()
-                .and_then(|instructions| instructions.start.as_deref())
-                .or(turn_context
-                    .config
-                    .experimental_realtime_start_instructions
-                    .as_deref()),
+                .and_then(|instructions| instructions.start.as_deref()),
+            turn_context
+                .config
+                .experimental_realtime_start_instructions
+                .as_deref(),
             realtime
                 .mode_instructions
                 .as_ref()
@@ -498,12 +509,17 @@ impl Session {
                 .with_subagents(environment_subagents),
             );
         }
+        let wait_available = step_context
+            .tool_router
+            .exposes_tool(&ToolName::plain(WAIT_FOR_ENVIRONMENT_TOOL_NAME));
         world_state.add_section(EnvironmentsInstructionsState::new(
             turn_context.config.include_environment_context
                 && turn_context
                     .config
                     .features
                     .enabled(Feature::DeferredExecutor),
+            step_context.environments.status_mode,
+            wait_available,
         ));
         // Guidance only needs one enabled app. Avoid constructing and sorting the
         // full display catalog on every sampling step.

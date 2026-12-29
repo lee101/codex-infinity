@@ -1,0 +1,8 @@
+---
+source: tui/src/app/tests/daybreak_selection_tests.rs
+assertion_line: 162
+expression: "confirmations.join(\"\\n\\n\")"
+---
+• Daybreak on. Applies to new turns.
+
+• Daybreak off. Applies to new turns.

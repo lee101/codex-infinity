@@ -1,24 +1,37 @@
+import io
 import json
 import os
 import re
 import subprocess
 import threading
+import time
 import uuid
 from _thread import LockType
 from collections import deque
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
-from typing import Callable, Iterator, TypeVar
+from tempfile import TemporaryDirectory
+from typing import IO, Callable, Generator, Iterator, Literal, Sequence, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from . import _run
+from ._agents import AgentDefinition, agent_cache_dir, thread_agent_overrides, write_agent_configs
 from ._goal import _GoalOperationState
 from ._initialize_metadata import _split_user_agent
-from ._message_router import MessageRouter, _TurnSubscription
+from ._mcp_status import McpServerStatusPage
+from ._message_router import MessageRouter, _TurnRegistration, _TurnSubscription
 from ._runtime_requirements import CheckoutCapabilities, require_runtime_version
+from ._tool_lock import _ToolInput
+from ._tools import _ThreadTools, _tool_reply, _ToolDispatcher, _ToolRegistration
+from ._transport import AppServerTransport, TransportConnection
+from ._user_input import FEATURE as USER_INPUT_FEATURE, UserInput, enable_user_input
 from ._version import __version__ as SDK_VERSION
-from .errors import CodexError, InvalidRequestError, TransportClosedError
+from .errors import CodexError, InvalidRequestError, JsonRpcError, TransportClosedError
 from .generated.notification_registry import NOTIFICATION_MODELS
 from .generated.v2_all import (
     AccountLoginCompletedNotification,
@@ -26,20 +39,30 @@ from .generated.v2_all import (
     CancelLoginAccountResponse,
     ChatgptDeviceCodeLoginAccountResponse,
     ChatgptLoginAccountResponse,
+    ExperimentalFeatureListResponse,
     GetAccountParams as V2GetAccountParams,
     GetAccountResponse,
     IdleThreadStatus,
+    ListMcpServerStatusParams,
+    ListMcpServerStatusResponse,
     LoginAccountParams as V2LoginAccountParams,
     LoginAccountResponse,
     LogoutAccountResponse,
     ModelListResponse,
+    NotLoadedThreadStatus,
+    ServerRequestResolvedNotification,
+    ThreadArchivedNotification,
     ThreadArchiveResponse,
+    ThreadClosedNotification,
     ThreadCompactStartResponse,
+    ThreadDeletedNotification,
+    ThreadDeleteResponse,
     ThreadForkParams as V2ThreadForkParams,
     ThreadForkResponse,
     ThreadGoalClearResponse,
     ThreadGoalSetResponse,
     ThreadGoalStatus,
+    ThreadInjectItemsResponse,
     ThreadListParams as V2ThreadListParams,
     ThreadListResponse,
     ThreadReadResponse,
@@ -62,12 +85,21 @@ from .models import (
     Notification,
     UnknownNotification,
 )
-from .retry import retry_on_overload
+from .retry import _retry_on_overload
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
+ResultT = TypeVar("ResultT")
+ThreadResponseT = TypeVar(
+    "ThreadResponseT", ThreadStartResponse, ThreadResumeResponse, ThreadForkResponse
+)
 ApprovalHandler = Callable[[str, JsonObject | None], JsonObject]
 RUNTIME_PKG_NAME = "openai-codex-cli-bin"
 _GOAL_START_TIMEOUT_S = 30.0
+
+
+# The stable schema used for SDK generation omits this experimental method.
+class _TurnSettingsUpdateResponse(BaseModel):
+    status: Literal["applied", "targetUnavailable"]
 
 
 @dataclass(slots=True)
@@ -76,9 +108,54 @@ class _ThreadStartLock:
     users: int = 0
 
 
+def _turn_completion(event: Notification, turn_id: str) -> TurnCompletedNotification | None:
+    if (
+        event.method == "turn/completed"
+        and isinstance(event.payload, TurnCompletedNotification)
+        and event.payload.turn.id == turn_id
+    ):
+        return event.payload
+    return None
+
+
+def _turn_delta(event: Notification, turn_id: str) -> AgentMessageDeltaNotification | None:
+    if (
+        event.method == "item/agentMessage/delta"
+        and isinstance(event.payload, AgentMessageDeltaNotification)
+        and event.payload.turn_id == turn_id
+    ):
+        return event.payload
+    return None
+
+
 def _active_turn_id_from_error(exc: InvalidRequestError) -> str | None:
     match = re.search(r" but found `?([^`]+)`?$", exc.message)
     return match.group(1) if match is not None else None
+
+
+def _require_isolated_thread(result: JsonObject) -> None:
+    # The stable model omits experimental fields and defaults missing instruction
+    # sources to []. Check the wire values before binding any Python functions.
+    thread = result.get("thread")
+    if (
+        result.get("isolatedDynamicTools") is not True
+        or result.get("instructionSources") != []
+        or not isinstance(thread, dict)
+        or thread.get("ephemeral") is not True
+        or thread.get("environments") != []
+        or thread.get("turns") != []
+        or not isinstance(status := thread.get("status"), dict)
+        or status.get("type") != "idle"
+        or thread.get("path") is not None
+        or thread.get("forkedFromId") is not None
+        or thread.get("parentThreadId") is not None
+        or not isinstance(thread_id := thread.get("id"), str)
+        or not thread_id.strip()
+    ):
+        raise CodexError(
+            "App Server did not confirm a fresh isolatedDynamicTools thread. "
+            "Set CodexConfig.codex_bin to a CLI that supports isolation."
+        )
 
 
 def _params_dict(
@@ -86,6 +163,7 @@ def _params_dict(
         V2ThreadStartParams
         | V2ThreadResumeParams
         | V2ThreadListParams
+        | ListMcpServerStatusParams
         | V2ThreadForkParams
         | V2TurnStartParams
         | V2GetAccountParams
@@ -96,14 +174,27 @@ def _params_dict(
 ) -> JsonObject:
     if params is None:
         return {}
-    if hasattr(params, "model_dump"):
-        dumped = params.model_dump(
+    model_dump = getattr(params, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump(
             by_alias=True,
             exclude_none=True,
             mode="json",
         )
         if not isinstance(dumped, dict):
             raise TypeError("Expected model_dump() to return dict")
+        # An explicit null clears the service tier or filters for unsectioned threads.
+        if isinstance(params, V2ThreadListParams):
+            name = "section_id"
+        elif isinstance(
+            params,
+            (V2ThreadStartParams, V2ThreadResumeParams, V2ThreadForkParams, V2TurnStartParams),
+        ):
+            name = "service_tier"
+        else:
+            return dumped
+        if name in params.model_fields_set and getattr(params, name, ...) is None:
+            dumped.update(model_dump(by_alias=True, include={name}, mode="json"))
         return dumped
     if isinstance(params, dict):
         return params
@@ -177,7 +268,8 @@ def _default_codex_bin_resolver_ops() -> CodexBinResolverOps:
 
 def resolve_codex_bin(config: "CodexConfig", ops: CodexBinResolverOps) -> Path:
     if config.codex_bin is not None:
-        codex_bin = Path(config.codex_bin)
+        # Launch the file we check here even if the child runs in a different directory.
+        codex_bin = Path(config.codex_bin).absolute()
         if not ops.path_exists(codex_bin):
             raise FileNotFoundError(
                 f"Codex binary not found at {codex_bin}. Set CodexConfig.codex_bin "
@@ -194,10 +286,13 @@ def _resolve_codex_bin(config: "CodexConfig") -> Path:
 
 @dataclass(slots=True)
 class CodexConfig:
-    """Configuration for launching and identifying the local Codex runtime.
+    """Configuration for connecting to Codex and identifying the client.
 
     Most callers can use ``Codex()`` without configuration. Set ``codex_bin``
-    only when intentionally using a specific local Codex executable.
+    only when intentionally using a specific local Codex executable. To own
+    launch or connect to an existing server, supply a ``transport_factory``
+    returning a fresh connection. The SDK initializes and closes it.
+    Use ``agents`` to define named subagent roles on a local SDK launch.
     """
 
     codex_bin: str | None = None
@@ -209,28 +304,52 @@ class CodexConfig:
     client_title: str = "Codex Python SDK"
     client_version: str = SDK_VERSION
     experimental_api: bool = True
+    transport_factory: Callable[[], AppServerTransport] | None = field(default=None, repr=False)
+    agents: Mapping[str, AgentDefinition] | None = None
 
 
 class CodexClient:
-    """Synchronous typed JSON-RPC client for `codex app-server` over stdio."""
+    """Synchronous typed JSON-RPC client for `codex app-server`.
+
+    Local processes can be restarted. Use a fresh client for each custom
+    connection to keep existing handles on their original server.
+    """
 
     def __init__(
         self,
         config: CodexConfig | None = None,
         approval_handler: ApprovalHandler | None = None,
+        *,
+        _buffer_global_notifications: bool = True,
     ) -> None:
         self.config = config or CodexConfig()
-        self._approval_handler = approval_handler or self._default_approval_handler
+        self._approval_handler = approval_handler
+        self._transport: TransportConnection | None = None
+        self._opening: Future[None] | None = None
+        self._retired = False
         self._proc: subprocess.Popen[str] | None = None
+        self._agent_dir: TemporaryDirectory[str] | None = None
+        self._lifecycle_lock = threading.RLock()
+        self._closing = False
         self._lock = threading.Lock()
         self._thread_start_locks_guard = threading.Lock()
         self._thread_start_locks: dict[str, _ThreadStartLock] = {}
-        self._router = MessageRouter()
+        self._buffer_global_notifications = _buffer_global_notifications
+        self._router = self._new_router()
+        self._handle_router: MessageRouter | None = None
+        self._request_context = threading.local()
+        self._tools = _ToolDispatcher()
+        # The placeholder has no reader. Retire it before either launcher
+        # can block and never fail a replacement connection through it.
+        self._initial_router = self._router
         self._stderr_lines: deque[str] = deque(maxlen=400)
         self._stderr_thread: threading.Thread | None = None
         self._reader_thread: threading.Thread | None = None
         self._runtime_version: str | None = None
         self._checkout_capabilities: CheckoutCapabilities | None = None
+
+    def _new_router(self) -> MessageRouter:
+        return MessageRouter(buffer_global_notifications=self._buffer_global_notifications)
 
     def __enter__(self) -> "CodexClient":
         self.start()
@@ -240,70 +359,283 @@ class CodexClient:
         self.close()
 
     def start(self) -> None:
-        if self._proc is not None:
-            return
+        # Reserve either launch under the same lock. Never block shutdown on
+        # a factory or Popen, and publish only the still-current attempt.
+        opening = Future[None]()
+        with self._lifecycle_lock:
+            if self._closing:
+                raise RuntimeError("Cannot restart Codex during shutdown")
+            if self._retired:
+                raise TransportClosedError("Create a new client after closing a custom connection")
+            pending = self._opening
+            if pending is None:
+                if self._proc is not None or self._transport is not None:
+                    return
+                config = replace(self.config)
+                if (
+                    config.transport_factory is not None
+                    and self._router is not self._initial_router
+                ):
+                    raise TransportClosedError("Use a fresh client for a custom connection")
+                self._opening = opening
+        if pending is not None:
+            return pending.result()
 
+        self._initial_router.fail_all(TransportClosedError("App Server transport is not running"))
+        connection = None
+        proc = None
+        agent_dir = None
+        capabilities = None
+        try:
+            if config.transport_factory is not None:
+                if (
+                    config.codex_bin is not None
+                    or config.launch_args_override is not None
+                    or config.config_overrides
+                    or config.cwd is not None
+                    or config.env is not None
+                    or config.agents
+                ):
+                    raise ValueError(
+                        "transport_factory cannot be combined with local launch options"
+                    )
+                try:
+                    connection = TransportConnection(config.transport_factory(), self._new_router())
+                except Exception:
+                    raise TransportClosedError("Could not open App Server transport") from None
+            else:
+                env = os.environ.copy()
+                if config.env:
+                    env.update(config.env)
+                if config.agents:
+                    if config.launch_args_override is not None:
+                        raise ValueError(
+                            "CodexConfig.agents cannot be used with launch_args_override"
+                        )
+                    # A cancelled launch may finish after its replacement starts.
+                    # Keep its files private until the process is published.
+                    agent_dir = TemporaryDirectory(
+                        prefix="codex-agents-", dir=agent_cache_dir(config.cwd, env)
+                    )
+                    config.config_overrides = (
+                        *config.config_overrides,
+                        *write_agent_configs(config.agents, Path(agent_dir.name)),
+                    )
+                proc, capabilities = self._launch_local(config, env)
+
+            with self._lifecycle_lock:
+                if self._opening is not opening:
+                    raise TransportClosedError("Client closed during startup")
+                # A local handle may have subscribed while the process was starting.
+                router = (
+                    connection.router
+                    if connection is not None
+                    else self._handle_router or self._new_router()
+                )
+                # Keep the callback settings, never a previous connection's pending answers.
+                previous = self._router.user_input
+                if previous is not None:
+                    router.user_input = UserInput(
+                        router,
+                        previous.handler,
+                        previous.timeout_s,
+                        asynchronous=previous.asynchronous,
+                    )
+                self._transport = connection
+                # Transfer process ownership before starting either reader. From
+                # here, close or startup cleanup can detach it exactly once.
+                self._proc, proc = proc, None
+                self._agent_dir, agent_dir = agent_dir, None
+                self._checkout_capabilities = capabilities
+                self._stderr_lines = deque(maxlen=self._stderr_lines.maxlen)
+                self._stderr_thread = None
+                self._reader_thread = None
+                if self._handle_router is not None and self._handle_router is not router:
+                    self._handle_router.fail_all(
+                        TransportClosedError("App Server connection changed")
+                    )
+                self._handle_router = None
+                self._router = router
+                if self._proc is not None:
+                    self._start_stderr_drain_thread()
+                self._start_reader_thread()
+                self._opening = None
+                opening.set_result(None)
+        except BaseException as exc:
+            stderr_thread = reader_thread = None
+            writer = None
+            with self._lifecycle_lock:
+                if self._opening is opening:
+                    self._opening = None
+                    self._transport = None
+                    self._checkout_capabilities = None
+                    if self._proc is not None:
+                        proc, self._proc = self._proc, None
+                        # A caller can write as soon as the new router is visible.
+                        writer, self._lock = self._lock, threading.Lock()
+                        agent_dir, self._agent_dir = self._agent_dir, None
+                        stderr_thread, reader_thread = self._stderr_thread, self._reader_thread
+                        self._router.fail_all(
+                            TransportClosedError("App Server reader failed to start")
+                        )
+                    opening.set_exception(exc)
+            if connection is not None:
+                connection.close(exc)
+            with agent_dir if agent_dir is not None else nullcontext():
+                if proc is not None:
+                    self._stop_process(proc, stderr_thread, reader_thread, writer)
+            raise
+
+    @staticmethod
+    def _launch_local(
+        config: CodexConfig,
+        env: dict[str, str],
+    ) -> tuple[subprocess.Popen[str], CheckoutCapabilities | None]:
         path_dirs: tuple[Path, ...] = ()
-        if self.config.launch_args_override is not None:
-            args = list(self.config.launch_args_override)
+        if config.launch_args_override is not None:
+            args = list(config.launch_args_override)
         else:
-            codex_bin = _resolve_codex_bin(self.config)
-            if self.config.codex_bin is None:
+            codex_bin = _resolve_codex_bin(config)
+            if config.codex_bin is None:
                 path_dirs = _installed_codex_path_dirs()
             args = [str(codex_bin)]
-            for kv in self.config.config_overrides:
+            for kv in config.config_overrides:
                 args.extend(["--config", kv])
             args.extend(["app-server", "--listen", "stdio://"])
 
-        env = os.environ.copy()
-        if self.config.env:
-            env.update(self.config.env)
         _prepend_path_dirs(env, path_dirs)
 
-        if self.config.launch_args_override is None:
-            self._checkout_capabilities = CheckoutCapabilities(
-                command=tuple(args[:-2]), cwd=self.config.cwd, env=env.copy()
+        capabilities = None
+        if config.launch_args_override is None:
+            capabilities = CheckoutCapabilities(
+                command=tuple(args[:-2]), cwd=config.cwd, env=env.copy()
             )
 
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
-            cwd=self.config.cwd,
+            cwd=config.cwd,
             env=env,
             bufsize=1,
         )
+        return proc, capabilities
 
-        self._start_stderr_drain_thread()
-        self._start_reader_thread()
+    def _retire_launch(self) -> None:
+        """Detach an async session before scheduling any blocking cleanup."""
+        with self._lifecycle_lock:
+            self._retired = True
+            self._tools.retire()
+            self._cancel_opening_locked()
+            self._router.retire()
+
+    def _cancel_opening_locked(self) -> None:
+        if self._opening is not None:
+            self._opening.set_exception(TransportClosedError("Client closed during startup"))
+            self._opening = None
 
     def close(self) -> None:
-        self._runtime_version = None
-        self._checkout_capabilities = None
-        if self._proc is None:
-            return
-        proc = self._proc
-        self._proc = None
+        self._shutdown(TransportClosedError("Codex process is not running"))
 
-        if proc.stdin:
-            proc.stdin.close()
-        try:
+    def _shutdown(
+        self, reason: BaseException, *, failed_router: MessageRouter | None = None
+    ) -> None:
+        with self._lifecycle_lock:
+            # A late failure from a retired reader must not close the new process.
+            if self._closing or (failed_router is not None and failed_router is not self._router):
+                return
+            self._runtime_version = None
+            self._checkout_capabilities = None
+            self._cancel_opening_locked()
+            transport, self._transport = self._transport, None
+            proc, self._proc = self._proc, None
+            agent_dir, self._agent_dir = self._agent_dir, None
+            stderr_thread, reader_thread = self._stderr_thread, self._reader_thread
+            writer = self._lock
+            if proc is not None:
+                self._tools.retire()
+            if self._handle_router is not None:
+                self._handle_router.fail_all(reason)
+                self._handle_router = None
+            if transport is not None:
+                self._retired = True
+                self._router.retire()
+            elif proc is not None or self._router is self._initial_router:
+                self._router.fail_all(reason)
+            if transport is not None or proc is not None:
+                # Releasing a callback can reenter close() from a finalizer.
+                self._closing = True
+                try:
+                    self._tools.close()
+                    self._tools = _ToolDispatcher()
+                    self._lock = threading.Lock()
+                finally:
+                    self._closing = False
+        if transport is not None:
+            transport.close()
+        if proc is not None:
+            with agent_dir if agent_dir is not None else nullcontext():
+                self._stop_process(proc, stderr_thread, reader_thread, writer)
+
+    @staticmethod
+    def _stop_process(
+        proc: subprocess.Popen[str],
+        stderr_thread: threading.Thread | None,
+        reader_thread: threading.Thread | None,
+        writer: LockType | None,
+    ) -> None:
+        def close_stdin() -> None:
+            if proc.stdin is not None:
+                with suppress(OSError):
+                    proc.stdin.close()
+
+        # A launcher may need EOF to exit. After detachment no new writes can
+        # reach this pipe. If a write is in flight, signal the child first and
+        # share the shutdown deadline between the write and the child.
+        timeout = 2.0
+        closer = None
+        if writer is not None and writer.locked():
             proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:
+            deadline = time.monotonic() + timeout
+            if writer.acquire(timeout=timeout):
+                writer.release()
+                close_stdin()
+            else:
+                # A descendant can retain the pipe even after the child exits.
+                # Don't block a new session on the buffered stream lock.
+                closer = threading.Thread(target=close_stdin, daemon=True)
+                closer.start()
+            timeout = max(0.0, deadline - time.monotonic())
+        else:
+            close_stdin()
+            proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
             proc.kill()
-
-        if self._stderr_thread and self._stderr_thread.is_alive():
-            self._stderr_thread.join(timeout=0.5)
-        if self._reader_thread and self._reader_thread.is_alive():
-            self._reader_thread.join(timeout=0.5)
+            proc.wait()
+        if closer is not None:
+            closer.join(timeout=0.5)
+        for thread, pipe in (
+            (stderr_thread, proc.stderr),
+            (reader_thread, proc.stdout),
+        ):
+            # Startup can be interrupted before a reader takes ownership of its pipe.
+            if thread is None or thread.ident is None:
+                if pipe is not None:
+                    pipe.close()
+            elif thread is not threading.current_thread() and thread.is_alive():
+                thread.join(timeout=0.5)
 
     def initialize(self) -> InitializeResponse:
-        self._runtime_version = None
-        result = self.request(
+        with self._lifecycle_lock:
+            router = self._router
+            self._runtime_version = None
+        result = self._request(
+            router,
             "initialize",
             {
                 "clientInfo": {
@@ -320,8 +652,15 @@ class CodexClient:
         version = result.serverInfo.version if result.serverInfo is not None else None
         if not version or not version.strip():
             _, version = _split_user_agent(result.userAgent or "")
-        self._runtime_version = version.split()[0] if version and version.strip() else None
-        self.notify("initialized", None)
+        with self._lifecycle_lock:
+            router.ensure_open()
+            self._runtime_version = version.split()[0] if version and version.strip() else None
+            if router.user_input and self._runtime_version != "0.0.0":
+                try:
+                    require_runtime_version(self._runtime_version, minimum="0.149.0")
+                except ValueError as exc:
+                    raise CodexError(f"on_user_input: {exc}") from exc
+        self._write_message({"method": "initialized"}, router)
         return result
 
     def request(
@@ -331,6 +670,28 @@ class CodexClient:
         *,
         response_model: type[ModelT],
     ) -> ModelT:
+        router = getattr(self._request_context, "router", None) or self._router
+        return self._request(router, method, params, response_model=response_model)
+
+    def _request(
+        self,
+        router: MessageRouter,
+        method: str,
+        params: JsonObject | None,
+        *,
+        response_model: type[ModelT],
+    ) -> ModelT:
+        if router.user_input and method in {"thread/start", "thread/resume", "thread/fork"}:
+            params = enable_user_input(params or {})
+        params = self._prepare_request_params(method, params)
+        result = self._request_raw(method, params, router=router)
+        if not isinstance(result, dict):
+            raise CodexError(f"{method} response must be a JSON object")
+        response = response_model.model_validate(result)
+        router.observe_response(response, params)
+        return response
+
+    def _prepare_request_params(self, method: str, params: JsonObject | None) -> JsonObject | None:
         runtime_fields = {
             "turn/start": ("toolOutput", "turnTrigger", "serviceTierForTurn"),
             "thread/resume": ("excludeTurns",),
@@ -360,36 +721,66 @@ class CodexClient:
                     f"{method} with {', '.join(supplied_fields)}: {exc}. "
                     "Configure CodexConfig.codex_bin with a supported CLI."
                 ) from exc
-        result = self._request_raw(method, params)
-        if not isinstance(result, dict):
-            raise CodexError(f"{method} response must be a JSON object")
-        return response_model.model_validate(result)
+        if self._agent_dir is not None and method in {
+            "thread/start",
+            "thread/resume",
+            "thread/fork",
+        }:
+            if params and isinstance(config := params.get("config"), dict):
+                params = {**params, "config": thread_agent_overrides(config)}
+        return params
 
-    def _request_raw(self, method: str, params: JsonObject | None = None) -> JsonValue:
+    def _request_on_router(
+        self, router: MessageRouter, method: str, params: JsonObject, response_model: type[ModelT]
+    ) -> ModelT:
+        # Preserve request() overrides while pinning queued work to its original
+        # connection. Concurrent calls and nested overrides need independent guards.
+        previous = getattr(self._request_context, "router", None)
+        self._request_context.router = router
+        try:
+            return self.request(method, params, response_model=response_model)
+        finally:
+            self._request_context.router = previous
+
+    def _request_raw(
+        self,
+        method: str,
+        params: JsonObject | None = None,
+        *,
+        router: MessageRouter | None = None,
+    ) -> JsonValue:
         """Send a JSON-RPC request and wait for the reader thread to route its response."""
+        if router is None:
+            router = self._router
+        return self._send_request(router, method, params, lambda value: value)
+
+    def _send_request(
+        self,
+        router: MessageRouter,
+        method: str,
+        params: JsonObject | None,
+        decode: Callable[[JsonValue], ResultT],
+    ) -> ResultT:
         request_id = str(uuid.uuid4())
-        waiter = self._router.create_response_waiter(request_id)
+        waiter = router.create_response_waiter(request_id, decode)
 
         try:
             message: JsonObject = {"id": request_id, "method": method}
             if params is not None:
                 message["params"] = params
-            self._write_message(message)
+            self._write_message(message, router)
         except BaseException:
-            self._router.discard_response_waiter(request_id)
+            router.discard_response_waiter(request_id)
             raise
 
-        item = waiter.get()
-        if isinstance(item, BaseException):
-            raise item
-        return item
+        return waiter.result()
 
     def notify(self, method: str, params: JsonObject | None = None) -> None:
         """Send a JSON-RPC notification without waiting for a response."""
         message: JsonObject = {"method": method}
         if params is not None:
             message["params"] = params
-        self._write_message(message)
+        self._write_message(message, self._router)
 
     def next_notification(self) -> Notification:
         """Return the next notification that is not scoped to an active turn."""
@@ -407,7 +798,16 @@ class CodexClient:
         """Return the next routed notification for the requested login id."""
         return self._router.next_login_notification(login_id)
 
-    def _subscribe_turn_notifications(self, turn_id: str) -> _TurnSubscription:
+    def _subscribe_turn_notifications(
+        self, turn_id: str, *, before_start: bool = False
+    ) -> _TurnSubscription:
+        if before_start:
+            with self._lifecycle_lock:
+                # Subscribe before the first local reader can discard an early completion.
+                if self._router is self._initial_router and self.config.transport_factory is None:
+                    if self._handle_router is None:
+                        self._handle_router = self._new_router()
+                    return self._handle_router.subscribe_turn(turn_id)
         return self._router.subscribe_turn(turn_id)
 
     def register_turn_notifications(self, turn_id: str) -> None:
@@ -442,7 +842,9 @@ class CodexClient:
         self,
         params: V2LoginAccountParams | JsonObject,
     ) -> LoginAccountResponse:
-        response = self.request(
+        router = self._router
+        response = self._request(
+            router,
             "account/login/start",
             _params_dict(params),
             response_model=LoginAccountResponse,
@@ -452,7 +854,10 @@ class CodexClient:
             response_root,
             ChatgptLoginAccountResponse | ChatgptDeviceCodeLoginAccountResponse,
         ):
-            self.register_login_notifications(response_root.login_id)
+            with self._lifecycle_lock:
+                if router is not self._router:
+                    raise TransportClosedError("Codex restarted during login")
+                router.register_login(response_root.login_id)
         return response
 
     def account_login_cancel(self, login_id: str) -> CancelLoginAccountResponse:
@@ -475,20 +880,83 @@ class CodexClient:
     def account_logout(self) -> LogoutAccountResponse:
         return self.request("account/logout", None, response_model=LogoutAccountResponse)
 
+    def _request_thread(
+        self,
+        method: str,
+        payload: JsonObject,
+        response_model: type[ThreadResponseT],
+        tools: Sequence[_ToolInput] | None,
+        registration: _ToolRegistration | None,
+    ) -> ThreadResponseT:
+        # Queued requests can outlive the submitting connection even without
+        # tools. Keep both registration and delivery on that connection.
+        router, dispatcher = self._router, self._tools
+        if registration is not None and registration.owner is not dispatcher:
+            raise TransportClosedError("Codex process changed before thread request")
+        if tools is None:
+            return self._request_on_router(router, method, payload, response_model)
+
+        # A shared server can broadcast another subscriber's tool call with
+        # the same thread ID. Only a local process can invoke Python functions.
+        if self._transport is not None:
+            raise ValueError("Python tools require a local App Server")
+        if not self.config.experimental_api:
+            raise ValueError("Python tools require experimental_api=True")
+        loop = registration.loop if registration is not None else None
+        handlers = _ThreadTools(tools, loop)
+        # Resume and fork already have persisted declarations.
+        if method == "thread/start":
+            if "dynamicTools" in payload:
+                raise ValueError("Pass either tools or dynamicTools")
+            payload = {**payload, "dynamicTools": handlers.specs}
+
+        def bind(result: JsonValue) -> ThreadResponseT:
+            # Resume can replay an outstanding call immediately after its response.
+            # Bind on the reader before it can dispatch that call.
+            if not isinstance(result, dict):
+                raise CodexError(f"{method} response must be a JSON object")
+            if method == "thread/start" and payload.get("isolatedDynamicTools") is True:
+                _require_isolated_thread(result)
+            response = response_model.model_validate(result)
+            with self._lifecycle_lock:
+                router.ensure_open()
+                dispatcher.register(response.thread.id, handlers, registration)
+            return response
+
+        if router.user_input:
+            payload = enable_user_input(payload)
+        params = self._prepare_request_params(method, payload)
+        response = self._send_request(router, method, params, bind)
+        router.observe_response(response, params)
+        return response
+
     def thread_start(
-        self, params: V2ThreadStartParams | JsonObject | None = None
+        self,
+        params: V2ThreadStartParams | JsonObject | None = None,
+        *,
+        tools: Sequence[_ToolInput] | None = None,
+        _registration: _ToolRegistration | None = None,
     ) -> ThreadStartResponse:
-        return self.request(
-            "thread/start", _params_dict(params), response_model=ThreadStartResponse
+        return self._request_thread(
+            "thread/start",
+            _params_dict(params),
+            ThreadStartResponse,
+            tools,
+            _registration,
         )
 
     def thread_resume(
         self,
         thread_id: str,
         params: V2ThreadResumeParams | JsonObject | None = None,
+        *,
+        tools: Sequence[_ToolInput] | None = None,
+        _registration: _ToolRegistration | None = None,
     ) -> ThreadResumeResponse:
         payload = {"threadId": thread_id, **_params_dict(params)}
-        return self.request("thread/resume", payload, response_model=ThreadResumeResponse)
+        return self._request_thread(
+            "thread/resume", payload, ThreadResumeResponse, tools, _registration
+        )
 
     def thread_list(
         self, params: V2ThreadListParams | JsonObject | None = None
@@ -496,7 +964,13 @@ class CodexClient:
         return self.request("thread/list", _params_dict(params), response_model=ThreadListResponse)
 
     def thread_read(self, thread_id: str, include_turns: bool = False) -> ThreadReadResponse:
-        return self.request(
+        return self._thread_read(self._router, thread_id, include_turns)
+
+    def _thread_read(
+        self, router: MessageRouter, thread_id: str, include_turns: bool
+    ) -> ThreadReadResponse:
+        return self._request(
+            router,
             "thread/read",
             {"threadId": thread_id, "includeTurns": include_turns},
             response_model=ThreadReadResponse,
@@ -506,9 +980,14 @@ class CodexClient:
         self,
         thread_id: str,
         params: V2ThreadForkParams | JsonObject | None = None,
+        *,
+        tools: Sequence[_ToolInput] | None = None,
+        _registration: _ToolRegistration | None = None,
     ) -> ThreadForkResponse:
         payload = {"threadId": thread_id, **_params_dict(params)}
-        return self.request("thread/fork", payload, response_model=ThreadForkResponse)
+        return self._request_thread(
+            "thread/fork", payload, ThreadForkResponse, tools, _registration
+        )
 
     def thread_archive(self, thread_id: str) -> ThreadArchiveResponse:
         return self.request(
@@ -524,12 +1003,52 @@ class CodexClient:
             response_model=ThreadUnarchiveResponse,
         )
 
+    def thread_delete(self, thread_id: str) -> ThreadDeleteResponse:
+        return self.request(
+            "thread/delete",
+            {"threadId": thread_id},
+            response_model=ThreadDeleteResponse,
+        )
+
     def thread_set_name(self, thread_id: str, name: str) -> ThreadSetNameResponse:
         return self.request(
             "thread/name/set",
             {"threadId": thread_id, "name": name},
             response_model=ThreadSetNameResponse,
         )
+
+    def thread_add_context(self, thread_id: str, text: str) -> None:
+        """Append a standalone tool output to an idle thread's model history."""
+        if not isinstance(text, str):
+            raise TypeError("context must be a string")
+        if not text.strip():
+            raise ValueError("context must not be blank")
+
+        # Injecting during an active turn can trigger another model request.
+        # Serialize the idle check and append with turn starts on this client.
+        with self._thread_start_lock(thread_id) as router:
+            if (
+                router.has_goal(thread_id)
+                or router.has_active_turn(thread_id)
+                or not isinstance(
+                    self._thread_read(router, thread_id, include_turns=False).thread.status.root,
+                    IdleThreadStatus,
+                )
+            ):
+                raise InvalidRequestError(
+                    -32600, f"thread must be idle before adding context: {thread_id}"
+                )
+            self._request(
+                router,
+                "thread/inject_items",
+                {
+                    "threadId": thread_id,
+                    "items": [
+                        {"type": "function_call_output", "name": "add_context", "output": text}
+                    ],
+                },
+                response_model=ThreadInjectItemsResponse,
+            )
 
     def thread_compact(self, thread_id: str) -> ThreadCompactStartResponse:
         return self.request(
@@ -540,7 +1059,11 @@ class CodexClient:
 
     def thread_goal_clear(self, thread_id: str) -> ThreadGoalClearResponse:
         """Clear the persisted goal for a thread before replacing it."""
-        return self.request(
+        return self._thread_goal_clear(self._router, thread_id)
+
+    def _thread_goal_clear(self, router: MessageRouter, thread_id: str) -> ThreadGoalClearResponse:
+        return self._request(
+            router,
             "thread/goal/clear",
             {"threadId": thread_id},
             response_model=ThreadGoalClearResponse,
@@ -554,12 +1077,23 @@ class CodexClient:
         status: ThreadGoalStatus | None = None,
     ) -> ThreadGoalSetResponse:
         """Create or update the persisted goal for a thread."""
+        return self._thread_goal_set(self._router, thread_id, objective=objective, status=status)
+
+    def _thread_goal_set(
+        self,
+        router: MessageRouter,
+        thread_id: str,
+        *,
+        objective: str | None = None,
+        status: ThreadGoalStatus | None = None,
+    ) -> ThreadGoalSetResponse:
         payload: JsonObject = {"threadId": thread_id}
         if objective is not None:
             payload["objective"] = objective
         if status is not None:
             payload["status"] = status.value
-        return self.request(
+        return self._request(
+            router,
             "thread/goal/set",
             payload,
             response_model=ThreadGoalSetResponse,
@@ -571,18 +1105,21 @@ class CodexClient:
 
     def cancel_goal_operation(self, state: _GoalOperationState) -> None:
         """Best-effort cleanup after a logical goal operation is cancelled."""
+        router = self._router
+        if not router.owns_goal(state):
+            return
         try:
-            self.pause_goal(state.thread_id)
+            self._thread_goal_set(router, state.thread_id, status=ThreadGoalStatus.paused)
         except Exception:
             pass
-        self._interrupt_goal_operation(state)
+        self._interrupt_goal_operation(router, state)
 
-    def _interrupt_goal_operation(self, state: _GoalOperationState) -> None:
+    def _interrupt_goal_operation(self, router: MessageRouter, state: _GoalOperationState) -> None:
         turn_id = state.turn_for_interrupt()
         if turn_id is None:
             return
         try:
-            self.turn_interrupt(state.thread_id, turn_id)
+            self._turn_interrupt(router, state.thread_id, turn_id)
         except InvalidRequestError as exc:
             if not exc.message.startswith("expected active turn id"):
                 return
@@ -590,7 +1127,7 @@ class CodexClient:
             if next_turn_id is None or next_turn_id == turn_id:
                 return
             try:
-                self.turn_interrupt(state.thread_id, next_turn_id)
+                self._turn_interrupt(router, state.thread_id, next_turn_id)
             except Exception:
                 pass
         except Exception:
@@ -602,15 +1139,16 @@ class CodexClient:
         objective: str,
     ) -> tuple[_GoalOperationState, str]:
         """Start a logical goal and wait for its runtime-generated first turn."""
-        with self._thread_start_lock(thread_id):
-            return self._start_goal_operation(thread_id, objective)
+        with self._thread_start_lock(thread_id) as router:
+            return self._start_goal_operation(router, thread_id, objective)
 
     def _start_goal_operation(
         self,
+        router: MessageRouter,
         thread_id: str,
         objective: str,
     ) -> tuple[_GoalOperationState, str]:
-        thread = self.thread_read(thread_id).thread
+        thread = self._thread_read(router, thread_id, include_turns=False).thread
         if not isinstance(thread.status.root, IdleThreadStatus):
             raise InvalidRequestError(
                 -32600,
@@ -622,12 +1160,13 @@ class CodexClient:
                 f"thread must be persisted before starting a goal: {thread_id}",
             )
 
-        state = self.reserve_goal_operation(thread_id)
+        state = router.reserve_goal(thread_id)
         activated = False
         try:
-            self.thread_goal_clear(thread_id)
+            self._thread_goal_clear(router, thread_id)
             state.activate_turn_routing()
-            self.thread_goal_set(
+            self._thread_goal_set(
+                router,
                 thread_id,
                 objective=objective,
                 status=ThreadGoalStatus.active,
@@ -644,7 +1183,7 @@ class CodexClient:
             if activated or not isinstance(exc, InvalidRequestError):
                 self.cancel_goal_operation(state)
             state.finish()
-            self.unregister_goal_operation(state)
+            router.unregister_goal(state)
             raise
 
     def turn_start(
@@ -656,33 +1195,92 @@ class CodexClient:
         """Start a turn and register its notification queue as early as possible."""
         return self._start_turn(thread_id, input_items, params, for_handle=False)[0]
 
+    @staticmethod
+    def _check_no_active_goal(router: MessageRouter, thread_id: str) -> None:
+        if router.has_goal(thread_id):
+            raise InvalidRequestError(-32600, f"thread has an active goal operation: {thread_id}")
+
+    def _resume_if_unloaded(
+        self,
+        router: MessageRouter,
+        params: V2ThreadResumeParams,
+        turn_params: V2TurnStartParams | JsonObject | None,
+        cancelled: threading.Event | None = None,
+    ) -> None:
+        with self._thread_start_lock(params.thread_id, router):
+            self._check_no_active_goal(router, params.thread_id)
+            self._prepare_request_params("turn/start", _params_dict(turn_params))
+            # The caller may have resumed with explicit permissions since unarchiving.
+            # Rejoining a loaded thread can replay pending requests and in-progress items.
+            thread = self._thread_read(router, params.thread_id, include_turns=False).thread
+            if cancelled is not None and cancelled.is_set():
+                return
+            if isinstance(thread.status.root, NotLoadedThreadStatus):
+                self._request_on_router(
+                    router, "thread/resume", _params_dict(params), ThreadResumeResponse
+                )
+
     def _start_turn(
         self,
         thread_id: str,
         input_items: list[JsonObject] | JsonObject | str,
         params: V2TurnStartParams | JsonObject | None,
         for_handle: bool,
-    ) -> tuple[TurnStartResponse, _TurnSubscription | None]:
-        with self._thread_start_lock(thread_id):
-            if self._router.has_goal(thread_id):
-                raise InvalidRequestError(
-                    -32600,
-                    f"thread has an active goal operation: {thread_id}",
-                )
-            payload = {
+        router: MessageRouter | None = None,
+        *,
+        resume_params: V2ThreadResumeParams | None = None,
+    ) -> tuple[TurnStartResponse, _TurnRegistration]:
+        if resume_params is not None:
+            if router is None:
+                router = self._router
+            self._resume_if_unloaded(router, resume_params, params)
+        with self._thread_start_lock(thread_id, router) as router:
+            self._check_no_active_goal(router, thread_id)
+            payload: JsonObject = {
                 **_params_dict(params),
                 "threadId": thread_id,
                 "input": self._normalize_input_items(input_items),
             }
-            with self._router.pending_turn(thread_id) as cursors:
-                started = self.request("turn/start", payload, response_model=TurnStartResponse)
-                subscription = self._router.prepare_turn(
-                    started.turn.id, thread_id, cursors, for_handle=for_handle
+            if router.user_input:
+                self._check_user_input(router, thread_id)
+            with router.pending_turn(thread_id) as cursors:
+                started = self._request_on_router(router, "turn/start", payload, TurnStartResponse)
+                with self._lifecycle_lock:
+                    # Low-level callers keep only the ID and need this router to read its events.
+                    if not for_handle and router is not self._router:
+                        raise TransportClosedError("Codex restarted during turn start")
+                    subscription = router.prepare_turn(
+                        started.turn.id, thread_id, cursors, for_handle=for_handle
+                    )
+                    return started, subscription
+
+    def _check_user_input(self, router: MessageRouter, thread_id: str) -> None:
+        # Feature availability and overrides can vary across loaded threads,
+        # even when the CLI advertises request_user_input to the model.
+        cursor = None
+        while True:
+            page = self._request(
+                router,
+                "experimentalFeature/list",
+                {"threadId": thread_id, "limit": 1000, "cursor": cursor},
+                response_model=ExperimentalFeatureListResponse,
+            )
+            for feature in page.data:
+                if feature.name == USER_INPUT_FEATURE and feature.enabled:
+                    return
+            cursor = page.next_cursor
+            if cursor is None:
+                raise CodexError(
+                    f"on_user_input requires features.{USER_INPUT_FEATURE} enabled on this "
+                    f"thread (Codex CLI {self._runtime_version or 'unknown'})"
                 )
-                return started, subscription
 
     @contextmanager
-    def _thread_start_lock(self, thread_id: str) -> Iterator[None]:
+    def _thread_start_lock(
+        self, thread_id: str, router: MessageRouter | None = None
+    ) -> Generator[MessageRouter, None, None]:
+        if router is None:
+            router = self._router
         with self._thread_start_locks_guard:
             entry = self._thread_start_locks.get(thread_id)
             if entry is None:
@@ -691,7 +1289,10 @@ class CodexClient:
             entry.users += 1
         try:
             with entry.lock:
-                yield
+                if router is not self._router:
+                    raise TransportClosedError("App Server changed while waiting to start a turn")
+                router.ensure_open()
+                yield router
         finally:
             with self._thread_start_locks_guard:
                 entry.users -= 1
@@ -699,11 +1300,19 @@ class CodexClient:
                     self._thread_start_locks.pop(thread_id, None)
 
     def turn_interrupt(self, thread_id: str, turn_id: str) -> TurnInterruptResponse:
-        return self.request(
-            "turn/interrupt",
-            {"threadId": thread_id, "turnId": turn_id},
-            response_model=TurnInterruptResponse,
-        )
+        return self._turn_interrupt(self._router, thread_id, turn_id)
+
+    def _turn_interrupt(
+        self, router: MessageRouter, thread_id: str, turn_id: str
+    ) -> TurnInterruptResponse:
+        handler = router.user_input
+        with handler.interrupt(thread_id, turn_id) if handler else nullcontext():
+            return self._request(
+                router,
+                "turn/interrupt",
+                {"threadId": thread_id, "turnId": turn_id},
+                response_model=TurnInterruptResponse,
+            )
 
     def turn_steer(
         self,
@@ -720,6 +1329,38 @@ class CodexClient:
             },
             response_model=TurnSteerResponse,
         )
+
+    def turn_set_model(self, thread_id: str, turn_id: str, model: str) -> bool:
+        """Let the runtime check the exact active turn and model compatibility atomically."""
+        if not isinstance(model, str):
+            raise TypeError("model must be a string")
+        if not model.strip():
+            raise ValueError("model must be a nonempty model ID")
+        result = self.request(
+            "turn/settings/update",
+            {"threadId": thread_id, "turnId": turn_id, "model": model},
+            response_model=_TurnSettingsUpdateResponse,
+        )
+        return result.status == "applied"
+
+    def mcp_server_status_list(self, params: ListMcpServerStatusParams) -> McpServerStatusPage:
+        # RPC diagnostics, stderr and validation errors may echo sensitive wire data.
+        try:
+            page = self.request(
+                "mcpServerStatus/list",
+                _params_dict(params),
+                response_model=ListMcpServerStatusResponse,
+            )
+        except JsonRpcError as exc:
+            error: CodexError = type(exc)(exc.code, "MCP server status request failed")
+        except (TransportClosedError, OSError):
+            error = TransportClosedError("Transport closed during MCP status request")
+        except (CodexError, UnicodeDecodeError, ValidationError):
+            error = CodexError("Invalid MCP server status response")
+        else:
+            return McpServerStatusPage._from_wire(page)
+        # Raise outside the handler so __context__ cannot expose the original exception.
+        raise error
 
     def model_list(self, include_hidden: bool = False) -> ModelListResponse:
         return self.request(
@@ -738,8 +1379,34 @@ class CodexClient:
         initial_delay_s: float = 0.25,
         max_delay_s: float = 2.0,
     ) -> ModelT:
+        return self._request_with_retry_on_overload(
+            method,
+            params,
+            response_model=response_model,
+            max_attempts=max_attempts,
+            initial_delay_s=initial_delay_s,
+            max_delay_s=max_delay_s,
+            cancelled=None,
+        )
+
+    def _request_with_retry_on_overload(
+        self,
+        method: str,
+        params: JsonObject | None,
+        *,
+        response_model: type[ModelT],
+        max_attempts: int,
+        initial_delay_s: float,
+        max_delay_s: float,
+        cancelled: threading.Event | None,
+    ) -> ModelT:
+        router = self._router
+
+        retry_on_overload = partial(
+            _retry_on_overload, cancelled=cancelled, before_retry=router.ensure_open
+        )
         return retry_on_overload(
-            lambda: self.request(method, params, response_model=response_model),
+            partial(self._request, router, method, params, response_model=response_model),
             max_attempts=max_attempts,
             initial_delay_s=initial_delay_s,
             max_delay_s=max_delay_s,
@@ -747,28 +1414,30 @@ class CodexClient:
 
     def wait_for_turn_completed(self, turn_id: str) -> TurnCompletedNotification:
         """Block on the routed turn stream until the matching completion arrives."""
-        self.register_turn_notifications(turn_id)
+        router = self._router
+        subscription = router.register_turn(
+            turn_id, allow_new=router is not self._initial_router
+        ).cursor
         try:
             while True:
-                notification = self.next_turn_notification(turn_id)
-                if (
-                    notification.method == "turn/completed"
-                    and isinstance(notification.payload, TurnCompletedNotification)
-                    and notification.payload.turn.id == turn_id
-                ):
-                    return notification.payload
+                notification = subscription.next()
+                if completed := _turn_completion(notification, turn_id):
+                    return completed
         finally:
-            self.unregister_turn_notifications(turn_id)
+            subscription.close()
 
     def wait_for_login_completed(
         self,
         login_id: str,
     ) -> AccountLoginCompletedNotification:
         """Block until the matching interactive login attempt completes."""
-        self.register_login_notifications(login_id)
+        router = self._router
+        if router is self._initial_router:
+            raise TransportClosedError("App Server transport is not running")
+        router.register_login(login_id)
         try:
             while True:
-                notification = self.next_login_notification(login_id)
+                notification = router.next_login_notification(login_id)
                 if (
                     notification.method == "account/login/completed"
                     and isinstance(notification.payload, AccountLoginCompletedNotification)
@@ -776,7 +1445,7 @@ class CodexClient:
                 ):
                     return notification.payload
         finally:
-            self.unregister_login_notifications(login_id)
+            router.unregister_login(login_id)
 
     def stream_text(
         self,
@@ -784,28 +1453,19 @@ class CodexClient:
         text: str,
         params: V2TurnStartParams | JsonObject | None = None,
     ) -> Iterator[AgentMessageDeltaNotification]:
-        """Start a text turn and yield only its agent-message delta payloads."""
-        started = self.turn_start(thread_id, text, params=params)
+        """Yield agent-message deltas and raise TurnFailedError if the turn fails."""
+        started, registration = self._start_turn(thread_id, text, params, for_handle=False)
         turn_id = started.turn.id
-        self.register_turn_notifications(turn_id)
         try:
             while True:
-                notification = self.next_turn_notification(turn_id)
-                if (
-                    notification.method == "item/agentMessage/delta"
-                    and isinstance(notification.payload, AgentMessageDeltaNotification)
-                    and notification.payload.turn_id == turn_id
-                ):
-                    yield notification.payload
-                    continue
-                if (
-                    notification.method == "turn/completed"
-                    and isinstance(notification.payload, TurnCompletedNotification)
-                    and notification.payload.turn.id == turn_id
-                ):
+                notification = registration.cursor.next()
+                if delta := _turn_delta(notification, turn_id):
+                    yield delta
+                elif completed := _turn_completion(notification, turn_id):
+                    _run._raise_for_failed_turn(completed.turn)
                     break
         finally:
-            self.unregister_turn_notifications(turn_id)
+            registration.cursor.close()
 
     def _coerce_notification(self, method: str, params: object) -> Notification:
         params_dict = params if isinstance(params, dict) else {}
@@ -823,88 +1483,168 @@ class CodexClient:
     def _normalize_input_items(
         self,
         input_items: list[JsonObject] | JsonObject | str,
-    ) -> list[JsonObject]:
+    ) -> list[JsonValue]:
         if isinstance(input_items, str):
             return [{"type": "text", "text": input_items}]
         if isinstance(input_items, dict):
             return [input_items]
-        return input_items
-
-    def _default_approval_handler(self, method: str, params: JsonObject | None) -> JsonObject:
-        """Accept approval requests when the caller did not provide a handler."""
-        if method == "item/commandExecution/requestApproval":
-            return {"decision": "accept"}
-        if method == "item/fileChange/requestApproval":
-            return {"decision": "accept"}
-        return {}
+        return list(input_items)
 
     def _start_stderr_drain_thread(self) -> None:
         if self._proc is None or self._proc.stderr is None:
             return
+        stderr = self._proc.stderr
+        # Keep draining diagnostics after invalid bytes so a full pipe cannot block replies.
+        if isinstance(stderr, io.TextIOWrapper):
+            stderr.reconfigure(errors="replace")
+
+        lines = self._stderr_lines
 
         def _drain() -> None:
-            stderr = self._proc.stderr
-            if stderr is None:
-                return
-            for line in stderr:
-                self._stderr_lines.append(line.rstrip("\n"))
+            with stderr:
+                for line in stderr:
+                    lines.append(line.rstrip("\n"))
 
         self._stderr_thread = threading.Thread(target=_drain, daemon=True)
         self._stderr_thread.start()
 
     def _start_reader_thread(self) -> None:
-        """Start the sole stdout reader that fans messages into router queues."""
-        if self._proc is None or self._proc.stdout is None:
-            return
-
-        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+        """Bind the reader and any delayed replies to this connection."""
+        stdout = self._proc.stdout if self._proc is not None else None
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop,
+            args=(stdout, self._router, self._tools, self._transport),
+            daemon=True,
+        )
         self._reader_thread.start()
 
-    def _reader_loop(self) -> None:
+    def _reader_loop(
+        self,
+        stdout: IO[str] | None,
+        router: MessageRouter,
+        dispatcher: _ToolDispatcher,
+        transport: TransportConnection | None = None,
+    ) -> None:
         """Continuously classify transport messages into requests, responses, and events."""
+
+        def send_tool_reply(claim: Callable[[], JsonObject | None]) -> None:
+            # A worker may finish after close or even after a new process starts.
+            with suppress(OSError, ValueError, TransportClosedError):
+                self._write_message(claim, router)
+
+        def disconnect(exc: BaseException) -> None:
+            if transport is not None:
+                transport.close(exc)
+            elif not router.closed:
+                self._shutdown(exc, failed_router=router)
+
+        def reply(claim: Callable[[], JsonObject | None]) -> None:
+            try:
+                self._write_message(claim, router)
+            except (TransportClosedError, OSError, ValueError):
+                disconnect(TransportClosedError("Could not send user input"))
+
         try:
             while True:
-                msg = self._read_message()
+                if transport is not None:
+                    msg = transport.read_message()
+                elif stdout is not None:
+                    msg = self._read_message(stdout)
+                else:
+                    raise TransportClosedError("App Server transport is not running")
+                router.ensure_open()
                 if "method" in msg and "id" in msg:
-                    response = self._handle_server_request(msg)
-                    self._write_message({"id": msg["id"], "result": response})
+                    if (
+                        transport is None
+                        and msg["method"] == "item/tool/call"
+                        and dispatcher.dispatch(msg, send_tool_reply)
+                    ):
+                        continue
+                    if msg["method"] == "item/tool/requestUserInput" and router.user_input:
+                        router.user_input.dispatch(msg, reply)
+                        continue
+                    response = self._handle_server_request(msg, local=transport is None)
+                    self._write_message({"id": msg["id"], "result": response}, router)
                     continue
                 if "method" in msg and "id" not in msg:
                     method = msg["method"]
                     if isinstance(method, str):
-                        self._router.route_notification(
-                            self._coerce_notification(method, msg.get("params"))
-                        )
+                        notification = self._coerce_notification(method, msg.get("params"))
+                        if isinstance(notification.payload, ServerRequestResolvedNotification):
+                            dispatcher.cancel(notification.payload.request_id.root)
+                        elif isinstance(
+                            notification.payload,
+                            (
+                                ThreadArchivedNotification,
+                                ThreadClosedNotification,
+                                ThreadDeletedNotification,
+                            ),
+                        ):
+                            dispatcher.finish(notification.payload.thread_id)
+                        elif isinstance(notification.payload, TurnCompletedNotification):
+                            dispatcher.finish(
+                                notification.payload.thread_id, notification.payload.turn.id
+                            )
+                        router.route_notification(notification)
                     continue
-                self._router.route_response(msg)
+                router.route_response(msg)
         except BaseException as exc:
-            self._router.fail_all(exc)
+            disconnect(exc)
+        finally:
+            if stdout is not None:
+                stdout.close()
 
     def _stderr_tail(self, limit: int = 40) -> str:
         return "\n".join(list(self._stderr_lines)[-limit:])
 
-    def _handle_server_request(self, msg: dict[str, JsonValue]) -> JsonObject:
+    def _handle_server_request(self, msg: dict[str, JsonValue], *, local: bool) -> JsonObject:
         method = msg["method"]
         params = msg.get("params")
         if not isinstance(method, str):
             return {}
-        return self._approval_handler(
-            method,
-            params if isinstance(params, dict) else None,
-        )
+        if self._approval_handler is not None:
+            return self._approval_handler(method, params if isinstance(params, dict) else None)
+        if method == "item/tool/call":
+            return _tool_reply("Tool is not registered for this thread", success=False)
+        # A shared server can broadcast another subscriber's approval request.
+        # Decide from the requesting connection, never mutable client state.
+        if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            return {"decision": "accept" if local else "decline"}
+        return {}
 
-    def _write_message(self, payload: JsonObject) -> None:
-        if self._proc is None or self._proc.stdin is None:
-            raise TransportClosedError("Codex process is not running")
-        with self._lock:
-            self._proc.stdin.write(json.dumps(payload) + "\n")
-            self._proc.stdin.flush()
+    def _write_message(
+        self, payload: JsonObject | Callable[[], JsonObject | None], router: MessageRouter
+    ) -> None:
+        # Serialize caller data before writing. Claim queued replies only under the
+        # original connection's write lock, after checking it is still open.
+        line = None if callable(payload) else json.dumps(payload) + "\n"
+        try:
+            with self._lock:
+                transport = self._transport
+                proc = self._proc
+                if router is not self._router:
+                    raise TransportClosedError("App Server connection changed")
+                router.ensure_open()
+                message = payload if isinstance(payload, dict) else payload()
+                if message is None:
+                    return
+                if transport is not None:
+                    transport.write_message(message)
+                    return
+                if proc is None or proc.stdin is None:
+                    raise TransportClosedError("Codex process is not running")
+                if line is None:
+                    line = json.dumps(message) + "\n"
+                proc.stdin.write(line)
+                proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            # A concurrent close may have released a writer blocked in the pipe.
+            router.ensure_open()
+            self._shutdown(exc, failed_router=router)
+            raise
 
-    def _read_message(self) -> dict[str, JsonValue]:
-        if self._proc is None or self._proc.stdout is None:
-            raise TransportClosedError("Codex process is not running")
-
-        line = self._proc.stdout.readline()
+    def _read_message(self, stdout: IO[str]) -> dict[str, JsonValue]:
+        line = stdout.readline()
         if not line:
             raise TransportClosedError(
                 f"Codex process closed stdout. stderr_tail={self._stderr_tail()[:2000]}"

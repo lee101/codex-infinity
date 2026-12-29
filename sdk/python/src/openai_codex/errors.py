@@ -2,9 +2,20 @@ from __future__ import annotations
 
 from typing import Any
 
+from .generated.v2_all import TurnError
+
 
 class CodexError(Exception):
     """Base exception for SDK errors."""
+
+
+class TurnFailedError(CodexError, RuntimeError):
+    """A turn failed. Inspect error for the details the server provided."""
+
+    def __init__(self, message: str, error: TurnError | None = None) -> None:
+        super().__init__(message)
+        # Other handles can still be reading the same completion notification.
+        self.error = error.model_copy(deep=True) if error is not None else None
 
 
 class JsonRpcError(CodexError):
@@ -15,6 +26,10 @@ class JsonRpcError(CodexError):
         self.code = code
         self.message = message
         self.data = data
+
+    def __reduce__(self) -> tuple[type[JsonRpcError], tuple[int, str, Any], dict[str, Any]]:
+        # Exception.args holds only the formatted message. Pickle needs the original arguments.
+        return type(self), (self.code, self.message, self.data), self.__dict__
 
 
 class TransportClosedError(CodexError):
@@ -98,12 +113,14 @@ def map_jsonrpc_error(code: int, message: str, data: Any = None) -> JsonRpcError
         return InternalRpcError(code, message, data)
 
     if -32099 <= code <= -32000:
-        if _is_server_overloaded(data):
-            if _contains_retry_limit_text(message):
-                return RetryLimitExceededError(code, message, data)
-            return ServerBusyError(code, message, data)
         if _contains_retry_limit_text(message):
             return RetryLimitExceededError(code, message, data)
+        # The app-server rejects requests before enqueueing them. Other RPCs share this code.
+        queue_full = (
+            code == -32001 and message == "Server overloaded; retry later." and data is None
+        )
+        if queue_full or _is_server_overloaded(data):
+            return ServerBusyError(code, message, data)
         return CodexRpcError(code, message, data)
 
     return JsonRpcError(code, message, data)

@@ -118,6 +118,8 @@ pub enum Feature {
     DaybreakProgramPropagation,
     /// Restrict CLI resume of attributed local threads to their creator.
     CliResumeAccountCheck,
+    /// Require a backend acknowledgment before deleting an eligible local thread.
+    BackendFirstThreadDelete,
     /// Fetch Statsig decisions for this harness.
     StatsigGates,
     /// Removed no-op; use `tui.fullscreen_transcript` instead.
@@ -241,6 +243,8 @@ pub enum Feature {
     ShellSnapshotV2,
     /// Allow turns to start while selected executors are still starting.
     DeferredExecutor,
+    /// Report live environment readiness when tools use it, keeping the prompt stable.
+    TruthfulEnvironmentStatus,
     /// Describe each selected environment's filesystem and permissions separately.
     PerEnvironmentContext,
     /// Removed compatibility flag. Environment context deferral is controlled by the model catalog.
@@ -336,6 +340,8 @@ pub enum Feature {
     McpToolListChanged,
     /// Preserve content blocks alongside structured JSON in direct MCP tool outputs.
     McpDirectCallMixedOutput,
+    /// Save MCP arguments over 256 KiB as null in paginated thread history.
+    TruncateMcpArguments,
     /// Discover and share eligible local stdio connections across chats.
     McpConnectionSharing,
     /// Use the app server's fixed launch directories for shared REPL servers.
@@ -348,6 +354,8 @@ pub enum Feature {
     CodexAppsMcp20260728,
     /// Let host-owned Apps catalog reads overlap the initial tool inventory.
     AppsEarlyResourceDiscovery,
+    /// Route hosted resource links through the app account that returned them.
+    AppsResourceLinks,
     /// Let RMCP coordinate OAuth refresh through the configured credential store.
     McpOAuthRefreshCoordination,
     /// Enable enterprise refresh-token authorization for configured MCP resources.
@@ -472,6 +480,8 @@ pub enum Feature {
     OmitAppServerNotificationMedia,
     /// Allow this host's attachment store to prepare fresh tool audio before persistence.
     FileBackedToolAudio,
+    /// Trim older audio proactively before sending a request.
+    ProactiveAudioHistoryTrimming,
     /// Tell the model when a prompt image was resized and include its dimensions.
     ImageResizeNotice,
     /// Normalize prompt images with the reviewed image sanitizer.
@@ -1295,6 +1305,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::BackendFirstThreadDelete,
+        audience: Audience::General,
+        key: "backend_first_thread_delete",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::StatsigGates,
         audience: Audience::General,
         key: "statsig_gates",
@@ -1462,6 +1479,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::DeferredExecutor,
         audience: Audience::General,
         key: "deferred_executor",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::TruthfulEnvironmentStatus,
+        audience: Audience::General,
+        key: "truthful_environment_status",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -2160,6 +2184,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::TruncateMcpArguments,
+        audience: Audience::General,
+        key: "truncate_mcp_arguments",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
         id: Feature::McpConnectionSharing,
         audience: Audience::General,
         key: "mcp_connection_sharing",
@@ -2198,6 +2229,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::CodexAppsMcp20260728,
         audience: Audience::General,
         key: "codex_apps_mcp_2026_07_28",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::AppsResourceLinks,
+        audience: Audience::General,
+        key: "apps_resource_links",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -2550,6 +2588,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "file_backed_tool_audio",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ProactiveAudioHistoryTrimming,
+        audience: Audience::General,
+        key: "proactive_audio_history_trimming",
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::ImageResizeNotice,

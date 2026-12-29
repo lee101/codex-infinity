@@ -135,7 +135,7 @@ impl App {
                 }
             }
             AppEvent::StatuslineRead(event) => {
-                self.thread_views.current_mut().chat_widget.handle_statusline_read(event, app_server, &self.statusline_metrics, &self.config).await;
+                self.thread_views.current_mut().chat_widget.handle_statusline_read(event, app_server, &self.statusline_metrics).await;
             }
             AppEvent::OlderThreadHistoryLoaded { key, cursor, result } => {
                 if key.backend_id != app_server.backend_id() {
@@ -152,10 +152,10 @@ impl App {
                 }
             }
             AppEvent::OpenWarnings => self.open_warnings(),
-            AppEvent::ExportTranscript { destination } => {
-                if let Err(error) = self.export_transcript(tui, app_server, destination).await {
+            AppEvent::ExportTranscript { destination, loaded_only } => {
+                if let Err(error) = self.export_transcript(tui, app_server, destination, loaded_only).await {
                     self.chat_widget
-                        .add_error_message(format!("Export failed: {error}"));
+                        .add_command_feedback(Err(format!("Export failed: {error}")));
                 }
                 if self.chat_widget.no_modal_or_popup_active() {
                     self.chat_widget
@@ -164,12 +164,7 @@ impl App {
                 }
             }
             AppEvent::ClearUi { name } => {
-                if self.reject_pending_permission_root_switch() {
-                    return Ok(AppRunControl::Continue);
-                }
-                self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
-                self.reset_app_ui_state_after_clear();
-
+                // Fresh session attachment clears the terminal after preserving the source view.
                 crate::boxed_future!(self.start_fresh_session(
                     tui,
                     app_server,
@@ -433,12 +428,15 @@ impl App {
                             };
                             let draft = cloud.then(|| self.chat_widget.composer_draft_snapshot());
                             self.retain_thread_subscriptions();
+                            // Keep input with the original even if its turn finishes during the fork.
                             match self
-                                .replace_chat_widget_with_app_server_thread(
+                                .replace_chat_widget_with_account(
                                     tui,
                                     forked,
                                     ThreadAttachPresentation::SessionLineage,
                                     /*initial_user_message*/ None,
+                                    /*account*/ None,
+                                    (!from_locked_thread).then_some(thread_id),
                                 )
                                 .await
                             {
@@ -1683,17 +1681,6 @@ impl App {
             }
             AppEvent::SwitchToDaybreakModel { thread_id, model } => {
                 Box::pin(self.switch_to_daybreak_model(app_server, thread_id, model)).await;
-            }
-            AppEvent::DisableUnavailableDaybreak { thread_id, model } => {
-                if self.chat_widget.current_model() == model
-                    && self.chat_widget.should_disable_daybreak(&model)
-                    && Box::pin(self.set_thread_daybreak(app_server, thread_id, /*enabled*/ false)).await
-                {
-                    self.chat_widget.add_info_message(
-                        format!("Daybreak has been turned off for new turns because it is not available for {model} with your current account and server. Prior cybersecurity context in this thread may cause a refusal. You can switch back to a model where you have Daybreak access and use /daybreak to re-enable it."),
-                        /*hint*/ None,
-                    );
-                }
             }
             AppEvent::SelectSessionModel { model, effort, service_tier } => {
                 self.request_follow_transcript();

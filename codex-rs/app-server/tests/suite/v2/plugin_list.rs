@@ -73,6 +73,17 @@ type RemoteInstalledPluginFixtures = BTreeMap<String, BTreeMap<String, Vec<serde
 static REMOTE_INSTALLED_PLUGIN_FIXTURES: OnceLock<Mutex<RemoteInstalledPluginFixtures>> =
     OnceLock::new();
 
+fn assert_installed_path(plugin: &PluginSummary, home: &TempDir) -> Result<()> {
+    let store = codex_core_plugins::store::PluginStore::new(home.path().to_owned());
+    let base = store.plugin_base_root(&codex_plugin::PluginId::parse(&plugin.id)?);
+    let path = plugin.installed_path.as_ref().expect("installed path");
+    let parent = path.as_path().parent().expect("plugin directory");
+    assert_eq!(parent.canonicalize()?, base.as_path().canonicalize()?);
+    let version = path.as_path().file_name().and_then(|name| name.to_str());
+    assert_eq!(version, plugin.local_version.as_deref());
+    Ok(())
+}
+
 fn write_remote_plugins_disabled_config_with_base_url(
     codex_home: &std::path::Path,
     base_url: &str,
@@ -242,6 +253,10 @@ enabled = true
 
     assert_eq!(response.marketplaces.len(), 1);
     assert_eq!(response.marketplaces[0].name, "openai-api-curated");
+    let plugins = &response.marketplaces[0].plugins;
+    assert_eq!(plugins[0].local_version.as_deref(), Some("local"));
+    assert_installed_path(&plugins[0], &codex_home)?;
+    assert_eq!(plugins[1].installed_path, None);
     assert_eq!(
         response.marketplaces[0]
             .plugins
@@ -359,6 +374,8 @@ enabled = true
         .iter()
         .find(|marketplace| marketplace.name == "openai-curated-remote")
         .expect("expected openai-curated-remote marketplace entry");
+    assert_installed_path(&remote_marketplace.plugins[0], &codex_home)?;
+    assert_eq!(remote_marketplace.plugins[1].installed_path, None);
     assert_eq!(
         remote_marketplace
             .plugins
@@ -639,6 +656,7 @@ async fn plugin_list_keeps_valid_marketplaces_when_another_marketplace_fails_to_
                 remote_plugin_id: None,
                 version: None,
                 local_version: None,
+                installed_path: None,
                 name: "valid-plugin".to_string(),
                 share_context: None,
                 source: PluginSource::Local {
@@ -760,6 +778,7 @@ async fn plugin_list_uses_alternate_discoverable_manifest_and_keeps_undiscoverab
                     remote_plugin_id: None,
                     version: None,
                     local_version: None,
+                    installed_path: None,
                     name: "valid-plugin".to_string(),
                     share_context: None,
                     source: PluginSource::Local {
@@ -803,6 +822,7 @@ async fn plugin_list_uses_alternate_discoverable_manifest_and_keeps_undiscoverab
                     remote_plugin_id: None,
                     version: None,
                     local_version: None,
+                    installed_path: None,
                     name: "missing-plugin".to_string(),
                     share_context: None,
                     source: PluginSource::Local {
@@ -1201,13 +1221,26 @@ async fn plugin_list_refreshes_plugins_from_each_cwd(
             1
         })
         .collect::<Vec<_>>();
+    if !force_refetch {
+        timeout(
+            DEFAULT_TIMEOUT,
+            server.read_stream_until_notification_message("skills/changed"),
+        )
+        .await??;
+    }
     for (name, version) in &expected_sources {
+        let market = response
+            .marketplaces
+            .iter()
+            .find(|m| m.name == *name)
+            .expect("expected a marketplace for each selected source");
+        let installed = if force_refetch { *version } else { "1.0.0" };
+        assert_eq!(market.plugins[0].local_version.as_deref(), Some(installed));
+        assert_installed_path(&market.plugins[0], &codex_home)?;
+
         let manifest = codex_home.path().join(format!(
             "plugins/cache/{name}/sample/{version}/.codex-plugin/plugin.json"
         ));
-        if !force_refetch {
-            wait_for_path_exists(&manifest).await?;
-        }
         let value: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
         assert_eq!(value["version"], *version);
     }
@@ -1224,14 +1257,15 @@ async fn plugin_list_refreshes_plugins_from_each_cwd(
         .iter()
         .filter(|marketplace| ["first", "second"].contains(&marketplace.name.as_str()))
         .flat_map(|marketplace| &marketplace.plugins)
-        .map(|plugin| (plugin.id.clone(), plugin.enabled))
         .collect::<Vec<_>>();
-    plugins.sort_unstable();
-    let expected_plugins = expected_sources
-        .iter()
-        .map(|(name, _)| (format!("sample@{name}"), true))
-        .collect::<Vec<_>>();
-    assert_eq!(plugins, expected_plugins);
+    plugins.sort_unstable_by_key(|plugin| &plugin.id);
+    assert_eq!(plugins.len(), expected_sources.len());
+    for (plugin, (name, version)) in plugins.into_iter().zip(expected_sources) {
+        assert_eq!(plugin.id, format!("sample@{name}"));
+        assert!(plugin.enabled);
+        assert_eq!(plugin.local_version.as_deref(), Some(version));
+        assert_installed_path(plugin, &codex_home)?;
+    }
     Ok(())
 }
 

@@ -12,6 +12,10 @@ run a turn::
         print(result.final_response)
 """
 
+from ._agents import AgentDefinition
+from ._output import OutputParseError, ParsedTurnResult
+from ._tool_lock import ToolLock
+from ._transport import AppServerTransport
 from ._version import __version__
 from .api import (
     ApprovalMode,
@@ -32,8 +36,11 @@ from .api import (
     RunInput,
     Sandbox,
     SkillInput,
+    SubagentEvent,
+    SubagentMessage,
     TextInput,
     Thread,
+    ThreadTags,
     TurnHandle,
     TurnResult,
 )
@@ -50,6 +57,7 @@ from .errors import (
     RetryLimitExceededError,
     ServerBusyError,
     TransportClosedError,
+    TurnFailedError,
     is_retryable_error,
 )
 from .retry import retry_on_overload
@@ -57,6 +65,9 @@ from .retry import retry_on_overload
 __all__ = [
     "__version__",
     "CodexConfig",
+    "AgentDefinition",
+    "AppServerTransport",
+    "ToolLock",
     "Codex",
     "AsyncCodex",
     "ApprovalMode",
@@ -65,11 +76,15 @@ __all__ = [
     "DeviceCodeLoginHandle",
     "AsyncChatgptLoginHandle",
     "AsyncDeviceCodeLoginHandle",
+    "ThreadTags",
     "Thread",
     "AsyncThread",
     "TurnHandle",
     "AsyncTurnHandle",
+    "ParsedTurnResult",
     "TurnResult",
+    "SubagentEvent",
+    "SubagentMessage",
     "Input",
     "InputItem",
     "RunInput",
@@ -81,6 +96,8 @@ __all__ = [
     "MentionInput",
     "retry_on_overload",
     "CodexError",
+    "OutputParseError",
+    "TurnFailedError",
     "TransportClosedError",
     "JsonRpcError",
     "CodexRpcError",

@@ -136,6 +136,8 @@ define_keymap_actions! {
         move_divider_right [Workspace] => "Move the divider right when the side pane has focus.",
         toggle_pane_zoom [Workspace] => "Zoom or restore the focused pane.",
         open_agents => "Open and focus Command Center. A matching Agents binding takes priority there.",
+        back => "Return to the previous main view.",
+        forward => "Revisit the next main view after going back.",
         open_transcript => "Open the transcript overlay.",
         find_transcript => "Find text in the full transcript.",
         // Keep the new warnings action out of shared-config writes until older strict readers
@@ -218,6 +220,7 @@ define_keymap_actions! {
         jump_bottom => "Jump to the last buffer line.",
         delete_char => "Delete the character under the cursor.",
         replace_char => "Replace the character under the cursor.",
+        toggle_case => "Toggle the case of the character under the cursor and move right.",
         repeat_last_change => "Repeat the last complete edit.",
         substitute_char => "Delete the character under the cursor and enter insert mode.",
         delete_to_line_end => "Delete from cursor to end of line.",
@@ -296,6 +299,7 @@ define_keymap_actions! {
         page_down => "Move list selection down by one page.",
         jump_top => "Jump to the first list item.",
         jump_bottom => "Jump to the last list item.",
+        reveal_in_file_manager [Workspace] => "Show the sidebar folder in the system file manager.",
         accept => "Accept the current list selection.",
         cancel => "Cancel and close selection views.",
     }

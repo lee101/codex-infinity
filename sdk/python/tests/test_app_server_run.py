@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 from app_server_harness import (
@@ -9,6 +10,7 @@ from app_server_harness import (
     ev_completed,
     ev_completed_with_usage,
     ev_failed,
+    ev_function_call,
     ev_response_created,
     sse,
 )
@@ -16,9 +18,19 @@ from app_server_helpers import (
     agent_message_texts_from_items,
     assistant_message_with_phase,
 )
+from pydantic import BaseModel
 
-from openai_codex import AsyncCodex, Codex
-from openai_codex.generated.v2_all import MessagePhase
+from openai_codex import (
+    ApprovalMode,
+    AsyncCodex,
+    Codex,
+    OutputParseError,
+    Sandbox,
+    TurnFailedError,
+    is_retryable_error,
+)
+from openai_codex.generated.v2_all import ErrorNotification, MessagePhase, TurnCompletedNotification
+from openai_codex.types import JsonObject
 
 
 def test_sync_thread_run_uses_mock_responses(
@@ -50,6 +62,51 @@ def test_sync_thread_run_uses_mock_responses(
         "request_stream": True,
         "request_user_texts": ["hello"],
     }
+
+
+def test_repair_keeps_one_turn_and_one_tool_call(tmp_path, mcp_conformance_directory) -> None:
+    class Review(BaseModel):
+        issues: list[str]
+
+    raw = '```json\n{"issues":[]}\n```'
+    with AppServerHarness(tmp_path) as harness:
+        harness.responses.enqueue_sse(
+            sse(
+                [
+                    ev_response_created("tool"),
+                    ev_function_call("call", "echo", '{"text":"once"}', namespace="mcp__audit"),
+                    ev_completed("tool"),
+                ]
+            )
+        )
+        harness.responses.enqueue_assistant_message(raw, response_id="answer")
+        config = harness.app_server_config()
+        config.experimental_api = False
+        server: JsonObject = {
+            "command": sys.executable,
+            "args": [str(mcp_conformance_directory / "server.py"), "--mode", "2025-06-18"],
+        }
+        with Codex(config=config) as codex:
+            thread = codex.thread_start(
+                approval_mode=ApprovalMode.deny_all,
+                sandbox=Sandbox.read_only,
+                config={"mcp_servers": {"audit": server}},
+            )
+            with pytest.raises(OutputParseError) as caught:
+                thread.run("Echo once and review the result.", output_type=Review)
+            result = caught.value.repair(Review, lambda text, _: text.splitlines()[1])
+            history = thread.read(include_turns=True).thread.turns
+
+        assert len(harness.responses.requests()) == 2
+    assert result.parsed == Review(issues=[])
+    assert result.final_response == raw
+    assert result.usage is caught.value.result.usage
+    assert [turn.id for turn in history] == [result.id]
+    assert agent_message_texts_from_items(history[0].items) == [raw]
+    items = [item.root for item in history[0].items]
+    assert [
+        (item.server, item.tool, item.status.value) for item in items if item.type == "mcpToolCall"
+    ] == [("audit", "echo", "completed")]
 
 
 def test_checkout_supports_new_options_and_history_selection(tmp_path) -> None:
@@ -333,6 +390,34 @@ def test_thread_run_raises_when_real_app_server_reports_failed_turn(tmp_path) ->
                 thread.run("trigger failure")
 
 
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [(401, "invalid_api_key"), (429, "usage_limit_reached"), (503, "unavailable")],
+)
+def test_provider_error_matches_stream_and_run(tmp_path, status, error_type) -> None:
+    """A failed turn must preserve the provider classification without retrying the turn."""
+    with AppServerHarness(tmp_path) as harness:
+        harness.responses.enqueue_error(status, error_type)
+        harness.responses.enqueue_error(status, error_type)
+        with Codex(config=harness.app_server_config()) as codex:
+            thread = codex.thread_start()
+            events = list(thread.turn("stream").stream())
+            with pytest.raises(TurnFailedError) as caught:
+                thread.run("run")
+
+        assert len(harness.responses.requests()) == 2
+
+    (failure,) = [e.payload for e in events if isinstance(e.payload, ErrorNotification)]
+    (completed,) = [e.payload for e in events if isinstance(e.payload, TurnCompletedNotification)]
+    assert not failure.will_retry
+    assert not is_retryable_error(caught.value)
+    # Older servers classify some HTTP failures as "other". Preserve what the server sent.
+    assert failure.error.codex_error_info is not None
+    assert completed.turn.error == failure.error
+    assert caught.value.error is not None
+    assert caught.value.error.codex_error_info == failure.error.codex_error_info
+
+
 def test_final_answer_phase_survives_real_app_server_mapping(tmp_path) -> None:
     """TurnResult should use the final-answer item emitted by app-server."""
     with AppServerHarness(tmp_path) as harness:
@@ -379,3 +464,46 @@ def test_final_answer_phase_survives_real_app_server_mapping(tmp_path) -> None:
             {"text": "Final answer", "phase": MessagePhase.final_answer.value},
         ],
     }
+
+
+def test_turn_diff_reflects_the_last_reported_patch(tmp_path) -> None:
+    """Exercise real turn/diff/updated notifications with a deterministic local model."""
+    with AppServerHarness(tmp_path) as harness:
+        patches = [
+            "*** Begin Patch\n*** Add File: note.txt\n+first\n*** End Patch",
+            "*** Begin Patch\n*** Update File: note.txt\n@@\n-first\n+second\n*** End Patch",
+        ]
+        for index, patch in enumerate(patches):
+            response_id = f"patch-{index}"
+            call = {
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "custom_tool_call",
+                    "name": "apply_patch",
+                    "call_id": f"call-{index}",
+                    "input": patch,
+                },
+            }
+            harness.responses.enqueue_sse(
+                sse([ev_response_created(response_id), call, ev_completed(response_id)])
+            )
+        harness.responses.enqueue_assistant_message("done", response_id="answer")
+        harness.responses.enqueue_assistant_message("no edits", response_id="next")
+
+        config = harness.app_server_config()
+        config.experimental_api = False
+        with Codex(config=config) as codex:
+            # Use a model with the native apply_patch tool. The local mock supplies
+            # only the fixed patches above in the disposable workspace.
+            thread = codex.thread_start(model="gpt-5.5", sandbox=Sandbox.full_access)
+            result = thread.run("Create and revise the note.")
+            unchanged = thread.run("Read the note.")
+
+    assert result.final_response == "done"
+    assert result.diff is not None
+    assert result.diff.count("diff --git ") == 1
+    assert "note.txt" in result.diff
+    assert result.diff.endswith("\n+second\n")
+    assert any(item.root.type == "fileChange" for item in result.items)
+    assert "+second" not in repr(result)
+    assert unchanged.diff is None

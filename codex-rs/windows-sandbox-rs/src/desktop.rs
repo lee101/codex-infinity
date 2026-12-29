@@ -17,13 +17,13 @@ use crate::winutil::resolve_sid;
 use crate::winutil::sid_bytes_from_string;
 use crate::winutil::string_from_sid_bytes;
 use crate::winutil::to_wide;
+use anyhow::Context;
 use anyhow::Result;
 use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::path::Path;
 use std::path::PathBuf;
 use std::ptr;
@@ -32,8 +32,10 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HLOCAL;
 use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::ACL;
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
 use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
@@ -61,8 +63,13 @@ use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_SWITCHDESKTOP;
 use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_WRITE_DAC;
 use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_WRITE_OWNER;
 use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_WRITEOBJECTS;
+use windows_sys::Win32::System::StationsAndDesktops::GetProcessWindowStation;
+use windows_sys::Win32::System::StationsAndDesktops::GetUserObjectInformationW;
 use windows_sys::Win32::System::StationsAndDesktops::HDESK;
 use windows_sys::Win32::System::StationsAndDesktops::OpenDesktopW;
+use windows_sys::Win32::System::StationsAndDesktops::UOI_NAME;
+
+mod ssh;
 
 const PRIVATE_DESKTOP_PREFIX: &str = "CodexSandboxDesktop-";
 
@@ -214,12 +221,7 @@ impl LaunchDesktop {
     }
 
     pub fn prepare(logs_base_dir: Option<&Path>) -> Result<Self> {
-        let private_desktop = PrivateDesktop::create(logs_base_dir)?;
-        let startup_name = to_wide(format!("Winsta0\\{}", private_desktop.name));
-        Ok(Self {
-            _private_desktop: private_desktop,
-            startup_name,
-        })
+        Self::from_private_desktop(PrivateDesktop::create(logs_base_dir)?)
     }
 
     /// Opens the caller-owned private desktop without creating one or falling back to Default.
@@ -246,18 +248,64 @@ impl LaunchDesktop {
         if handle.is_null() {
             anyhow::bail!("OpenDesktopW failed: {}", unsafe { GetLastError() });
         }
+        Self::from_private_desktop(PrivateDesktop {
+            handle,
+            name: name.to_owned(),
+        })
+    }
+
+    fn from_private_desktop(desktop: PrivateDesktop) -> Result<Self> {
+        // CreateDesktopW and OpenDesktopW use the process's window station. SSH sessions
+        // can use a service station where a child cannot attach to WinSta0.
+        let mut startup_name = current_window_station_name()?;
+        startup_name.push(b'\\' as u16);
+        startup_name.extend(desktop.name.encode_utf16());
+        startup_name.push(0);
         Ok(Self {
-            _private_desktop: PrivateDesktop {
-                handle,
-                name: name.to_owned(),
-            },
-            startup_name: to_wide(format!("Winsta0\\{name}")),
+            _private_desktop: desktop,
+            startup_name,
         })
     }
 
     pub fn startup_info_desktop(&self) -> *mut u16 {
         self.startup_name.as_ptr() as *mut u16
     }
+}
+
+fn current_window_station_name() -> Result<Vec<u16>> {
+    user_object_name(unsafe { GetProcessWindowStation() }).context("get window station name")
+}
+
+fn user_object_name(handle: HANDLE) -> Result<Vec<u16>> {
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // UOI_NAME reports the size in bytes, including the UTF-16 terminator.
+    let mut bytes = 0;
+    unsafe {
+        GetUserObjectInformationW(handle, UOI_NAME, ptr::null_mut(), 0, &mut bytes);
+    }
+    if bytes == 0 {
+        return Err(std::io::Error::last_os_error()).context("query user object name size");
+    }
+    let mut name = vec![0u16; (bytes as usize).div_ceil(size_of::<u16>())];
+    if unsafe {
+        GetUserObjectInformationW(
+            handle,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("read user object name");
+    }
+    anyhow::ensure!(
+        name.pop() == Some(0) && !name.is_empty(),
+        "invalid user object name"
+    );
+    Ok(name)
 }
 
 /// Reuses a private desktop only for the same sandbox account and effective permissions.
@@ -272,6 +320,7 @@ pub(crate) fn shared_private_desktop_for_user(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .map_err(|_| anyhow::anyhow!("shared private desktop cache was poisoned"))?;
+    ssh::ensure_ssh_runner_access()?;
     let key = (sandbox_sid.clone(), policy.clone());
     if let Some(desktop) = desktops.get(&key) {
         return Ok(desktop.name.clone());
@@ -386,24 +435,37 @@ impl PrivateDesktop {
             return Err(anyhow::anyhow!("CreateDesktopW failed: {err}"));
         }
 
-        unsafe {
-            if let Err(err) = grant_desktop_access(handle, logs_base_dir) {
-                let _ = CloseDesktop(handle);
-                return Err(err);
-            }
-        }
-
-        Ok(Self { handle, name })
+        let desktop = Self { handle, name };
+        let mut logon_sid = current_logon_sid()?;
+        // A newly created private desktop gets a fresh DACL.
+        unsafe { grant_window_access(handle, ptr::null_mut(), &mut logon_sid, DESKTOP_ALL_ACCESS) }
+            .inspect_err(|err| {
+                logging::debug_log(
+                    &format!("grant private desktop access: {err}"),
+                    logs_base_dir,
+                )
+            })?;
+        Ok(desktop)
     }
 }
 
-unsafe fn grant_desktop_access(handle: HDESK, logs_base_dir: Option<&Path>) -> Result<()> {
-    let token = get_current_token_for_restriction()?;
-    let mut logon_sid = get_logon_sid_bytes(token)?;
-    CloseHandle(token);
+fn current_logon_sid() -> Result<Vec<u8>> {
+    unsafe {
+        let token = get_current_token_for_restriction()?;
+        let sid = get_logon_sid_bytes(token);
+        CloseHandle(token);
+        sid
+    }
+}
 
+unsafe fn grant_window_access(
+    handle: HANDLE,
+    existing: *mut ACL,
+    logon_sid: &mut [u8],
+    access: u32,
+) -> Result<()> {
     let entries = [EXPLICIT_ACCESS_W {
-        grfAccessPermissions: DESKTOP_ALL_ACCESS,
+        grfAccessPermissions: access,
         grfAccessMode: GRANT_ACCESS,
         grfInheritance: 0,
         Trustee: TRUSTEE_W {
@@ -411,7 +473,7 @@ unsafe fn grant_desktop_access(handle: HDESK, logs_base_dir: Option<&Path>) -> R
             MultipleTrusteeOperation: 0,
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: logon_sid.as_mut_ptr() as *mut c_void as *mut u16,
+            ptstrName: logon_sid.as_mut_ptr().cast(),
         },
     }];
 
@@ -419,18 +481,13 @@ unsafe fn grant_desktop_access(handle: HDESK, logs_base_dir: Option<&Path>) -> R
     let set_entries_code = SetEntriesInAclW(
         entries.len() as u32,
         entries.as_ptr(),
-        ptr::null_mut(),
+        existing,
         &mut updated_dacl,
     );
-    if set_entries_code != ERROR_SUCCESS {
-        logging::debug_log(
-            &format!("SetEntriesInAclW failed for private desktop: {set_entries_code}"),
-            logs_base_dir,
-        );
-        return Err(anyhow::anyhow!(
-            "SetEntriesInAclW failed for private desktop: {set_entries_code}"
-        ));
-    }
+    anyhow::ensure!(
+        set_entries_code == ERROR_SUCCESS,
+        "SetEntriesInAclW failed: {set_entries_code}"
+    );
 
     let set_security_code = SetSecurityInfo(
         handle,
@@ -444,16 +501,10 @@ unsafe fn grant_desktop_access(handle: HDESK, logs_base_dir: Option<&Path>) -> R
     if !updated_dacl.is_null() {
         LocalFree(updated_dacl as HLOCAL);
     }
-    if set_security_code != ERROR_SUCCESS {
-        logging::debug_log(
-            &format!("SetSecurityInfo failed for private desktop: {set_security_code}"),
-            logs_base_dir,
-        );
-        return Err(anyhow::anyhow!(
-            "SetSecurityInfo failed for private desktop: {set_security_code}"
-        ));
-    }
-
+    anyhow::ensure!(
+        set_security_code == ERROR_SUCCESS,
+        "SetSecurityInfo failed: {set_security_code}"
+    );
     Ok(())
 }
 

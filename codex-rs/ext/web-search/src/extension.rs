@@ -9,13 +9,13 @@ use codex_api::SEARCH_MCP_CONNECTOR_ID;
 use codex_api::SEARCH_MCP_CONTEXT_KEY;
 use codex_api::SearchContextSize;
 use codex_api::SearchFilters;
-use codex_api::SearchMcpSettings;
 use codex_api::SearchSettings;
 use codex_api::search_mcp_resource_action;
 use codex_core::config::Config;
 use codex_extension_api::ConfigContributor;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionMetrics;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::McpToolContext;
 use codex_extension_api::McpToolSource;
@@ -164,6 +164,9 @@ impl ToolContributor for WebSearchExtension {
                 .any(|tool| tool == LITERATURE_SEARCH_QUERY)
         });
         vec![Arc::new(WebSearchTool {
+            metrics: step_store
+                .get::<Arc<dyn ExtensionMetrics>>()
+                .map(|metrics| Arc::clone(metrics.as_ref())),
             session_id: session_store.level_id().to_string(),
             http_client_factory: config.http_client_factory.clone(),
             provider: auth.model_provider(config.provider.clone()),
@@ -216,16 +219,23 @@ impl ToolLifecycleContributor for WebSearchExtension {
         let mode = step_store
             .get::<WebSearchMode>()
             .ok_or("Missing Search mode")?;
-        let settings = step_store
-            .get::<SearchMcpSettings>()
+        let config = step_store
+            .get::<Config>()
+            .filter(|config| config.use_search_mcp == Some(true))
             .ok_or("Missing Search settings")?;
-        search_mcp_context(*mode, &settings, incoming).map(Some)
+        let allowed_domains = config
+            .web_search_config
+            .as_ref()
+            .and_then(|search| search.filters.as_ref())
+            .and_then(|filters| filters.allowed_domains.as_deref());
+        search_mcp_context(*mode, config.ephemeral, allowed_domains, incoming).map(Some)
     }
 }
 
 fn search_mcp_context(
     mode: WebSearchMode,
-    settings: &SearchMcpSettings,
+    ephemeral: bool,
+    allowed_domains: Option<&[String]>,
     incoming: &Map<String, Value>,
 ) -> Result<Map<String, Value>, String> {
     let persistent = incoming
@@ -241,10 +251,7 @@ fn search_mcp_context(
             "is_web_access_restricted".into(),
             json!(mode == WebSearchMode::Cached),
         ),
-        (
-            "session_persistent".into(),
-            json!(!settings.ephemeral && persistent),
-        ),
+        ("session_persistent".into(), json!(!ephemeral && persistent)),
     ]);
     for key in [
         "session_ttl_seconds",
@@ -257,10 +264,7 @@ fn search_mcp_context(
     }
 
     // Prefer Core's configured domains. An explicit empty incoming list still denies all.
-    let configured = settings
-        .allowed_domains
-        .as_deref()
-        .filter(|domains| !domains.is_empty());
+    let configured = allowed_domains.filter(|domains| !domains.is_empty());
     let inherited = incoming
         .get("allowed_domains")
         .cloned()
@@ -312,23 +316,20 @@ mod tests {
     use crate::tool::WEB_NAMESPACE;
     use codex_api::ExternalWebAccess;
     use codex_api::ExternalWebAccessMode;
-    use codex_api::SearchMcpSettings;
     use codex_protocol::config_types::WebSearchMode;
 
     #[test]
     fn search_mcp_context_preserves_empty_allowlist_behavior() {
+        let mode = WebSearchMode::Cached;
+        let ephemeral = false;
         let saved = json!(["docs.example.org"]);
         for (configured, incoming, expected) in [
             (None, saved.clone(), saved.clone()),
             (Some(Vec::new()), saved.clone(), saved),
             (Some(vec!["example.org".into()]), json!([]), json!([])),
         ] {
-            let settings = SearchMcpSettings {
-                allowed_domains: configured,
-                ephemeral: false,
-            };
             let incoming = serde_json::Map::from_iter([("allowed_domains".into(), incoming)]);
-            let policy = search_mcp_context(WebSearchMode::Cached, &settings, &incoming)
+            let policy = search_mcp_context(mode, ephemeral, configured.as_deref(), &incoming)
                 .expect("valid Search metadata");
 
             assert_eq!(policy.get("allowed_domains"), Some(&expected));

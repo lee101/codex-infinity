@@ -7,6 +7,7 @@ use super::environment::validate_environment_configs;
 use super::new_submission_id;
 use super::thread_settings;
 use crate::CodexThread;
+use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::validate_environment_ids_and_cwds;
 use crate::state::ActiveTurn;
 use codex_protocol::error::CodexErr;
@@ -85,11 +86,11 @@ impl Session {
     ) -> CodexResult<()> {
         let active = self.active_turn.lock().await;
         let mut state = self.state.lock().await;
-        let task = active
+        let running = active
             .as_ref()
-            .and_then(ActiveTurn::task)
-            .filter(|task| {
-                task.turn_context.sub_id == turn_id && !task.cancellation_token.is_cancelled()
+            .and_then(ActiveTurn::running)
+            .filter(|running| {
+                running.turn_context.sub_id == turn_id && !running.cancellation_token.is_cancelled()
             })
             .ok_or_else(|| {
                 CodexErr::InvalidRequest("environment attach turn is no longer active".into())
@@ -98,7 +99,8 @@ impl Session {
         let selection =
             TurnEnvironmentSelection::new(environment, &self.services.selected_capability_roots);
         let bindings = &self.services.turn_environments;
-        let append = |mut list: Vec<TurnEnvironmentSelection>| {
+        let append = |mut list: Vec<TurnEnvironmentSelection>,
+                      existing: TurnEnvironmentSnapshot| {
             if !list.iter().any(|existing| {
                 existing.environment_id == selection.environment_id && existing.cwd == selection.cwd
             }) {
@@ -107,25 +109,38 @@ impl Session {
             }
             validate_environment_ids_and_cwds(
                 &bindings.environment_manager(),
+                // Existing offline targets were validated when selected and
+                // remain bound even if deregistered. Always validate the new ID.
                 list.iter()
+                    .filter(|env| {
+                        env.environment_id == selection.environment_id
+                            || !existing.get(&env.environment_id).is_some_and(|bound| {
+                                bound.inherited_offline()
+                                    && bound.selection().has_same_workspace(env)
+                            })
+                    })
                     .map(|env| (env.environment_id.as_str(), &env.cwd)),
             )?;
             Ok::<_, CodexErr>(list)
         };
         // A turn may override its thread's defaults. Extend each list from its own selection.
         let configuration = &mut state.session_configuration;
-        let current = append(bindings.selections())?;
-        let inherited = append(configuration.environments.clone())?;
+        let active = bindings.active_bindings();
+        let current = append(active.all_selections(), active)?;
+        let inherited = append(
+            configuration.environments.clone(),
+            bindings.configured_snapshot_now(),
+        )?;
         validate_environment_configs(
             &current,
             &self.features,
-            task.turn_context.config.spawn_environment_ids.as_deref(),
+            running.turn_context.config.spawn_environment_ids.as_deref(),
         )
         .and_then(|()| configuration.validate(&inherited))
         .and_then(|()| {
             self.validate_active_step_settings(
-                &task.turn_context,
-                &task.turn_context.next_step_settings.load(),
+                &running.turn_context,
+                &running.turn_context.next_step_settings(),
                 configuration,
                 &current,
             )

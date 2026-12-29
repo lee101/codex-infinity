@@ -6,6 +6,7 @@ use super::*;
 impl TurnEnvironmentSnapshot {
     pub(crate) fn from_ready(environments: impl IntoIterator<Item = TurnEnvironment>) -> Self {
         Self {
+            status_mode: EnvironmentStatusMode::Inline,
             environments: environments
                 .into_iter()
                 .map(TurnEnvironmentState::ready)
@@ -22,7 +23,7 @@ impl TurnEnvironmentSnapshot {
         self.environments.push(TurnEnvironmentState {
             lifecycle: Lifecycle::Failed {
                 selection,
-                required_skills: Vec::new(),
+                captured: None,
                 error: error.to_owned(),
             },
         });

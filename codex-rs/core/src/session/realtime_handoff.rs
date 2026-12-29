@@ -244,13 +244,12 @@ impl Session {
         } else {
             TurnInputMode::StartOrSteer
         };
-        let mut request =
+        let request =
             TurnInputRequest::user_input(vec![ResolvedUserInput::text(prepared.input.clone())])
                 .on_start(TurnStartOptions {
                     turn_trigger: Some("realtime".to_string()),
                     ..Default::default()
                 });
-        request.user_item_uuid = Some(prepared.id);
         match turn_input::admit(
             self,
             &tracing::Span::none(),
@@ -527,8 +526,8 @@ impl Session {
                 std::slice::from_mut(&mut input),
                 context.model_info().truncation_policy.into(),
             );
-            if let Some(task) = active.as_ref().and_then(ActiveTurn::task) {
-                InputOrigin::transcript(media_call_id).record(&task.turn_context);
+            if let Some(running) = active.as_ref().and_then(ActiveTurn::running) {
+                InputOrigin::transcript(media_call_id).record(&running.turn_context);
             }
         }
         history

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import openai_codex.api as public_api_module
+from openai_codex import ServerBusyError, retry_on_overload
 from openai_codex.api import (
     ApprovalMode,
     AsyncCodex,
@@ -17,11 +19,11 @@ from openai_codex.api import (
     Sandbox,
     TextInput,
 )
-from openai_codex.client import _params_dict
-from openai_codex.generated.v2_all import TurnCompletedNotification, TurnStartParams
+from openai_codex.client import CodexClient, _params_dict
+from openai_codex.generated.v2_all import ThreadStatus, TurnCompletedNotification, TurnStartParams
 from openai_codex.models import InitializeResponse, Notification
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).absolute().parents[1]
 
 
 def _approval_settings(params: list[Any]) -> list[dict[str, object]]:
@@ -40,11 +42,11 @@ def _approval_settings(params: list[Any]) -> list[dict[str, object]]:
     ]
 
 
-def test_codex_init_failure_closes_client(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_codex_init_error_survives_close_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     closed: list[bool] = []
 
     class FakeClient:
-        def __init__(self, config=None) -> None:  # noqa: ANN001,ARG002
+        def __init__(self, config=None, *, _buffer_global_notifications=True) -> None:  # noqa: ANN001,ARG002
             self._closed = False
 
         def start(self) -> None:
@@ -56,6 +58,7 @@ def test_codex_init_failure_closes_client(monkeypatch: pytest.MonkeyPatch) -> No
         def close(self) -> None:
             self._closed = True
             closed.append(True)
+            raise OSError("failed to close the process")
 
     monkeypatch.setattr(public_api_module, "CodexClient", FakeClient)
 
@@ -65,51 +68,19 @@ def test_codex_init_failure_closes_client(monkeypatch: pytest.MonkeyPatch) -> No
     assert closed == [True]
 
 
-def test_async_codex_init_failure_closes_client() -> None:
-    async def scenario() -> None:
-        codex = AsyncCodex()
-        close_calls = 0
-
-        async def fake_start() -> None:
-            return None
-
-        async def fake_initialize() -> InitializeResponse:
-            return InitializeResponse.model_validate({})
-
-        async def fake_close() -> None:
-            nonlocal close_calls
-            close_calls += 1
-
-        codex._client.start = fake_start  # type: ignore[method-assign]
-        codex._client.initialize = fake_initialize  # type: ignore[method-assign]
-        codex._client.close = fake_close  # type: ignore[method-assign]
-
-        with pytest.raises(RuntimeError, match="missing required metadata"):
-            await codex.models()
-
-        assert close_calls == 1
-        assert codex._initialized is False
-        assert codex._init is None
-
-    asyncio.run(scenario())
-
-
 def test_async_codex_initializes_only_once_under_concurrency() -> None:
     async def scenario() -> None:
         codex = AsyncCodex()
         start_calls = 0
         initialize_calls = 0
-        ready = asyncio.Event()
 
-        async def fake_start() -> None:
+        def fake_start() -> None:
             nonlocal start_calls
             start_calls += 1
 
-        async def fake_initialize() -> InitializeResponse:
+        def fake_initialize() -> InitializeResponse:
             nonlocal initialize_calls
             initialize_calls += 1
-            ready.set()
-            await asyncio.sleep(0.02)
             return InitializeResponse.model_validate(
                 {
                     "userAgent": "codex-cli/1.2.3",
@@ -118,11 +89,10 @@ def test_async_codex_initializes_only_once_under_concurrency() -> None:
             )
 
         async def fake_model_list(include_hidden: bool = False):  # noqa: ANN202,ARG001
-            await ready.wait()
             return object()
 
-        codex._client.start = fake_start  # type: ignore[method-assign]
-        codex._client.initialize = fake_initialize  # type: ignore[method-assign]
+        codex._client._sync.start = fake_start  # type: ignore[method-assign]
+        codex._client._sync.initialize = fake_initialize  # type: ignore[method-assign]
         codex._client.model_list = fake_model_list  # type: ignore[method-assign]
 
         await asyncio.gather(codex.models(), codex.models())
@@ -135,48 +105,166 @@ def test_async_codex_initializes_only_once_under_concurrency() -> None:
 
 @pytest.mark.parametrize("api_type", [Codex, AsyncCodex])
 @pytest.mark.parametrize(
-    ("options", "expected"),
+    ("method", "args", "options", "expected"),
     [
-        ({}, {}),
-        ({"include_turns": None}, {}),
-        ({"include_turns": True}, {"excludeTurns": False}),
-        ({"include_turns": False}, {"excludeTurns": True}),
+        ("thread_list", (), {}, {}),
+        ("thread_list", (), {"section_id": "work"}, {"sectionId": "work"}),
+        (
+            "thread_start",
+            (),
+            {},
+            {"approvalPolicy": "on-request", "approvalsReviewer": "auto_review"},
+        ),
+        (
+            "thread_start",
+            (),
+            {"service_tier": "priority"},
+            {
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "auto_review",
+                "serviceTier": "priority",
+            },
+        ),
+        *[
+            (method, ("thread-1",), options, {"threadId": "thread-1", **expected})
+            for method in ("thread_resume", "thread_fork")
+            for options, expected in [
+                ({}, {}),
+                ({"include_turns": None}, {}),
+                ({"include_turns": True}, {"excludeTurns": False}),
+                ({"include_turns": False}, {"excludeTurns": True}),
+                ({"service_tier": "priority"}, {"serviceTier": "priority"}),
+            ]
+        ],
     ],
 )
-def test_include_turns_preserves_omission_and_inverts_explicit_values(
-    api_type, options, expected
+def test_thread_options_preserve_omission_and_invert_include_turns(
+    api_type, method, args, options, expected
 ) -> None:
     async def scenario() -> None:
         async_api = api_type is AsyncCodex
         rpc = AsyncMock if async_api else Mock
-        thread_response = SimpleNamespace(thread=SimpleNamespace(id="thread-2"))
-        client = SimpleNamespace(
-            thread_resume=rpc(return_value=thread_response),
-            thread_fork=rpc(return_value=thread_response),
-        )
+        request = rpc(return_value=SimpleNamespace(thread=SimpleNamespace(id="thread-2")))
         codex = api_type.__new__(api_type)
-        codex._client = client
+        codex._client = SimpleNamespace(**{method: request})
         codex._initialized = True
 
-        for method in ("thread_resume", "thread_fork"):
-            thread = getattr(codex, method)("thread-1", **options)
-            if async_api:
-                thread = await thread
-            assert thread.id == "thread-2"
-            assert _params_dict(getattr(client, method).call_args.args[1]) == {
-                "threadId": "thread-1",
-                **expected,
-            }
+        result = getattr(codex, method)(*args, **options)
+        if async_api:
+            result = await result
+        if method != "thread_list":
+            assert result.id == "thread-2"
+        assert _params_dict(request.call_args.args[-1]) == expected
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("api_type", [Codex, AsyncCodex])
+@pytest.mark.parametrize(
+    ("restored", "current"),
+    [("notLoaded", "notLoaded"), ("notLoaded", "active"), ("idle", "idle")],
+)
+def test_unarchived_thread_loads_only_when_needed(monkeypatch, api_type, restored, current) -> None:
+    async_api = api_type is AsyncCodex
+    if async_api:
+        codex = AsyncCodex()
+        codex._initialized = True
+        client = codex._client._sync
+    else:
+        codex = Codex.__new__(Codex)
+        client = codex._client = CodexClient()
+
+    client._runtime_version = "0.153.4"
+    loaded = current != "notLoaded"
+    resumes = []
+    turns = []
+
+    def request(router, method, params, *, response_model):
+        nonlocal loaded
+        if method == "thread/unarchive":
+            assert params == {"threadId": "requested"}
+        else:
+            assert params["threadId"] == "restored"
+        if method == "thread/resume":
+            resumes.append(params)
+            if len(resumes) == 1:
+                raise ServerBusyError(-32001, "retry resume")
+            loaded = True
+        elif method == "turn/start":
+            assert loaded
+            turns.append(params)
+            return SimpleNamespace(turn=SimpleNamespace(id=f"turn-{len(turns)}"))
+        elif method == "thread/read":
+            assert restored == "notLoaded" and not turns and not params["includeTurns"]
+        else:
+            assert method == "thread/unarchive"
+        status = restored if method == "thread/unarchive" else current
+        return SimpleNamespace(
+            thread=SimpleNamespace(
+                id="restored",
+                status=ThreadStatus.model_validate({"type": status, "activeFlags": []}),
+            )
+        )
+
+    monkeypatch.setattr(client, "_request", request)
+
+    async def value(call):
+        return await call if async_api else call
+
+    async def scenario():
+        thread = await value(codex.thread_unarchive("requested"))
+        assert thread.id == "restored"
+        assert not resumes
+        if not loaded:
+            with pytest.raises(ServerBusyError, match="retry resume"):
+                await value(thread.turn("first"))
+        turn = await value(
+            thread.turn(
+                "first",
+                approval_mode=ApprovalMode.deny_all,
+                sandbox=Sandbox.read_only,
+                cwd="/project",
+                turn_service_tier="default",
+            )
+        )
+        assert turn.thread_id == thread.id
+        await value(thread.turn("second"))
+
+    asyncio.run(scenario())
+    assert [turn["input"][0]["text"] for turn in turns] == ["first", "second"]
+    assert turns[0]["approvalPolicy"] == "never"
+    assert turns[0]["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+    assert turns[0]["serviceTierForTurn"] == "default"
+    expected = [
+        {"threadId": "restored"},
+        {
+            "threadId": "restored",
+            "approvalPolicy": "never",
+            "sandbox": "read-only",
+            "cwd": "/project",
+        },
+    ]
+    assert resumes == (expected if current == "notLoaded" else [])
+
+
+@pytest.mark.parametrize("api_type", [Codex, AsyncCodex])
 @pytest.mark.parametrize("method", ["run", "turn"])
+@pytest.mark.parametrize(
+    ("tiers", "expected_tiers"),
+    [
+        ({}, {}),
+        (
+            {"service_tier": "priority", "turn_service_tier": "default"},
+            {"serviceTier": "priority", "serviceTierForTurn": "default"},
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     "content", [None, "External update", [{"type": "input_text", "text": "External update"}]]
 )
-def test_turn_inputs_and_options_reach_the_client(api_type, method, content) -> None:
+def test_turn_inputs_and_options_reach_the_client(
+    api_type, method, content, tiers, expected_tiers
+) -> None:
     """User and external inputs preserve distinct wire representations for every entry point."""
 
     async def scenario() -> None:
@@ -191,10 +279,12 @@ def test_turn_inputs_and_options_reach_the_client(api_type, method, content) -> 
                 }
             ),
         )
-        subscription = SimpleNamespace(next=Mock(return_value=completed), close=Mock())
+        transport = CodexClient()
+        registration = transport._router.register_turn("turn-1")
+        transport._router.route_notification(completed)
         client = SimpleNamespace(
             _start_turn=rpc(
-                return_value=(SimpleNamespace(turn=SimpleNamespace(id="turn-1")), subscription)
+                return_value=(SimpleNamespace(turn=SimpleNamespace(id="turn-1")), registration)
             ),
         )
         codex = api_type.__new__(api_type)
@@ -210,12 +300,7 @@ def test_turn_inputs_and_options_reach_the_client(api_type, method, content) -> 
             if content is None
             else ExternalMessage(tool_name="notifications", namespace="slack", content=content)
         )
-        turn = getattr(thread, method)(
-            input,
-            service_tier="priority",
-            turn_service_tier="default",
-            source="automation",
-        )
+        turn = getattr(thread, method)(input, source="automation", **tiers)
         if async_api:
             turn = await turn
         assert turn.id == "turn-1"
@@ -232,9 +317,8 @@ def test_turn_inputs_and_options_reach_the_client(api_type, method, content) -> 
         assert _params_dict(client._start_turn.call_args.kwargs["params"]) == {
             "threadId": "thread-1",
             "input": expected_input,
-            "serviceTier": "priority",
-            "serviceTierForTurn": "default",
             "turnTrigger": "automation",
+            **expected_tiers,
             **expected_tool_output,
         }
 
@@ -348,11 +432,33 @@ def test_raw_sandbox_strings_are_rejected() -> None:
         public_api_module._sandbox_mode("workspace")  # type: ignore[arg-type]
 
 
-def test_retry_examples_compare_status_with_enum() -> None:
-    for path in (
-        ROOT / "examples" / "10_error_handling_and_retry" / "sync.py",
-        ROOT / "examples" / "10_error_handling_and_retry" / "async.py",
-    ):
-        source = path.read_text()
-        assert '== "failed"' not in source
-        assert "TurnStatus.failed" in source
+@pytest.mark.parametrize(
+    ("initial_delay", "draw", "expected"),
+    [
+        (0.25, 1.0, [0.3, 0.6, 1.2, 2.0, 2.0]),
+        (1.9, 1.0, [2.0]),
+        (2.0, 0.5, [1.8]),
+        (10.0, 0.0, [1.6, 1.6]),
+    ],
+)
+@pytest.mark.parametrize("async_example", [False, True])
+def test_retry_jitter_respects_max_delay(
+    monkeypatch, initial_delay, draw, expected, async_example
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("random.uniform", lambda low, high: low + draw * (high - low))
+    errors = [ServerBusyError(-32000, "busy") for _ in expected]
+    options = {"initial_delay_s": initial_delay, "max_attempts": len(expected) + 1}
+
+    if async_example:
+        monkeypatch.syspath_prepend(str(ROOT / "examples"))
+        path = ROOT / "examples" / "10_error_handling_and_retry" / "async.py"
+        retry_async = runpy.run_path(str(path))["retry_on_overload_async"]
+        monkeypatch.setattr("asyncio.sleep", AsyncMock(side_effect=sleeps.append))
+        result = asyncio.run(retry_async(AsyncMock(side_effect=[*errors, "ok"]), **options))
+    else:
+        monkeypatch.setattr("time.sleep", sleeps.append)
+        result = retry_on_overload(Mock(side_effect=[*errors, "ok"]), **options)
+
+    assert result == "ok"
+    assert sleeps == pytest.approx(expected)

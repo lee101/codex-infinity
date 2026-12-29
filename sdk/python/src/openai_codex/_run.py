@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import AsyncIterator, Iterator
 
+from .errors import TurnFailedError
 from .generated.v2_all import (
     AgentMessageThreadItem,
     ItemCompletedNotification,
@@ -12,6 +13,7 @@ from .generated.v2_all import (
     ThreadTokenUsageUpdatedNotification,
     Turn,
     TurnCompletedNotification,
+    TurnDiffUpdatedNotification,
     TurnError,
     TurnStatus,
 )
@@ -29,8 +31,23 @@ class TurnResult:
     completed_at: int | None
     duration_ms: int | None
     final_response: str | None
-    items: list[ThreadItem]
+    items: list[ThreadItem] = field(repr=False)
     usage: ThreadTokenUsage | None
+    diff: str | None = field(default=None, kw_only=True, repr=False)
+
+
+def _final_assistant_response(items: list[ThreadItem], turn: Turn) -> str | None:
+    response = _final_assistant_response_from_items(items)
+    if turn.status == TurnStatus.completed and turn.items and (not response or response.isspace()):
+        # A late handle can miss the last nonblank answer. A reader that saw it
+        # should keep its later blank message instead of replaying the earlier one.
+        seen = {item.root.id for item in items}
+        summary = _final_assistant_response_from_items(
+            [item for item in turn.items if item.root.id not in seen]
+        )
+        if summary and not summary.isspace():
+            return summary
+    return response
 
 
 def _agent_message_item_from_thread_item(
@@ -60,15 +77,15 @@ def _final_assistant_response_from_items(items: list[ThreadItem]) -> str | None:
 def _raise_for_failed_turn(turn: Turn) -> None:
     if turn.status != TurnStatus.failed:
         return
-    if turn.error is not None and turn.error.message:
-        raise RuntimeError(turn.error.message)
-    raise RuntimeError(f"turn failed with status {turn.status.value}")
+    message = turn.error.message if turn.error is not None else None
+    raise TurnFailedError(message or f"turn failed with status {turn.status.value}", turn.error)
 
 
 def _collect_turn_result(stream: Iterator[Notification], *, turn_id: str) -> TurnResult:
     completed: TurnCompletedNotification | None = None
     items: list[ThreadItem] = []
     usage: ThreadTokenUsage | None = None
+    diff: str | None = None
 
     for event in stream:
         payload = event.payload
@@ -78,6 +95,9 @@ def _collect_turn_result(stream: Iterator[Notification], *, turn_id: str) -> Tur
         if isinstance(payload, ThreadTokenUsageUpdatedNotification) and payload.turn_id == turn_id:
             usage = payload.token_usage
             continue
+        if isinstance(payload, TurnDiffUpdatedNotification) and payload.turn_id == turn_id:
+            diff = payload.diff
+            continue
         if isinstance(payload, TurnCompletedNotification) and payload.turn.id == turn_id:
             completed = payload
 
@@ -93,9 +113,10 @@ def _collect_turn_result(stream: Iterator[Notification], *, turn_id: str) -> Tur
         started_at=turn.started_at,
         completed_at=turn.completed_at,
         duration_ms=turn.duration_ms,
-        final_response=_final_assistant_response_from_items(items),
+        final_response=_final_assistant_response(items, turn),
         items=items,
         usage=usage,
+        diff=diff,
     )
 
 
@@ -105,6 +126,7 @@ async def _collect_async_turn_result(
     completed: TurnCompletedNotification | None = None
     items: list[ThreadItem] = []
     usage: ThreadTokenUsage | None = None
+    diff: str | None = None
 
     async for event in stream:
         payload = event.payload
@@ -113,6 +135,9 @@ async def _collect_async_turn_result(
             continue
         if isinstance(payload, ThreadTokenUsageUpdatedNotification) and payload.turn_id == turn_id:
             usage = payload.token_usage
+            continue
+        if isinstance(payload, TurnDiffUpdatedNotification) and payload.turn_id == turn_id:
+            diff = payload.diff
             continue
         if isinstance(payload, TurnCompletedNotification) and payload.turn.id == turn_id:
             completed = payload
@@ -129,7 +154,8 @@ async def _collect_async_turn_result(
         started_at=turn.started_at,
         completed_at=turn.completed_at,
         duration_ms=turn.duration_ms,
-        final_response=_final_assistant_response_from_items(items),
+        final_response=_final_assistant_response(items, turn),
         items=items,
         usage=usage,
+        diff=diff,
     )

@@ -211,6 +211,13 @@ pub(crate) struct SessionConfiguration {
 }
 
 impl SessionConfiguration {
+    pub(super) fn environment_defaults(&self) -> ThreadEnvironmentDefaults {
+        ThreadEnvironmentDefaults::new(
+            self.inferred_environment_config(),
+            self.windows_sandbox_type,
+        )
+    }
+
     pub(super) fn cwd(&self) -> &AbsolutePathBuf {
         &self.legacy_fallback_cwd
     }
@@ -997,8 +1004,19 @@ impl Session {
                 }
                 assign_missing_item_id(&mut item.item, &ids.context_ids);
             };
+            // Copied events are written again. Their write-time policy is absent on disk
+            // and may belong to the parent when the history came from memory.
+            let copies_paginated_history = session_configuration.history_mode
+                == ThreadHistoryMode::Paginated
+                && matches!(
+                    fork_persistence,
+                    ForkPersistence::Copied | ForkPersistence::CopiedDeferred
+                );
             for record in records {
                 match record {
+                    RolloutItem::EventMsg { event, metadata } if copies_paginated_history => {
+                        apply_mcp_argument_policy(&config.features, event, metadata);
+                    }
                     RolloutItem::ResponseItem(item) => prepare_item(item),
                     RolloutItem::Compacted(checkpoint) if restore_fork_window => {
                         if !subagent && let Some(items) = &mut checkpoint.replacement_history {
@@ -1056,30 +1074,22 @@ impl Session {
                 .runtime()
                 .root_thread_instructions_provider(thread_id, instructions.thread_provider);
         }
-        let fork_source = match &initial_history {
-            InitialHistory::Forked(items)
-                if !session_configuration.session_source.is_non_root_agent() =>
-            {
-                items.iter().find_map(|item| match item {
-                    RolloutItem::SessionMeta(meta) => Some(meta.meta.session_id),
-                    _ => None,
-                })
-            }
-            InitialHistory::New
-            | InitialHistory::Cleared
-            | InitialHistory::Resumed(_)
-            | InitialHistory::Forked(_) => None,
-        };
+        let source_meta = initial_history
+            .get_rollout_items()
+            .iter()
+            .find_map(|item| match item {
+                RolloutItem::SessionMeta(meta) => Some(&meta.meta),
+                _ => None,
+            });
+        let fork_source = source_meta
+            .filter(|_| {
+                matches!(initial_history, InitialHistory::Forked(_))
+                    && !session_configuration.session_source.is_non_root_agent()
+            })
+            .map(|meta| meta.session_id);
         let ephemeral_fork_source = fork_source.filter(|_| config.ephemeral);
-        let resumed_meta = match &initial_history {
-            InitialHistory::Resumed(resumed) => {
-                resumed.history.iter().find_map(|item| match item {
-                    RolloutItem::SessionMeta(meta_line) => Some(&meta_line.meta),
-                    _ => None,
-                })
-            }
-            InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
-        };
+        let resumed_meta =
+            source_meta.filter(|_| matches!(initial_history, InitialHistory::Resumed(_)));
         let required_resume_session_id = thread_extension_init
             .remove::<RequiredResumeSessionId>()
             .map(|required| required.0);
@@ -1127,11 +1137,12 @@ impl Session {
                     config.ephemeral && mapping_session_id == SessionId::from(thread_id);
                 super::model_id_mapping::for_session(
                     mapping_session_id,
+                    source_meta,
                     agent_control.runtime(),
                     thread_store.as_ref(),
                     ephemeral,
                 )
-                .await
+                .await?
             }
         };
         let inherited_items = agent_control
@@ -1230,11 +1241,13 @@ impl Session {
             } else {
                 let mut local_guard = LiveThreadInitGuard::default();
                 let mut resume_context = None;
-                let mut managed_guard = match &startup {
-                    Some(startup) => Some(startup.persistence.lock().await),
-                    None => None,
+                let mut managed = startup
+                    .as_deref()
+                    .map(startup::SessionStartup::begin_persistence);
+                let guard = match &mut managed {
+                    Some(persistence) => &mut persistence.guard,
+                    None => &mut local_guard,
                 };
-                let guard = managed_guard.as_deref_mut().unwrap_or(&mut local_guard);
                 let live_thread = match &initial_history {
                     InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
                         let ids = new_thread_ids.as_ref().ok_or_else(|| {
@@ -1276,6 +1289,7 @@ impl Session {
                             dynamic_tools: session_configuration.dynamic_tools.to_vec(),
                             selected_capability_roots: selected_capability_roots.clone(),
                             multi_agent_version: initial_multi_agent_version,
+                            short_environment_ids: model_id_mapping.short_environment_ids(),
                             history_mode: session_configuration.history_mode,
                             history_base,
                             last_inherited_turn_id,
@@ -1417,6 +1431,7 @@ impl Session {
                         environments: McpEnvironmentScope::Selected(environment_selections),
                     },
                     /*ready_selected_capability_roots*/ Vec::new(),
+                    /*resolved_roots*/ &[],
                     /*executor_capability_discovery*/ None,
                     /*executor_capability_discovery_v2*/ None,
                 )
@@ -1465,6 +1480,10 @@ impl Session {
                     }
                     resumed.history = history;
                     resumed.history_revision = None;
+                }
+                // Refresh after acquiring the writer, before startup prewarm can capture a step.
+                if model_id_mapping.short_environment_ids() {
+                    model_id_mapping.refresh_environment_ids().await?;
                 }
                 let version = initial_multi_agent_version
                     .unwrap_or_else(|| config.multi_agent_version_from_features());
@@ -1715,10 +1734,7 @@ impl Session {
             let turn_environments = Arc::new(ThreadEnvironments::from_selections(
                 environment_manager,
                 default_shell.clone(),
-                ThreadEnvironmentDefaults::new(
-                    session_configuration.inferred_environment_config(),
-                    session_configuration.windows_sandbox_type,
-                ),
+                session_configuration.environment_defaults(),
                 shell_snapshot,
                 environment_selections,
                 inherited_environments,
@@ -1973,13 +1989,15 @@ impl Session {
                     RolloutItem::EventMsg { event, .. } => {
                         mcp_runtime.observe_event(event);
                     }
+                    RolloutItem::WorldState(state) => {
+                        crate::context::world_state::ModelIds::validate(state, &model_id_mapping)?;
+                    }
                     RolloutItem::DynamicToolsUpdated { .. }
                     | RolloutItem::SessionMeta(_)
                     | RolloutItem::ResponseItem(_)
                     | RolloutItem::InterAgentCommunication(_)
                     | RolloutItem::InterAgentCommunicationMetadata { .. }
                     | RolloutItem::TurnContext(_)
-                    | RolloutItem::WorldState(_)
                     | RolloutItem::RealtimeItem(_)
                     | RolloutItem::TokenUsageRecord(_)
                     | RolloutItem::RetainedContext(_)
@@ -2360,6 +2378,7 @@ impl Session {
                             ),
                         },
                         /*ready_selected_capability_roots*/ Vec::new(),
+                        /*resolved_roots*/ &[],
                         /*executor_capability_discovery*/ None,
                         /*executor_capability_discovery_v2*/ None,
                     )

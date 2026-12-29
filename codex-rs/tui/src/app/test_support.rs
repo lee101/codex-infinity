@@ -90,8 +90,10 @@ impl App {
         let target = crate::markdown_render::FileLink {
             path: name.into(),
             location: None,
+            environment: None,
         }
         .target();
+        let path = path.into();
         boxed_future!(self.open_resolved_document(
             tui, server, source, original, path, target, /*focus*/ true,
         ))
@@ -167,7 +169,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         config_notification_test_pending: None,
         model_catalog: chat_widget.model_catalog(),
         session_telemetry,
-        terminal_size_tags: Vec::new(),
+        terminal_size_tags: Default::default(),
         backend_event_generations: HashMap::new(),
         backend_registry: Default::default(),
         local_settings: chat_widget.local_settings.clone(),
@@ -227,6 +229,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         threads: Default::default(),
         background_voice: None,
         cloud_title_shutdown: Default::default(),
+        navigation: Default::default(),
         agents_overview: Default::default(),
         saved_openings: Default::default(),
         model_preview_load: None,

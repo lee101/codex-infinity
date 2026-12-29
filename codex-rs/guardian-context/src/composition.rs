@@ -83,7 +83,7 @@ impl SectionDelivery {
     }
 }
 
-/// JSON and audio records keep their labels during admission. Other line entries truncate whole.
+/// JSON and quoted line records keep their labels during admission. Other line entries truncate whole.
 #[derive(Clone, PartialEq)]
 pub(crate) enum SectionContent {
     Transcript(TranscriptRecord),
@@ -93,7 +93,7 @@ pub(crate) enum SectionContent {
 impl From<TranscriptRecord> for SectionContent {
     fn from(record: TranscriptRecord) -> Self {
         match record.format() {
-            TranscriptFormat::Line if !record.is_audio_transcript => {
+            TranscriptFormat::Line if !record.is_quoted_line() => {
                 Self::Other(record.into_content_item())
             }
             TranscriptFormat::Line | TranscriptFormat::Json => Self::Transcript(record),
@@ -374,9 +374,14 @@ impl CollectedContext {
                     };
                     (1, "root_conversation", SectionDelivery::user_content(items))
                 }
-                ContextSection::SenderUserMessages { items } => {
-                    (1, "sender_user_messages", text_content(items))
-                }
+                ContextSection::SenderUserMessages { text, source } => (
+                    1,
+                    "sender_user_messages",
+                    SectionDelivery::user_content(vec![Budgeted {
+                        source,
+                        ..Budgeted::required(ContentItem::InputText { text })
+                    }]),
+                ),
                 ContextSection::RetainedUserInstructions { items } => (
                     if session_id.is_some() { 2 } else { 9 },
                     "retained_user_instructions",
@@ -745,11 +750,7 @@ impl ComposedContext {
                 });
             }
         }
-        Ok((
-            inputs,
-            (!metadata.guardian_sources.is_empty() || metadata.guardian_source_order_guidance)
-                .then_some(metadata),
-        ))
+        Ok((inputs, delivery_metadata(metadata)))
     }
 
     /// Coalesces adjacent user content while preserving separate message boundaries.
@@ -818,15 +819,24 @@ impl SectionOutput {
                 metadata.guardian_source_order_guidance = true;
                 metadata.guardian_retained_omissions = Some(crate::retained_instructions::omission_state(items));
             }
-            metadata.guardian_sources.extend(
-                items
-                    .iter()
-                    .filter_map(|item| item.source.as_ref())
-                    .filter(|source| source.complete)
-                    .cloned(),
-            );
+            for source in items
+                .iter()
+                .filter_map(|item| item.source.as_ref())
+                .filter(|source| source.complete)
+            {
+                if source.id.role == codex_history::RetainedSourceRole::Sender {
+                    metadata.guardian_sender_source = Some(Box::new(source.clone()));
+                } else {
+                    metadata.guardian_sources.push(source.clone());
+                }
+            }
         }
     }
+}
+
+fn delivery_metadata(metadata: CodexHarnessMetadata) -> Option<CodexHarnessMetadata> {
+    let has_sources = metadata.guardian_delivery_sources().next().is_some();
+    (has_sources || metadata.guardian_source_order_guidance).then_some(metadata)
 }
 
 fn delivered_message(
@@ -835,9 +845,7 @@ fn delivered_message(
 ) -> ResponseItemEnvelope {
     ResponseItemEnvelope {
         item: user_message(content),
-        metadata: (!metadata.guardian_sources.is_empty()
-            || metadata.guardian_source_order_guidance)
-            .then_some(metadata),
+        metadata: delivery_metadata(metadata),
     }
 }
 

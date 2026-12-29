@@ -140,6 +140,7 @@ pub enum RolloutRecorderParams {
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
         runtime_workspace_roots: Option<Vec<PathBuf>>,
         multi_agent_version: Option<MultiAgentVersion>,
+        short_environment_ids: bool,
         history_mode: ThreadHistoryMode,
         history_base: Option<HistoryPosition>,
         subagent_history_start_ordinal: Option<u64>,
@@ -259,6 +260,7 @@ impl RolloutRecorderParams {
             selected_capability_roots: Vec::new(),
             runtime_workspace_roots: None,
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: Default::default(),
             history_base: None,
             subagent_history_start_ordinal: None,
@@ -358,6 +360,17 @@ impl RolloutRecorderParams {
         } = &mut self
         {
             *version = multi_agent_version;
+        }
+        self
+    }
+
+    pub fn with_short_environment_ids(mut self, short_environment_ids: bool) -> Self {
+        if let Self::Create {
+            short_environment_ids: value,
+            ..
+        } = &mut self
+        {
+            *value = short_environment_ids;
         }
         self
     }
@@ -973,6 +986,7 @@ impl RolloutRecorder {
                 selected_capability_roots,
                 runtime_workspace_roots,
                 multi_agent_version,
+                short_environment_ids,
                 history_mode,
                 history_base,
                 subagent_history_start_ordinal,
@@ -1025,6 +1039,7 @@ impl RolloutRecorder {
                     history_base,
                     subagent_history_start_ordinal,
                     multi_agent_version,
+                    short_environment_ids,
                     context_window: initial_window_id.map(SessionContextWindow::new),
                 };
 
@@ -1909,12 +1924,21 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
             path.display()
         )));
     };
-    fs::create_dir_all(parent)?;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(&path)?;
+    // Restrict newly created directories and files without changing existing modes.
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        builder.mode(0o700);
+        options.mode(0o600);
+    }
+    builder.create(parent)?;
+    let mut file = options.open(&path)?;
     if refresh_modified_time {
         refresh_rollout_modified_time(&file)?;
     }

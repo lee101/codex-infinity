@@ -195,6 +195,7 @@ impl Session {
                         environments: McpEnvironmentScope::Selected(&environment_selections),
                     },
                     ready_selected_capability_roots,
+                    &selected_capability_roots,
                     executor_capability_discovery.as_deref(),
                     executor_capability_discovery_v2.as_deref(),
                 )
@@ -233,7 +234,7 @@ impl Session {
         .with_connection_pool(self.services.mcp_manager.connection_pool())
         .with_selected_environments(
             environments.all_selections().into(),
-            environments.ready_environment_handles(),
+            environments.mcp_executors(),
         )
     }
 
@@ -271,10 +272,21 @@ impl Session {
         loop {
             let environments = self.services.turn_environments.snapshot().await;
             let environment_selections = environments.all_selections();
-            if !self.services.mcp_runtime.current_environments_match(
-                &environment_selections,
-                &environments.ready_environment_handles(),
-            ) {
+            // A reconnect can publish a workspace without changing the pinned transport.
+            let current = self.services.mcp_runtime.current_config();
+            let workspace_changed = current.is_some_and(|config| {
+                environments.registrations().any(|s| {
+                    let id = &s.selection().environment_id;
+                    s.inherited_offline()
+                        && config.environment_cwds.get(id) != s.resolved().map(TurnEnvironment::cwd)
+                })
+            });
+            if workspace_changed
+                || !self.services.mcp_runtime.current_environments_match(
+                    &environment_selections,
+                    &environments.mcp_executors(),
+                )
+            {
                 self.mark_mcp_runtime_dirty(McpRefreshReason::EnvironmentBindingsChanged);
             }
             let auth = self.services.auth_manager.auth_cached();
@@ -388,6 +400,7 @@ impl Session {
                     environments: McpEnvironmentScope::Selected(&environment_selections),
                 },
                 ready_selected_capability_roots,
+                selected_capability_roots,
                 executor_capability_discovery.as_deref(),
                 executor_capability_discovery_v2,
             )
@@ -559,10 +572,10 @@ impl Session {
             let active_turn = self.active_turn.lock().await;
             active_turn
                 .as_ref()
-                .and_then(ActiveTurn::task)
-                .is_some_and(|task| {
-                    task.kind == TaskKind::Regular
-                        && task.turn_context.sub_id == turn_context.sub_id
+                .and_then(ActiveTurn::running)
+                .is_some_and(|running| {
+                    running.kind == TurnKind::Regular
+                        && running.turn_context.sub_id == turn_context.sub_id
                 })
         };
         if is_active_regular_turn {
@@ -880,7 +893,7 @@ impl Session {
             // A yielded cell can outlive its turn. A task-bound confirmation
             // must never register its reply on a different task.
             if let Some(expected) = expected_task
-                && expected.task(active.as_ref()?).is_none()
+                && expected.running_mut(active.as_mut()?).is_none()
             {
                 return None;
             }
@@ -1052,12 +1065,12 @@ async fn review_guardian_mcp_elicitation(
 ) -> anyhow::Result<Option<ElicitationResponse>> {
     let (turn_context, cancellation_token) = {
         let active = session.active_turn.lock().await;
-        let Some(task) = active.as_ref().and_then(ActiveTurn::task) else {
+        let Some(running) = active.as_ref().and_then(ActiveTurn::running) else {
             return Ok(None);
         };
         (
-            Arc::clone(&task.turn_context),
-            task.mcp_elicitation_cancellation.child_token(),
+            Arc::clone(&running.turn_context),
+            running.mcp_elicitation_cancellation.child_token(),
         )
     };
 
@@ -1075,7 +1088,7 @@ async fn review_guardian_mcp_elicitation(
         .and_then(Value::as_str);
     let approval_context = call_id
         .and_then(|call_id| session.mcp_tool_approval_metadata(&request.server_key, call_id));
-    let step_settings = turn_context.next_step_settings.load_full();
+    let step_settings = turn_context.next_step_settings();
     let reviewer = approval_context.as_ref().map_or_else(
         || step_settings.approvals_reviewer(),
         |context| context.review_context.approvals_reviewer,

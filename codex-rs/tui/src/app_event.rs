@@ -596,7 +596,7 @@ pub(crate) enum AppEvent {
         focused_thread: ThreadId,
         request: uuid::Uuid,
         original_path: codex_app_server_client::AppServerPath,
-        path: std::result::Result<codex_utils_path_uri::PathUri, String>,
+        path: std::result::Result<crate::app_server_session::fs::ResolvedDocument, String>,
         target: crate::markdown_render::PreviewTarget,
     },
     SidebarDocumentLoaded {
@@ -693,6 +693,7 @@ pub(crate) enum AppEvent {
     /// Open the filename prompt for an on-demand Markdown transcript export.
     OpenTranscriptExportFilePrompt {
         alternative_to: Option<PathBuf>,
+        loaded_only: bool,
     },
     /// Open retained warnings without changing the draft or transcript position.
     OpenWarnings,
@@ -710,9 +711,10 @@ pub(crate) enum AppEvent {
         kept: Vec<crate::history_cell::WarningEntry>,
     },
 
-    /// Export all current-thread history to the selected destination.
+    /// Never widen a live export to older pages if the turn ends in a prompt.
     ExportTranscript {
         destination: TranscriptExportDestination,
+        loaded_only: bool,
     },
 
     /// Select a response or block directly in the owned transcript.
@@ -1639,6 +1641,7 @@ pub(crate) enum AppEvent {
         phase: Option<codex_protocol::models::MessagePhase>,
         interrupted_item: Option<(String, String)>,
         completed_item_id: Option<String>,
+        file_environment: Option<crate::terminal_hyperlinks::FileEnvironment>,
         source: String,
         copy_source: Option<String>,
         cwd: PathBuf,
@@ -1836,11 +1839,6 @@ pub(crate) enum AppEvent {
     },
     /// Switch models and enable Daybreak for this thread without resending the refused request.
     SwitchToDaybreakModel {
-        thread_id: ThreadId,
-        model: String,
-    },
-    /// Disable Daybreak after explicit account-scoped metadata excludes it for the selected model.
-    DisableUnavailableDaybreak {
         thread_id: ThreadId,
         model: String,
     },

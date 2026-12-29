@@ -28,12 +28,16 @@ Documentation = "https://github.com/openai/codex/tree/main/sdk/python/docs"
 format = ["ruff>=0.15.8"]
 test = [
   "pytest>=8.0",
+  "uvicorn>=0.31.1",
+  "websockets>=15,<17",
   "datamodel-code-generator==0.64.0",
   { include-group = "format" },
 ]
 dev = [
   { include-group = "test" },
   { include-group = "format" },
+  "mcp>=1.26,<2",
+  "ty==1.0.0",
 ]
 
 [tool.codex.codegen]
@@ -42,6 +46,10 @@ schema-dir = "../../codex-rs/app-server-protocol/schema/json"
 [tool.pytest.ini_options]
 addopts = "-q"
 testpaths = ["tests"]
+
+[tool.ty.src]
+include = ["src", "examples", "tests/test_structured_output.py"]
+exclude = ["src/openai_codex/generated"]
 
 [tool.ruff]
 target-version = "py310"

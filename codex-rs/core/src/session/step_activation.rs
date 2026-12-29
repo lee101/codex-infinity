@@ -9,12 +9,13 @@ use super::step_settings::ResolvedStepSettings;
 use super::step_settings::StepSettingsConstraints;
 use super::step_settings::StepSettingsUpdate;
 use super::turn_context::TurnContext;
+use super::turn_context::publish_next_step_settings;
 use crate::config::Config;
 use crate::config::ConstraintResult;
 use crate::environment_selection::validate_environment_ids_and_cwds;
 use crate::exec_policy::AllowPrefixRules;
 use crate::state::ActiveTurn;
-use crate::state::RunningTask;
+use crate::state::RunningTurn;
 use crate::state::TurnState;
 use codex_features::Feature;
 use codex_prompts::ResolvedModelMessages;
@@ -235,7 +236,7 @@ fn check_legacy_model_safety(
 /// The running task and the settings its next model request will use.
 pub(crate) struct LiveTurn {
     pub(crate) turn: Arc<TurnContext>,
-    // A later task can reuse the context, but each slot installs at most one task.
+    // A later turn can reuse the context. Each slot installs at most one execution.
     turn_state: Weak<Mutex<TurnState>>,
     pub(crate) current: Arc<ResolvedStepSettings>,
     pub(crate) subagent_limit: Option<usize>,
@@ -249,13 +250,16 @@ impl LiveTurn {
             && current.settings.reasoning_effort == chat.settings.reasoning_effort
     }
 
-    pub(super) fn task<'a>(&self, active: &'a ActiveTurn) -> Option<&'a RunningTask> {
+    pub(super) fn running_mut<'a>(
+        &self,
+        active: &'a mut ActiveTurn,
+    ) -> Option<&'a mut RunningTurn> {
         if self.turn_state.as_ptr() != Arc::as_ptr(&active.turn_state) {
             return None;
         }
         active
-            .task()
-            .filter(|task| !task.cancellation_token.is_cancelled())
+            .running_mut()
+            .filter(|running| !running.cancellation_token.is_cancelled())
     }
 }
 
@@ -263,16 +267,16 @@ impl Session {
     pub(crate) async fn live_turn_settings(&self, turn_id: &str) -> Option<LiveTurn> {
         let active = self.active_turn.lock().await;
         let active = active.as_ref()?;
-        let task = active.task()?;
-        let turn = &task.turn_context;
-        if turn.sub_id != turn_id || task.cancellation_token.is_cancelled() {
+        let running = active.running()?;
+        let turn = &running.turn_context;
+        if turn.sub_id != turn_id || running.cancellation_token.is_cancelled() {
             return None;
         }
         // Read both values under the same lock used to apply a proposal.
         Some(LiveTurn {
             turn: Arc::clone(turn),
             turn_state: Arc::downgrade(&active.turn_state),
-            current: turn.next_step_settings.load_full(),
+            current: turn.next_step_settings(),
             subagent_limit: match turn.multi_agent_version {
                 MultiAgentVersion::Disabled => None,
                 version => self
@@ -382,13 +386,16 @@ impl Session {
         });
 
         // Confirm the task we originally targeted is still running.
-        let (active, state) = self.lock_active_with(&self.state).await;
-        let Some(task) = active.as_ref().and_then(|active| target.task(active)) else {
+        let (mut active, state) = self.lock_active_with(&self.state).await;
+        let Some(running) = active
+            .as_mut()
+            .and_then(|active| target.running_mut(active))
+        else {
             return TurnSettingsUpdateOutcome::TargetUnavailable;
         };
         // Client submissions are serialized, but a confirmed tool call can
         // publish while another update is resolving its model outside the lock.
-        if !Arc::ptr_eq(current, &task.turn_context.next_step_settings.load()) {
+        if !Arc::ptr_eq(current, &running.turn_context.next_step_settings()) {
             return TurnSettingsUpdateOutcome::Rejected {
                 reason: "Turn settings changed concurrently. Retry the update.".into(),
             };
@@ -449,12 +456,10 @@ impl Session {
                 let store = &self.services.thread_extension_data;
                 store.insert_arc(Arc::clone(&settings.model_info));
                 if let Some(source) = store.get::<super::turn_context::PredictionSource>() {
-                    source.invalidate_for_model_switch(&task.turn_context.sub_id);
+                    source.invalidate_for_model_switch(&running.turn_context.sub_id);
                 }
             }
-            task.turn_context
-                .next_step_settings
-                .store(Arc::new(settings));
+            publish_next_step_settings(running, settings);
         }
         if environments.is_some() {
             self.services.turn_environments.update_selections(proposed);

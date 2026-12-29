@@ -53,8 +53,6 @@ impl PluginRequestProcessor {
         let auth = self.auth_manager.auth().await;
         let auth_mode = auth.as_ref().map(CodexAuth::api_auth_mode);
         let remote_plugin_enabled = config.features.enabled(Feature::RemotePlugin);
-        let use_remote_global_catalog =
-            remote_plugin_enabled && auth_mode.is_some_and(DomainAuthMode::uses_codex_backend);
         let remote_scope = if remote_plugin_enabled {
             Some(scope.map(|scope| match scope {
                 PluginSearchScope::Global => RemotePluginScope::Global,
@@ -118,7 +116,7 @@ impl PluginRequestProcessor {
                     remote_plugin_summary_to_info(
                         plugin,
                         plugin_policy,
-                        /*local_version*/ None,
+                        /*installation*/ None,
                     ),
                     plugin_id.marketplace_name,
                     /*marketplace_path*/ None,
@@ -140,7 +138,9 @@ impl PluginRequestProcessor {
         if scope != Some(PluginSearchScope::Workspace) {
             let roots = cwds.unwrap_or_default();
             let plugins_input = config.plugins_config_input();
-            let plugins_manager = self.thread_manager.plugins_manager();
+            let manager = self.thread_manager.plugins_manager();
+            let plugins_manager = manager.clone();
+            let catalog = plugins_manager.marketplace_sources(remote_plugin_enabled, auth_mode);
             let shared_plugin_ids_by_local_path = load_shared_plugin_ids_by_local_path(&config)
                 .unwrap_or_else(|err| {
                     warn!(
@@ -150,10 +150,11 @@ impl PluginRequestProcessor {
                     Default::default()
                 });
             let outcome = tokio::task::spawn_blocking(move || {
-                plugins_manager.list_marketplaces_for_config(
+                plugins_manager.plugin_provider().search_plugins(
+                    &plugins_manager,
                     &plugins_input,
                     &roots,
-                    /*include_openai_curated*/ !use_remote_global_catalog,
+                    catalog,
                 )
             })
             .await
@@ -176,6 +177,7 @@ impl PluginRequestProcessor {
                 for plugin in marketplace.plugins {
                     let plugin = convert_configured_marketplace_plugin_to_plugin_summary(
                         plugin,
+                        &manager,
                         &shared_plugin_ids_by_local_path,
                     );
                     local_results.push(plugin_search_result(
@@ -239,6 +241,7 @@ impl PluginRequestProcessor {
             {
                 remote_result.plugin.installed = local_result.plugin.installed;
                 remote_result.plugin.local_version = local_result.plugin.local_version;
+                remote_result.plugin.installed_path = local_result.plugin.installed_path;
                 data.push(remote_result);
             } else {
                 local_matches.push(local_result);

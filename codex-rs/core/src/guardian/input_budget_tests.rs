@@ -254,14 +254,13 @@ async fn cancelled_startup_does_not_record_unselected_review_evidence() {
         )
         .await;
     session
-        .spawn_task(
+        .spawn_agent_turn(
             turn,
             vec![TurnInput::UserInput {
                 metadata: Default::default(),
                 content,
                 client_id: None,
             }],
-            crate::tasks::RegularTask::new(),
         )
         .await;
     let started = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
@@ -269,7 +268,7 @@ async fn cancelled_startup_does_not_record_unselected_review_evidence() {
         .unwrap()
         .unwrap();
     assert!(matches!(started.msg, EventMsg::TurnStarted(_)));
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
 
     let history = session.clone_history().await;
     let recorded = history.raw_items().collect::<Vec<_>>();
@@ -687,14 +686,13 @@ async fn optional_inputs_survive_a_budget_retry(overflow: bool) {
         elastic: None,
     });
     session
-        .spawn_task(
+        .spawn_agent_turn(
             turn,
             vec![TurnInput::UserInput {
                 metadata: Default::default(),
                 content: vec![ResolvedUserInput::text("pending".into())],
                 client_id: None,
             }],
-            crate::tasks::RegularTask::new(),
         )
         .await;
     loop {
@@ -776,10 +774,34 @@ async fn compacted_review_restores_originals_once_and_persists_the_request_prefi
         )
         .await
         .expect("record review input");
+    // A snapshot captured under an earlier elastic policy can exceed the fixed
+    // per-instruction limit. It must still be restored as one delivery.
+    const SENDER_PADDING_BYTES: usize = 4_000;
+    let sender = match budgeting {
+        ContextBudgeting::Fixed => {
+            format!("Sender: staging only. {}", "x".repeat(SENDER_PADDING_BYTES))
+        }
+        ContextBudgeting::Elastic => "Sender: staging only.".to_owned(),
+    };
+    let mut history = session.clone_history().await;
+    history.replay_annotated_item(
+        &ResponseItemEnvelope {
+            item: optional_evidence("Inspect.".to_owned()),
+            metadata: Some(codex_history::CodexHarnessMetadata {
+                sender_user_messages: Some(Box::new(codex_history::SenderUserMessages {
+                    receiver_turn_id: step.turn.sub_id.clone(),
+                    receiver_message_id: "delivery".to_owned(),
+                    text: sender.clone(),
+                })),
+                ..Default::default()
+            }),
+        },
+        step.settings.model_info.truncation_policy.into(),
+    );
     let collected = super::super::prompt::collect_guardian_prompt_items_with_parent_turn(
         &session,
         super::super::prompt::GuardianTranscriptHistory::Retained(
-            session.conversation_history_snapshot().await.as_ref(),
+            history.conversation_history_snapshot().as_ref(),
         ),
         /*parent_context*/ None,
         super::super::ApprovalRequestReasons {
@@ -832,6 +854,7 @@ async fn compacted_review_restores_originals_once_and_persists_the_request_prefi
         .await
         .unwrap();
     let restored = serde_json::to_string(&prompt.input).unwrap();
+    assert_eq!(restored.matches(sender.as_str()).count(), 1);
     assert!(restored.contains("Do not publish."));
     assert_eq!(
         restored.contains("<truncated"),

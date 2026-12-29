@@ -880,6 +880,9 @@
                 }
               ]
             },
+            "apps_resource_links": {
+              "type": "boolean"
+            },
             "async_compaction": {
               "$ref": "#/definitions/FeatureToml_for_AsyncCompactionConfigToml"
             },
@@ -887,6 +890,9 @@
               "type": "boolean"
             },
             "auth_elicitation": {
+              "type": "boolean"
+            },
+            "backend_first_thread_delete": {
               "type": "boolean"
             },
             "background_paginated_rollout_migration": {
@@ -1378,6 +1384,9 @@
             "prevent_idle_sleep": {
               "type": "boolean"
             },
+            "proactive_audio_history_trimming": {
+              "type": "boolean"
+            },
             "psp": {
               "type": "boolean"
             },
@@ -1556,6 +1565,12 @@
               "type": "boolean"
             },
             "transcript_v2": {
+              "type": "boolean"
+            },
+            "truncate_mcp_arguments": {
+              "type": "boolean"
+            },
+            "truthful_environment_status": {
               "type": "boolean"
             },
             "tui_app_server": {
@@ -2239,6 +2254,13 @@
       "anyOf": [
         {
           "$ref": "#/definitions/GatewayOAuthSettings"
+        },
+        {
+          "additionalProperties": {
+            "$ref": "#/definitions/GatewayOAuthSettings"
+          },
+          "description": "All named sign-ins are required. Each supplies a different request header.",
+          "type": "object"
         },
         {
           "additionalProperties": false,
@@ -3709,7 +3731,7 @@
               "$ref": "#/definitions/GatewayOAuthConfig"
             }
           ],
-          "description": "Gateway access token from OAuth or a credential export command."
+          "description": "OAuth settings, a table of named OAuth sign-ins, or a credential export command. Named sign-ins send distinct headers for model discovery and inference. When usage_url is configured, name the gateway's own sign-in gateway_sso."
         },
         "http_headers": {
           "additionalProperties": {
@@ -6074,6 +6096,7 @@
               "yank": null
             },
             "global": {
+              "back": null,
               "change_host": null,
               "choose_cloud_environment": null,
               "clear_terminal": null,
@@ -6087,6 +6110,7 @@
               "focus_pane_right": null,
               "focus_sidebar_content": null,
               "focus_sidebar_tabs": null,
+              "forward": null,
               "hide_all_sidebars": null,
               "hide_pane": null,
               "leader": null,
@@ -6120,7 +6144,8 @@
               "move_right": null,
               "move_up": null,
               "page_down": null,
-              "page_up": null
+              "page_up": null,
+              "reveal_in_file_manager": null
             },
             "pager": {
               "close": null,
@@ -6174,6 +6199,7 @@
               "substitute_line": null,
               "till_backward": null,
               "till_forward": null,
+              "toggle_case": null,
               "undo": null,
               "yank_line": null
             },
@@ -6967,6 +6993,14 @@
       "additionalProperties": false,
       "description": "Global keybindings. These are used when a context does not define an override.",
       "properties": {
+        "back": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Return to the previous main view."
+        },
         "change_host": {
           "allOf": [
             {
@@ -7070,6 +7104,14 @@
             }
           ],
           "description": "Open the sidebar tab chooser."
+        },
+        "forward": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Revisit the next main view after going back."
         },
         "hide_all_sidebars": {
           "allOf": [
@@ -7365,6 +7407,7 @@
             }
           ],
           "default": {
+            "back": null,
             "change_host": null,
             "choose_cloud_environment": null,
             "clear_terminal": null,
@@ -7378,6 +7421,7 @@
             "focus_pane_right": null,
             "focus_sidebar_content": null,
             "focus_sidebar_tabs": null,
+            "forward": null,
             "hide_all_sidebars": null,
             "hide_pane": null,
             "leader": null,
@@ -7418,7 +7462,8 @@
             "move_right": null,
             "move_up": null,
             "page_down": null,
-            "page_up": null
+            "page_up": null,
+            "reveal_in_file_manager": null
           }
         },
         "pager": {
@@ -7486,6 +7531,7 @@
             "substitute_line": null,
             "till_backward": null,
             "till_forward": null,
+            "toggle_case": null,
             "undo": null,
             "yank_line": null
           }
@@ -7636,6 +7682,14 @@
             }
           ],
           "description": "Move list selection up by one page."
+        },
+        "reveal_in_file_manager": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Show the current sidebar folder in the system file manager (default `f`)."
         }
       },
       "type": "object"
@@ -8087,6 +8141,14 @@
             }
           ],
           "description": "Stop before the next character on the current line (`t`)."
+        },
+        "toggle_case": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Toggle the case of the character under the cursor and move right (`~`)."
         },
         "undo": {
           "allOf": [
@@ -8771,6 +8833,9 @@
             }
           ]
         },
+        "apps_resource_links": {
+          "type": "boolean"
+        },
         "async_compaction": {
           "$ref": "#/definitions/FeatureToml_for_AsyncCompactionConfigToml"
         },
@@ -8778,6 +8843,9 @@
           "type": "boolean"
         },
         "auth_elicitation": {
+          "type": "boolean"
+        },
+        "backend_first_thread_delete": {
           "type": "boolean"
         },
         "background_paginated_rollout_migration": {
@@ -9269,6 +9337,9 @@
         "prevent_idle_sleep": {
           "type": "boolean"
         },
+        "proactive_audio_history_trimming": {
+          "type": "boolean"
+        },
         "psp": {
           "type": "boolean"
         },
@@ -9447,6 +9518,12 @@
           "type": "boolean"
         },
         "transcript_v2": {
+          "type": "boolean"
+        },
+        "truncate_mcp_arguments": {
+          "type": "boolean"
+        },
+        "truthful_environment_status": {
           "type": "boolean"
         },
         "tui_app_server": {

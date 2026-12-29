@@ -316,7 +316,7 @@ impl Session {
             let active = self.active_turn.lock().await;
             let state = self.state.lock().await;
             // Another task may have started while this one was preparing its settings.
-            if active.as_ref().is_none_or(|turn| turn.task().is_none()) {
+            if active.as_ref().is_none_or(|turn| turn.running().is_none()) {
                 let mut environments = configuration.environments.clone();
                 let latest_environments = &state.session_configuration.environments;
                 for environment in &mut environments {
@@ -338,6 +338,19 @@ impl Session {
             self.services.turn_environments.snapshot()
         };
         snapshot.await
+    }
+
+    /// An idle parent's last turn may have a superseded grant.
+    pub(crate) async fn current_owner_bindings(&self) -> TurnEnvironmentSnapshot {
+        let (active, _state) = self.lock_active_with(&self.state).await;
+        let bindings = &self.services.turn_environments;
+        if !self.features.enabled(Feature::SubagentThreadEnvironments)
+            && active.as_ref().is_some_and(|turn| turn.running().is_some())
+        {
+            bindings.active_bindings()
+        } else {
+            bindings.configured_snapshot_now()
+        }
     }
 
     pub(crate) async fn environment_ready(

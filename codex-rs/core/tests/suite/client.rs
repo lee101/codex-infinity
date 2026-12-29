@@ -1,5 +1,6 @@
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_config::types::AuthCredentialsStoreMode;
+use codex_core::CompositePluginProvider;
 use codex_core::ModelClient;
 use codex_core::NewThread;
 use codex_core::Prompt;
@@ -783,7 +784,21 @@ async fn response_item_ids_persist_across_resume_and_preserve_server_ids() -> an
         .clone()
         .expect("rollout path");
 
-    initial.submit_turn("before resume").await?;
+    let request = TurnInputRequest::user_input(vec![UserInput::Text {
+        text: "before resume".to_string(),
+        text_elements: Vec::new(),
+    }]);
+    let codex_core::TurnInputSubmission::Started {
+        user_item_uuid: Some(uuid),
+        ..
+    } = initial.codex.start_or_steer_turn(request).await?
+    else {
+        anyhow::bail!("expected a user item ID");
+    };
+    wait_for_event(&initial.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
     initial.codex.submit(Op::Shutdown).await?;
     wait_for_event(&initial.codex, |event| {
         matches!(event, EventMsg::ShutdownComplete)
@@ -796,13 +811,8 @@ async fn response_item_ids_persist_across_resume_and_preserve_server_ids() -> an
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 2);
     let user_id = response_message_item_id(&requests[0], "user", "before resume");
-    let user_uuid = user_id
-        .strip_prefix("msg_")
-        .expect("message ID should have the Responses API prefix");
-    assert_eq!(
-        Uuid::parse_str(user_uuid)?.get_version(),
-        Some(uuid::Version::SortRand)
-    );
+    assert_eq!(uuid.get_version(), Some(uuid::Version::SortRand));
+    assert_eq!(user_id, format!("msg_input_{uuid}"));
     assert_eq!(
         response_message_item_id(&requests[1], "user", "before resume"),
         user_id
@@ -2236,6 +2246,7 @@ async fn prefers_apikey_when_config_prefers_apikey_even_with_chatgpt_tokens() {
             Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
         ),
         codex_core::CodexAppsToolsCache::default(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
         SessionSource::Exec,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         empty_extension_registry(),

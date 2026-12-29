@@ -103,10 +103,19 @@ pub(crate) struct KeymapActionId {
 }
 
 impl KeymapActionId {
+    pub(crate) const REVEAL_IN_FILE_MANAGER: Self = Self {
+        context: KeymapContext::List,
+        action: "reveal_in_file_manager",
+    };
+
     pub(crate) const HIDE_ALL_SIDEBARS: Self = Self {
         context: KeymapContext::Global,
         action: "hide_all_sidebars",
     };
+
+    pub(super) fn is_view_navigation(self) -> bool {
+        self.context == KeymapContext::Global && matches!(self.action, "back" | "forward")
+    }
 
     pub(crate) fn is_side_pane(self) -> bool {
         self.context == KeymapContext::Global
@@ -138,10 +147,28 @@ impl KeymapActionId {
         use KeymapContext::Global;
         use KeymapContext::List;
 
+        if self.is_view_navigation() || other.is_view_navigation() {
+            let action = if self.is_view_navigation() {
+                other
+            } else {
+                self
+            };
+            // Navigation runs in the conversation and the root of Command Center.
+            return Global.overlaps(action.context)
+                || matches!(action.context, List | KeymapContext::Agents);
+        }
         if self.is_side_pane() && matches!(other.context, List | KeymapContext::Pager)
             || other.is_side_pane() && matches!(self.context, List | KeymapContext::Pager)
         {
             return true;
+        }
+        // Only the sidebar folder list handles reveal. Other lists have their own shortcuts.
+        if self == Self::REVEAL_IN_FILE_MANAGER || other == Self::REVEAL_IN_FILE_MANAGER {
+            return self.context == List && other.context == List
+                || matches!(
+                    (self.context, other.context),
+                    (Global, List) | (List, Global)
+                );
         }
         let edit = |id: Self| {
             id.context == KeymapContext::Composer && matches!(id.action, "undo" | "redo")
@@ -341,6 +368,8 @@ define_runtime_action_bindings! {
         change_host,
         choose_cloud_environment,
         open_agents,
+        back,
+        forward,
         open_transcript,
         find_transcript,
         select_transcript,
@@ -439,6 +468,7 @@ define_runtime_action_bindings! {
         jump_bottom,
         delete_char,
         replace_char,
+        toggle_case,
         repeat_last_change,
         substitute_char,
         delete_to_line_end,
@@ -512,6 +542,7 @@ define_runtime_action_bindings! {
         page_down,
         jump_top,
         jump_bottom,
+        reveal_in_file_manager,
         accept,
         cancel,
     ],

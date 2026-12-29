@@ -3663,6 +3663,7 @@ dependencies = [
  "codex-analytics",
  "codex-app-server-protocol",
  "codex-config",
+ "codex-context-fragments",
  "codex-core",
  "codex-core-plugins",
  "codex-hooks",
@@ -4250,6 +4251,7 @@ dependencies = [
  "codex-utils-template",
  "codex-workload-identity",
  "core_test_support",
+ "futures",
  "http 1.4.0",
  "jsonwebtoken",
  "keyring",
@@ -6092,7 +6094,6 @@ dependencies = [
  "codex-login",
  "codex-model-provider",
  "codex-model-provider-info",
- "codex-otel",
  "codex-protocol",
  "codex-tools",
  "http 1.4.0",
@@ -7829,9 +7830,9 @@ dependencies = [
 
 [[package]]
 name = "etherparse"
-version = "0.21.1"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
+checksum = "9d90db875d5e83c2c96b88bd943cd2ea062448f50bf92b7b5383551acce325d6"
 dependencies = [
  "arrayvec",
 ]

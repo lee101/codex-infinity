@@ -130,6 +130,10 @@ pub struct CodexHarnessMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guardian_sources: Vec<RetainedSource>,
 
+    /// Keep the sender role out of the original list so older readers can skip it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_sender_source: Option<Box<RetainedSource>>,
+
     /// Completed sync reviews delivered by this complete Guardian message. Host-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guardian_review_ids: Vec<codex_protocol::ResponseItemId>,
@@ -219,7 +223,8 @@ pub struct CodexHarnessMetadata {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compaction_output: bool,
 
-    /// Copied parent user/assistant context must not become child-local authorization.
+    /// Marks copied parent context so Guardian can distinguish it from the child's
+    /// own authorization evidence and hook output.
     /// The serialized field name is retained for compatibility with saved history.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inherited_user_message: bool,
@@ -279,9 +284,17 @@ impl CodexHarnessMetadata {
             .map(|text| (text, text.is_empty()))
     }
 
+    /// Host evidence carried by this reviewer message, including the saved sender snapshot.
+    pub fn guardian_delivery_sources(&self) -> impl Iterator<Item = &RetainedSource> + Clone {
+        self.guardian_sources
+            .iter()
+            .chain(self.guardian_sender_source.as_deref())
+    }
+
     /// Shortened messages no longer prove complete instruction or review delivery.
     pub fn mark_retained_sources_incomplete(&mut self) {
         self.guardian_review_ids.clear();
+        self.guardian_sender_source = None;
         self.guardian_source_order_guidance = false;
         self.guardian_retained_omissions = None;
         if let Some(source) = &mut self.retained_source {
@@ -557,9 +570,11 @@ impl RolloutItem {
     }
 }
 
-/// Host-only data saved with a rollout event to support recovery.
-#[derive(Debug, Clone)]
+/// Host-only data for rollout persistence and recovery.
+#[derive(Debug, Clone, Default)]
 pub struct RolloutEventMetadata {
+    /// Write-time policy only. This flag is never serialized.
+    pub persist_full_mcp_arguments: bool,
     /// Exact audio file identities rejected by the provider for the failed turn.
     pub rejected_audio_file_ids: Vec<String>,
 }

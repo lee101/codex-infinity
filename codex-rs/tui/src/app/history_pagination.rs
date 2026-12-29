@@ -24,6 +24,25 @@ mod page_view;
 const SCROLLBACK_REFILL_MAX_WAIT: Duration = Duration::from_secs(5);
 
 impl App {
+    /// Measure the selected transcript after completed turns fold.
+    pub(super) fn refill_after_draw(&mut self, tui: &mut tui::Tui, server: &mut AppServerSession) {
+        let id = self.chat_widget.thread_id();
+        if !self.transcript_view.preloaded_cloud
+            || self.browsing_needs_history()
+            || self.transcript_view.has_active_interaction()
+        {
+            self.request_owned_history(tui, server);
+        } else if self.scrollback_has_older_history
+            && self.transcript_view.has_room_for_history()
+            && let Some(id) = id
+            && let Some((cursor, check)) = server.begin_viewport_fill(id)
+        {
+            self.load_older_history_page(server, id, cursor, /*automatic*/ true, check);
+            self.transcript_view.history = TranscriptHistoryState::LoadingOlder;
+            tui.frame_requester().schedule_frame();
+        }
+    }
+
     /// Start one bounded page request shared by scrollback refill and the transcript overlay.
     pub(crate) fn request_older_history_page(
         &mut self,
@@ -37,9 +56,22 @@ impl App {
         let Some(cursor) = app_server.begin_older_history_page(thread_id) else {
             return false;
         };
+        self.load_older_history_page(
+            app_server, thread_id, cursor, /*automatic*/ false, /*check*/ None,
+        );
+        true
+    }
+
+    fn load_older_history_page(
+        &mut self,
+        app_server: &mut AppServerSession,
+        thread_id: ThreadId,
+        cursor: String,
+        automatic: bool,
+        check: Option<String>,
+    ) {
         tracing::debug!(
             %thread_id,
-            %cursor,
             overlay = self.overlay.is_some(),
             "loading older transcript history page"
         );
@@ -48,25 +80,31 @@ impl App {
         let request_handle = app_server.request_handle();
         let app_event_tx = self.backend_completion_sender(key.backend_id);
         tokio::spawn(async move {
-            let result = request_handle
-                .request_typed::<ThreadItemsListResponse>(ClientRequest::ThreadItemsList {
-                    request_id,
-                    params: thread_items_page_params(
-                        thread_id,
-                        /*turn_id*/ None,
-                        Some(cursor.clone()),
-                        HISTORY_ITEM_PAGE_LIMIT,
-                    ),
-                })
-                .await
-                .map_err(|err| err.to_string());
+            let mut params = thread_items_page_params(
+                thread_id,
+                check.as_deref(),
+                Some(cursor.clone()),
+                HISTORY_ITEM_PAGE_LIMIT,
+            );
+            if check.is_some() {
+                params.cursor = None;
+                params.limit = Some(1);
+                params.sort_direction = Some(codex_app_server_protocol::SortDirection::Asc);
+            }
+            let read = request_handle.request_typed::<ThreadItemsListResponse>(
+                ClientRequest::ThreadItemsList { request_id, params },
+            );
+            // Optional reads share the Cloud command queue with Send and Interrupt.
+            let result = tokio::select! {
+                reply = read => reply.map_err(|err| err.to_string()),
+                _ = tokio::time::sleep(SCROLLBACK_REFILL_MAX_WAIT), if automatic => Err("history request timed out".into()),
+            };
             app_event_tx.send(AppEvent::OlderThreadHistoryLoaded {
                 key,
                 cursor,
                 result,
             });
         });
-        true
     }
 
     pub(super) fn resume_visible_history(
@@ -263,7 +301,7 @@ impl App {
         relocate_split_images: bool,
         preloaded: bool,
     ) -> (TranscriptCells, TranscriptCells) {
-        let mut unfinished = HashSet::new();
+        let mut unfinished = std::collections::HashMap::new();
         if matches!(self.app_server_target, AppServerTarget::Cloud)
             && let Some(thread) = self.view_for_thread_mut(thread_id)
             && thread.chat_widget.thread_id() == Some(thread_id)
@@ -279,12 +317,12 @@ impl App {
             }) {
                 if let Some(turn) = turns.iter().find(|turn| turn.id == *turn_id)
                     && let Some(entry) = turn.items.iter().find(|entry| entry.id() == item.id())
-                    && let Some(key) =
+                    && let Some((key, environment)) =
                         thread
                             .chat_widget
                             .remember_older_cloud_reply(turn_id, entry, &turn.status)
                 {
-                    unfinished.insert(key);
+                    unfinished.insert(key, environment);
                 }
             }
         }
@@ -309,15 +347,15 @@ impl App {
                 .split(|(turn_id, item)| hidden_item_ids.contains(&(turn_id.as_str(), item.id())))
             {
                 for chunk in visible.split_inclusive(|(turn, item)| {
-                    unfinished.contains(&(turn.clone(), item.id().to_owned()))
+                    unfinished.contains_key(&(turn.clone(), item.id().to_owned()))
                 }) {
                     let anchor = chunk.last().and_then(|(turn, item)| {
                         let key = (turn.clone(), item.id().to_owned());
-                        unfinished.get(&key).cloned()
+                        unfinished.get(&key).map(|env| (key, Arc::clone(env)))
                     });
                     let split = chunk.len() - usize::from(anchor.is_some());
                     cells.extend(project(&chunk[..split], &self.config));
-                    if let Some(key) = anchor {
+                    if let Some((key, environment)) = anchor {
                         let mut cell = project(&chunk[split..], &self.config)
                             .into_iter()
                             .next()
@@ -329,6 +367,7 @@ impl App {
                                 .downcast_mut::<history_cell::AgentMarkdownCell>()
                         }) {
                             markdown.interrupted_item = Some(key);
+                            markdown.file_environment = Some(environment);
                             markdown.completed_item_id = None;
                         }
                         cells.push(cell);

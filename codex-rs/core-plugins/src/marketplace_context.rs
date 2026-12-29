@@ -42,7 +42,7 @@ impl PluginMarketplaceContext {
             .filter(|scope| scope.config.plugins_enabled)
         {
             let state = manager.configured_plugin_states(&scope.config);
-            plugin_states.installed.extend(state.installed);
+            plugin_states.configured.extend(state.configured);
             plugin_states.enabled.extend(state.enabled);
         }
 
@@ -88,6 +88,7 @@ impl PluginMarketplaceContext {
         mode: NonCuratedCacheRefreshMode,
         git_mode: PluginGitMode,
     ) -> Option<NonCuratedCacheRefreshRequest> {
+        let provider = manager.plugin_provider().local_marketplaces()?;
         let configured_plugin_key_set = self
             .scopes
             .iter()
@@ -144,6 +145,7 @@ impl PluginMarketplaceContext {
         });
 
         Some(NonCuratedCacheRefreshRequest {
+            provider,
             roots,
             configured_plugin_sources,
             mode,

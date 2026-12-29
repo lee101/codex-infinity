@@ -587,11 +587,20 @@ async fn admitted_prompt_id_reaches_responses() -> Result<()> {
         ],
     )
     .await;
-    let uuid = uuid::Uuid::new_v4();
-    for id in [Some(uuid), None] {
-        let mut request = TurnInputRequest::user_input(vec![text("Repeat this input.")]);
-        request.user_item_uuid = id;
-        test.codex.start_or_steer_turn(request).await?;
+    for _ in 0..2 {
+        let request = TurnInputRequest::user_input(vec![text("Repeat this input.")]);
+        let codex_core::TurnInputSubmission::Started {
+            user_item_uuid: Some(id),
+            ..
+        } = test.codex.start_or_steer_turn(request).await?
+        else {
+            anyhow::bail!("expected a new turn with a user item ID");
+        };
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::ItemCompleted(event)
+                if matches!(&event.item, TurnItem::UserMessage(user) if user.id == id.to_string()))
+        })
+        .await;
         wait_for_event(&test.codex, |event| {
             matches!(event, EventMsg::TurnComplete(_))
         })
@@ -600,24 +609,22 @@ async fn admitted_prompt_id_reaches_responses() -> Result<()> {
 
     let requests = mock.requests();
     assert_eq!(requests.len(), 2);
-    let reserved = codex_protocol::ResponseItemId::for_admitted_user_input(uuid);
-    for (index, request) in requests.iter().enumerate() {
-        let input = request.input();
-        let prompts: Vec<_> = input
-            .iter()
+    let prompt_ids = |request: &core_test_support::responses::ResponsesRequest| {
+        request
+            .inputs_of_type("message")
+            .into_iter()
             .filter(|item| {
                 item["role"] == "user" && item["content"][0]["text"] == "Repeat this input."
             })
-            .collect();
-        assert_eq!(prompts.len(), index + 1);
-        assert_eq!(prompts[0]["id"], reserved.as_str());
-        if let Some(legacy) = prompts.get(1) {
-            let id = legacy["id"].as_str().expect("legacy message id");
-            assert!(id.starts_with("msg_") && !id.starts_with("msg_input_"));
-        }
-    }
+            .map(|item| item["id"].as_str().expect("prompt ID").to_owned())
+            .collect::<Vec<_>>()
+    };
+    let ids = prompt_ids(&requests[1]);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(prompt_ids(&requests[0]), ids[..1]);
+    assert_ne!(ids[0], ids[1]);
     insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
-        "An admitted prompt and an ordinary prompt with identical text reach Responses on successive turns.",
+        "Two identical user prompts reach Responses on successive turns.",
         &requests,
         &ContextSnapshotOptions::default().rewrite_known_segments(),
     ));
@@ -4039,18 +4046,40 @@ async fn guardian_code_mode_messaging_request_history() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_waits_for_its_inherited_environment_configuration() -> Result<()> {
+    snapshot_inherited_environment(/*on_use*/ false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_waits_for_its_inherited_environment_configuration_on_use() -> Result<()> {
+    snapshot_inherited_environment(/*on_use*/ true).await
+}
+
+async fn snapshot_inherited_environment(on_use: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     use super::remote_env::spawn_tests::PendingSpawnCase;
     use super::remote_env::spawn_tests::pending_subagent_scenario;
 
-    let requests =
-        pending_subagent_scenario(PendingSpawnCase::TurnSettings, configure_scenario_catalog)
-            .await?;
+    let requests = pending_subagent_scenario(PendingSpawnCase::TurnSettings, move |config| {
+        configure_scenario_catalog(config);
+        if on_use {
+            assert!(
+                config
+                    .features
+                    .enable(Feature::TruthfulEnvironmentStatus)
+                    .is_ok()
+            );
+        }
+    })
+    .await?;
     let labels = [
         "parent delegates while the environment is starting",
         "parent waits for the worker",
-        "child sees the inherited starting environment",
+        if on_use {
+            "child inherits the environment without an inline status"
+        } else {
+            "child sees the inherited starting environment"
+        },
         "child receives the ready result and updated environment",
         "parent receives the child result",
     ];
@@ -4061,7 +4090,11 @@ async fn subagent_waits_for_its_inherited_environment_configuration() -> Result<
         .map(|(request, label)| SnapshotEntry::body(request).labeled(label))
         .collect::<Vec<_>>();
     let snapshot = context_snapshot::format_context_snapshot(
-        "A parent spawns a child before the selected environment is configured. The child sees it starting, waits, and receives the ready result after an ordinary parent turn-settings update.",
+        if on_use {
+            "A parent spawns a child before the selected environment is configured. The child inherits it without an inline status, waits, and receives the ready result after an ordinary parent turn-settings update."
+        } else {
+            "A parent spawns a child before the selected environment is configured. The child sees it starting, waits, and receives the ready result after an ordinary parent turn-settings update."
+        },
         &entries,
         &ContextSnapshotOptions::default(),
     );
@@ -4096,7 +4129,11 @@ async fn subagent_waits_for_its_inherited_environment_configuration() -> Result<
         } else {
             "subagent_inherits_pending_environment"
         };
-    insta::assert_snapshot!(snapshot_name, snapshot);
+    if on_use {
+        insta::assert_snapshot!(format!("{snapshot_name}_on_use"), snapshot);
+    } else {
+        insta::assert_snapshot!(snapshot_name, snapshot);
+    }
     Ok(())
 }
 
@@ -4705,6 +4742,109 @@ async fn compact_filesystem_context(per_environment: bool, snapshot_name: &str) 
                 .preserve_environment_context(),
         )
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_status_flapping() -> Result<()> {
+    use core_test_support::responses::ev_function_call;
+
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = test_codex()
+        .with_config(|config| {
+            configure_scenario_catalog(config);
+            config.include_environment_context_time = false;
+            for feature in [
+                Feature::TruthfulEnvironmentStatus,
+                Feature::DeferredExecutor,
+            ] {
+                assert!(config.features.enable(feature).is_ok());
+            }
+            for feature in [Feature::CodeMode, Feature::CodeModeOnly, Feature::ShellTool] {
+                assert!(config.features.disable(feature).is_ok());
+            }
+        })
+        .with_model_info_override("gpt-5.5", |model| model.defer_environment_context = false)
+        .with_workspace_setup(|cwd, fs| async move {
+            fs.write_file(
+                &executor_path_uri(cwd.join("preview.png"))?,
+                BASE64_STANDARD.decode(ONE_PIXEL_PNG_BASE64)?,
+                Default::default(),
+                /*sandbox*/ None,
+            )
+            .await?;
+            Ok(())
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let mut pending = test.executor_environment().selection().clone();
+    pending.config = EnvironmentConfigState::Pending;
+    // Match the permission profile used by submit_turn_with_environments.
+    let mut ready = environment_config_for_selection(&test.config, &pending);
+    ready.permission_profile = PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
+
+    let wait_args = json!({"environment_id": pending.environment_id}).to_string();
+    let preview = |id: &str| {
+        sse(vec![
+            ev_function_call(id, "view_image", r#"{"path":"preview.png"}"#),
+            ev_completed(id),
+        ])
+    };
+    let replies = (1..=2)
+        .flat_map(|turn| {
+            let wait_id = format!("wait-{turn}");
+            [
+                preview(&format!("pending-{turn}")),
+                sse(vec![
+                    ev_function_call(&wait_id, "wait_for_environment", &wait_args),
+                    ev_completed(&wait_id),
+                ]),
+                preview(&format!("ready-{turn}")),
+                sse(vec![ev_completed(&format!("done-{turn}"))]),
+            ]
+        })
+        .collect();
+    let mock = mount_sse_sequence(&server, replies).await;
+
+    for _ in 0..2 {
+        // Only finish startup once the model has seen the pending tool result.
+        let pending_result = mock.requests().len() + 1;
+        tokio::try_join!(
+            test.submit_turn_with_environments("Show me the preview.", Some(vec![pending.clone()])),
+            async {
+                tokio::time::timeout(
+                    Duration::from_secs(/*secs*/ 10),
+                    mock.wait_for_request(pending_result),
+                )
+                .await?;
+                test.codex
+                    .environment_ready(&pending, ready.clone())
+                    .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+        )?;
+    }
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 8);
+    let labels = ["pending", "first attempt", "ready", "retry"];
+    let entries = requests
+        .iter()
+        .zip(labels.into_iter().cycle())
+        .map(|(request, label)| SnapshotEntry::captured(request).labeled(label))
+        .collect::<Vec<_>>();
+    let snapshot = context_snapshot::format_context_snapshot(
+        "One workspace goes pending → ready → pending → ready. Each turn retries the same image after waiting for startup.",
+        &entries,
+        &ContextSnapshotOptions::default()
+            .rewrite_known_segments()
+            .preserve_environment_context()
+            .normalize_environment_id(&pending.environment_id),
+    )
+    .replace(&format!("`{}`", pending.environment_id), "`<ENVIRONMENT>`");
+    insta::assert_snapshot!(snapshot);
     Ok(())
 }
 

@@ -178,7 +178,6 @@ impl TranscriptView {
             return true;
         }
         self.copy_mode = None;
-        self.cancel_beginning();
         let has_range = self.has_selection_range();
         if self.selection.is_none() {
             let cursor = self
@@ -204,6 +203,8 @@ impl TranscriptView {
             self.held_reading = None;
             self.selection = Some(Selection::keyboard(snapshot, cursor));
         }
+        // Only a successful selection supersedes pending navigation.
+        self.cancel_beginning();
         if self.position == Position::Latest {
             self.hold_position();
         }
@@ -684,7 +685,7 @@ impl TranscriptView {
             if !self.is_search_editing() && self.select_cursor_link_in(&visible.layout).is_some() {
                 let point = area.as_position();
                 let areas = self.link_areas_at(point);
-                Self::paint_link_hover(buf, &areas);
+                Self::highlight_link(buf, &areas);
                 // The fallback cursor is itself reversed. Keep it opposite its neighbors.
                 if !matches!(areas.as_slice(), [only] if only.width == buf[point].cell_width()) {
                     cursor = buf[point].style().bold().not_dim().not_reversed();

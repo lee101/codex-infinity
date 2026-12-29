@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
+use codex_config::SkillConfigRuleSelector;
 use codex_exec_server::EnvironmentAccessKey;
 use codex_protocol::protocol::Product;
 use codex_protocol::protocol::SkillScope;
 use codex_skills::LoadedSkillRoot;
 use codex_skills::SkillMetadata;
 use codex_skills::SkillRootSnapshots;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_plugins::PluginSkillRoot;
 use codex_utils_plugins::migrated_command_skills_root;
@@ -18,12 +21,30 @@ use tokio::sync::Semaphore;
 
 use super::HostSkillRoot;
 use super::MAX_CONCURRENT_ROOT_SCANS;
+use super::SKILLS_FILENAME;
 use super::canonicalize_for_skill_identity;
 use super::host::HostSkillRootSnapshot;
 use super::load_host_skill_root;
 use crate::SkillLoadOutcome;
 use crate::host_service::RequestSkillRootSnapshots;
 use crate::host_service::config_skill_root_cache_key;
+
+struct MigratedCommandRoot {
+    path: AbsolutePathBuf,
+    scanned: bool,
+    resolved: OnceCell<PathUri>,
+}
+
+struct CommandPrefix<'a> {
+    shared: &'a OnceCell<PathUri>,
+    fallback: PathUri,
+}
+
+impl CommandPrefix<'_> {
+    fn get(&self) -> &PathUri {
+        self.shared.get().unwrap_or(&self.fallback)
+    }
+}
 
 pub(crate) async fn load_and_merge_host_skill_roots(
     roots: Vec<HostSkillRoot<'_>>,
@@ -50,20 +71,32 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
     request_root_snapshots: Option<&RequestSkillRootSnapshots>,
     rules: &codex_config::SkillConfigRules,
 ) -> SkillLoadOutcome {
-    let migrated_command_roots_by_plugin = roots
+    let system_index = roots
         .iter()
-        .filter_map(HostSkillRoot::plugin_root)
-        .map(|plugin_root| (plugin_root.clone(), Arc::new(OnceCell::new())))
-        .collect::<HashMap<_, _>>();
-    let migrated_command_roots = &migrated_command_roots_by_plugin;
+        .position(|root| root.scope == SkillScope::System);
+    let mut migrated_command_roots = HashMap::new();
+    for root in &roots {
+        if let Some(plugin_root) = root.plugin_root() {
+            let commands = migrated_command_roots
+                .entry(plugin_root.clone())
+                .or_insert_with(|| MigratedCommandRoot {
+                    path: migrated_command_skills_root(plugin_root),
+                    scanned: false,
+                    resolved: OnceCell::new(),
+                });
+            commands.scanned |= root.path == commands.path;
+        }
+    }
     let mut loads = Vec::with_capacity(roots.len());
     for (root_index, root) in roots.into_iter().enumerate() {
+        let commands = root
+            .plugin_root()
+            .and_then(|path| migrated_command_roots.get(path));
         loads.push(async move {
-            let plugin_root = root.plugin_root().cloned();
-            let migrated_command_root = plugin_root
-                .as_ref()
-                .and_then(|plugin_root| migrated_command_roots.get(plugin_root))
-                .cloned();
+            let is_command_root = commands.is_some_and(|commands| root.path == commands.path);
+            let nested_command_root = commands.is_some_and(|commands| {
+                !is_command_root && root.path.as_path().starts_with(&commands.path)
+            });
             let plugin_skill_root = root.plugin_skill_root();
             let file_system = root.file_system;
             let request_snapshot = if plugin_skill_root.is_none() {
@@ -90,6 +123,7 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
                 match cached_snapshot {
                     Some(snapshot) => HostSkillRootSnapshot {
                         root: snapshot.root,
+                        root_timed_out: false,
                         skills: snapshot.skills,
                         skill_discovery_path_by_path: snapshot.skill_discovery_path_by_path,
                         errors: snapshot.errors,
@@ -124,22 +158,40 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
             } else {
                 load.await
             };
-            let migrated_command_root = match (plugin_root.as_ref(), migrated_command_root) {
-                (Some(plugin_root), Some(migrated_command_root)) => Some(
-                    migrated_command_root
+            // Use the scan's path for every root of this plugin, including cached scans.
+            // Only an alias or nested root without a direct scan needs a separate lookup.
+            if let Some(commands) = commands {
+                // A failed root scan can carry the unresolved alias, including on cache hits.
+                if is_command_root
+                    && !snapshot
+                        .errors
+                        .iter()
+                        .any(|error| error.path == commands.path)
+                {
+                    let _ = commands
+                        .resolved
+                        .set(PathUri::from_abs_path(&snapshot.root));
+                } else if !commands.scanned && !snapshot.skills.is_empty() {
+                    commands
+                        .resolved
                         .get_or_init(|| async {
-                            canonicalize_for_skill_identity(
-                                file_system,
-                                &migrated_command_skills_root(plugin_root),
-                            )
-                            .await
+                            let root =
+                                canonicalize_for_skill_identity(file_system, &commands.path).await;
+                            PathUri::from_abs_path(&root)
                         })
-                        .await
-                        .clone(),
-                ),
-                _ => None,
-            };
-            (root_index, migrated_command_root, snapshot)
+                        .await;
+                }
+            }
+            // A separately scanned descendant still knows its canonical prefix if the parent failed.
+            let prefix = commands.map(|commands| CommandPrefix {
+                shared: &commands.resolved,
+                fallback: PathUri::from_abs_path(if nested_command_root {
+                    &snapshot.root
+                } else {
+                    &commands.path
+                }),
+            });
+            (root_index, prefix, snapshot)
         });
     }
     let mut indexed_snapshots = futures::stream::iter(loads)
@@ -154,7 +206,8 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
         snapshot
             .skills
             .retain(|skill| skill.matches_product_restriction_for_product(restriction_product));
-        if snapshot.skills.len() != count {
+        // A load error can hide a product-restricted sibling from the filter above.
+        if snapshot.skills.len() != count || !snapshot.errors.is_empty() {
             product_filtered_roots.insert(snapshot.root.clone());
         }
     }
@@ -162,13 +215,10 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
     let mut native_plugin_skill_names = HashMap::<String, HashSet<String>>::new();
     for skill in indexed_snapshots
         .iter()
-        .flat_map(|(_, migrated_command_root, snapshot)| {
-            snapshot.skills.iter().filter(|skill| {
-                !migrated_command_root.as_ref().is_some_and(|migrated_root| {
-                    skill
-                        .path_to_skills_md
-                        .starts_with(&PathUri::from_abs_path(migrated_root))
-                })
+        .flat_map(|(_, commands, snapshot)| {
+            let migrated = commands.as_ref().map(CommandPrefix::get);
+            snapshot.skills.iter().filter(move |skill| {
+                !migrated.is_some_and(|root| skill.path_to_skills_md.starts_with(root))
             })
         })
     {
@@ -179,14 +229,12 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
                 .insert(skill.name.clone());
         }
     }
-    for (_, migrated_command_root, snapshot) in &mut indexed_snapshots {
-        let Some(migrated_command_root) = migrated_command_root else {
+    for (_, commands, snapshot) in &mut indexed_snapshots {
+        let Some(migrated) = commands.as_ref().map(CommandPrefix::get) else {
             continue;
         };
         snapshot.skills.retain(|skill| {
-            !skill
-                .path_to_skills_md
-                .starts_with(&PathUri::from_abs_path(migrated_command_root))
+            !skill.path_to_skills_md.starts_with(migrated)
                 || skill.plugin_id.as_ref().is_none_or(|plugin_id| {
                     native_plugin_skill_names
                         .get(plugin_id)
@@ -200,6 +248,7 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
             .into_iter()
             .map(|(_, _, snapshot)| snapshot)
             .collect(),
+        system_index,
         rules,
     );
     outcome.product_filtered_roots = product_filtered_roots;
@@ -208,17 +257,32 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
 
 // Match same-named curated plugins by service ID. Never let a replacement
 // broaden invocation permissions or bypass a disabled system skill.
-fn dedup_bundled_skills(skills: &mut Vec<SkillMetadata>, rules: &codex_config::SkillConfigRules) {
+fn dedup_bundled_skills(
+    skills: &mut Vec<SkillMetadata>,
+    system_root: Option<&AbsolutePathBuf>,
+    system_root_timed_out: bool,
+    rules: &codex_config::SkillConfigRules,
+) {
     const REPLACEMENTS: &[(&str, &str)] =
         &[("review-agent", "plugins_6b0f3db8fa94819183ad2c18318fcd06")];
     for &(name, remote_id) in REPLACEMENTS {
         let bundled = |s: &SkillMetadata| s.scope == SkillScope::System && s.name == name;
         let fallback = skills.iter().find(|s| bundled(s));
-        let disabled = fallback.is_some_and(|s| {
-            rules
-                .resolve_disabled_paths([(name, &s.path_to_skills_md)])
-                .contains(&s.path_to_skills_md)
-        });
+        // A timed-out bundled skill still owns its name and path opt-outs.
+        let relative_path = Path::new(name).join(SKILLS_FILENAME);
+        let bundled_path = match fallback {
+            Some(skill) => Some(skill.path_to_skills_md.clone()),
+            None => system_root.map(|root| PathUri::from_abs_path(&root.join(&relative_path))),
+        };
+        let is_disabled =
+            |path: &PathUri| rules.resolve_disabled_paths([(name, path)]).contains(path);
+        // If the system root timed out, check possible canonical paths with the same rule order.
+        let disabled = bundled_path.as_ref().is_some_and(is_disabled)
+            || (system_root_timed_out
+                && rules.entries.iter().any(|rule| {
+                    matches!(&rule.selector, SkillConfigRuleSelector::Path(path)
+                        if path.to_path_buf().ends_with(&relative_path) && is_disabled(path))
+                }));
         let implicit = fallback.is_some_and(SkillMetadata::allows_implicit_invocation);
         let plugin = format!("{name}@openai-curated-remote");
         let hosted = format!("{name}:{name}");
@@ -245,6 +309,7 @@ fn dedup_bundled_skills(skills: &mut Vec<SkillMetadata>, rules: &codex_config::S
 
 fn merge_host_skill_root_snapshots(
     snapshots: Vec<HostSkillRootSnapshot>,
+    system_index: Option<usize>,
     rules: &codex_config::SkillConfigRules,
 ) -> SkillLoadOutcome {
     let mut skills = Vec::new();
@@ -255,6 +320,9 @@ fn merge_host_skill_root_snapshots(
     let mut agent_plugin_skill_paths = HashSet::new();
     let mut file_systems_by_skill_path = HashMap::<PathUri, EnvironmentAccessKey>::new();
 
+    let system_root = system_index.and_then(|index| snapshots.get(index));
+    let system_root_timed_out = system_root.is_some_and(|snapshot| snapshot.root_timed_out);
+    let system_root = system_root.map(|snapshot| snapshot.root.clone());
     for snapshot in snapshots {
         if !snapshot.skills.is_empty() && !skill_roots.contains(&snapshot.root) {
             skill_roots.push(snapshot.root.clone());
@@ -278,7 +346,12 @@ fn merge_host_skill_root_snapshots(
 
     let mut seen_paths = HashSet::new();
     skills.retain(|skill| seen_paths.insert(skill.path_to_skills_md.clone()));
-    dedup_bundled_skills(&mut skills, rules);
+    dedup_bundled_skills(
+        &mut skills,
+        system_root.as_ref(),
+        system_root_timed_out,
+        rules,
+    );
     let retained_paths = skills
         .iter()
         .map(|skill| skill.path_to_skills_md.clone())

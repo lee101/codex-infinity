@@ -26,6 +26,7 @@ use crate::external_agent_config_migration::flow::ExternalAgentConfigMigrationFl
 use crate::pager_overlay::TranscriptHistoryState;
 use crate::session_resume::cwds_differ;
 use codex_app_server_client::AppServerEvent;
+use codex_app_server_client::CloudRecoverySignInChanged;
 use codex_app_server_protocol::ThreadGoalStatus;
 use codex_app_server_protocol::ThreadStatus;
 #[cfg(target_os = "windows")]
@@ -632,10 +633,10 @@ impl App {
                 let result = tui.copy_transcript_selection(&text, crate::clipboard_copy::CopyFormat::PlainText);
                 self.chat_widget.show_selection_copy_result(result);
             }
-            AppEvent::OpenTranscriptExportFilePrompt { alternative_to } => {
+            AppEvent::OpenTranscriptExportFilePrompt { alternative_to, loaded_only } => {
                 match alternative_to {
-                    Some(path) => self.chat_widget.show_transcript_checkpoint_prompt(&path),
-                    None => self.chat_widget.show_transcript_export_file_prompt(),
+                    Some(path) => self.chat_widget.show_transcript_checkpoint_prompt(&path, loaded_only),
+                    None => self.chat_widget.show_transcript_export_file_prompt(loaded_only),
                 }
             }
             AppEvent::ResumeQueuedInput(hold) => {
@@ -2082,8 +2083,15 @@ impl App {
                 {
                     let snapshot = model_load && doc.model_loading() && app_server.backend_id() == backend_id;
                     if snapshot || doc.watch.as_ref().is_some_and(|watch| watch.request == request) {
-                        doc.path_actions.set_local_file(local_file.map(|file| file.for_preview(&result)));
-                        doc.loaded(result);
+                        if doc.is_cloud_file()
+                            && let Err(error) = &result
+                            && error.is::<CloudRecoverySignInChanged>()
+                        {
+                            self.cloud_account_access_lost(backend_id);
+                        } else {
+                            doc.path_actions.set_local_file(local_file.map(|file| file.for_preview(&result)));
+                            doc.loaded(result);
+                        }
                         tui.frame_requester().schedule_frame();
                     }
                 }
@@ -2298,13 +2306,7 @@ impl App {
             }
             AppEvent::GenerateRecap { thread_id } => {
                 if self.current_displayed_thread_id() == Some(thread_id) {
-                    if self.chat_widget.is_user_turn_pending_or_running() {
-                        self.chat_widget.add_error_message(
-                            "Wait for the current task to finish before running /recap.".to_string(),
-                        );
-                    } else {
-                        self.request_recap(app_server, thread_id, RecapTrigger::Manual);
-                    }
+                    self.request_recap(app_server, thread_id, RecapTrigger::Manual);
                 }
             }
             AppEvent::CheckRecap { thread_id } => {
@@ -2447,7 +2449,6 @@ impl App {
             | AppEvent::PersistModelSelection { .. }
             | AppEvent::PersistDaybreakSelection { .. }
             | AppEvent::SwitchToDaybreakModel { .. }
-            | AppEvent::DisableUnavailableDaybreak { .. }
             | AppEvent::SelectSessionModel { .. }
             | AppEvent::SaveQuickDial { .. }
             | AppEvent::OpenRealtimeSettings

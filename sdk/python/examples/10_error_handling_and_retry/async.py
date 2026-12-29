@@ -18,9 +18,9 @@ from openai_codex import (
     AsyncCodex,
     JsonRpcError,
     ServerBusyError,
+    TurnFailedError,
     is_retryable_error,
 )
-from openai_codex.types import TurnStatus
 
 ResultT = TypeVar("ResultT")
 
@@ -36,7 +36,7 @@ async def retry_on_overload_async(
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1")
 
-    delay = initial_delay_s
+    delay = min(initial_delay_s, max_delay_s)
     attempt = 0
     while True:
         attempt += 1
@@ -45,8 +45,8 @@ async def retry_on_overload_async(
         except Exception as exc:  # noqa: BLE001
             if attempt >= max_attempts or not is_retryable_error(exc):
                 raise
-            jitter = delay * jitter_ratio
-            sleep_for = min(max_delay_s, delay) + random.uniform(-jitter, jitter)
+            jitter = abs(delay * jitter_ratio)
+            sleep_for = random.uniform(delay - jitter, min(delay + jitter, max_delay_s))
             if sleep_for > 0:
                 await asyncio.sleep(sleep_for)
             delay = min(max_delay_s, delay * 2)
@@ -71,9 +71,8 @@ async def main() -> None:
         except JsonRpcError as exc:
             print(f"JSON-RPC error {exc.code}: {exc.message}")
             return
-
-        if result.status == TurnStatus.failed:
-            print("Turn failed:", result.error)
+        except TurnFailedError as exc:
+            print("Turn failed:", exc)
             return
 
         print("Text:", result.final_response)

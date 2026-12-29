@@ -19,6 +19,7 @@ pub(super) async fn try_submit_user_turn(
         turn_trigger,
         items,
         cloud_submission,
+        daybreak_paused,
         client_user_message_id,
         selected_cloud_threads,
         ..
@@ -37,7 +38,7 @@ pub(super) async fn try_submit_user_turn(
         && app.chat_widget.thread_id() == Some(thread_id)
     {
         app.statusline_metrics
-            .record_first_prompt(&app.config, &app.thread_views.current_mut().chat_widget);
+            .record_first_prompt(&app.thread_views.current_mut().chat_widget);
     }
     let intent = if *turn_trigger == "user" {
         match (*cloud_submission, app_server.thread_params_mode()) {
@@ -61,7 +62,12 @@ pub(super) async fn try_submit_user_turn(
     };
     let original_active = app.active_turn_id_for_thread(thread_id).await;
     let mut active = original_active.clone();
-    let preflight = |model: &str| app.daybreak_program_for_turn(thread_id, model);
+    let preflight = |model: &str| {
+        if *daybreak_paused {
+            return app.chat_widget.standard_retry_program(model).map(Some);
+        }
+        app.daybreak_program_for_turn(thread_id, model)
+    };
     let settings_supported = app_server.thread_settings_update_supported;
     let start_settings = || turn_start_settings(app, thread_id, op, settings_supported);
     let result = app_server

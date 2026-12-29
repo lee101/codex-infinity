@@ -12,6 +12,7 @@ use codex_config::types::McpServerConfig;
 use codex_config::types::OAuthCredentialsStoreMode;
 use codex_config::types::PluginsConfigToml;
 use codex_core::McpRefreshReason;
+use codex_core_plugins::MarketplaceSources;
 use codex_core_plugins::OPENAI_CURATED_MARKETPLACE_NAME;
 use codex_core_plugins::PluginListBackgroundTaskOptions;
 use codex_core_plugins::PluginMarketplaceContext;
@@ -199,14 +200,18 @@ fn share_context_for_source(
 
 fn convert_configured_marketplace_plugin_to_plugin_summary(
     plugin: codex_core_plugins::ConfiguredMarketplacePlugin,
+    manager: &codex_core_plugins::PluginsManager,
     shared_plugin_ids_by_local_path: &std::collections::BTreeMap<AbsolutePathBuf, String>,
 ) -> PluginSummary {
     let share_context = share_context_for_source(&plugin.source, shared_plugin_ids_by_local_path);
     PluginSummary {
+        installed_path: manager
+            .cached_plugin_path(&plugin.id, plugin.installed_version.as_deref())
+            .map(Into::into),
         id: plugin.id,
         remote_plugin_id: None,
         version: None,
-        local_version: plugin.local_version,
+        local_version: plugin.installed_version.or(plugin.local_version),
         installed: plugin.installed,
         installed_at: None,
         enabled: plugin.enabled,
@@ -227,12 +232,10 @@ fn convert_configured_marketplace_plugin_to_plugin_summary(
 
 fn remote_installed_plugin_visible_marketplaces(
     config: &Config,
-    use_remote_global_catalog: bool,
+    catalog: MarketplaceSources,
 ) -> Vec<&'static str> {
     let mut marketplaces = Vec::new();
-    if use_remote_global_catalog {
-        marketplaces.push(REMOTE_GLOBAL_MARKETPLACE_NAME);
-    }
+    marketplaces.extend(catalog.remote_marketplace());
     if config.features.enabled(Feature::RemotePlugin) {
         marketplaces.push(REMOTE_CREATED_BY_ME_MARKETPLACE_NAME);
     }
@@ -247,7 +250,7 @@ fn remote_installed_plugin_visible_marketplaces(
 
 fn filter_openai_curated_installed_conflicts(
     marketplaces: &mut Vec<PluginMarketplaceEntry>,
-    prefer_remote_curated_conflicts: bool,
+    catalog: MarketplaceSources,
 ) {
     let local_installed_plugin_names = marketplaces
         .iter()
@@ -268,11 +271,7 @@ fn filter_openai_curated_installed_conflicts(
     }
 
     for marketplace in marketplaces.iter_mut() {
-        if prefer_remote_curated_conflicts {
-            if !is_openai_curated_marketplace_name(&marketplace.name) {
-                continue;
-            }
-        } else if marketplace.name != REMOTE_GLOBAL_MARKETPLACE_NAME {
+        if !catalog.shadows_installed(&marketplace.name) {
             continue;
         }
         marketplace
@@ -612,8 +611,7 @@ impl PluginRequestProcessor {
         let include_created_by_me_remote = context.remote_plugins_enabled()
             && marketplace_kinds.contains(&PluginListMarketplaceKind::CreatedByMeRemote);
         let include_global_remote = context.remote_plugins_enabled() && !explicit_marketplace_kinds;
-        let use_remote_global_catalog =
-            include_global_remote && auth_mode.is_some_and(DomainAuthMode::uses_codex_backend);
+        let catalog = plugins_manager.marketplace_sources(include_global_remote, auth_mode);
         let remote_plugin_service_config =
             remote_plugin_service_config(&self.thread_manager, &config)?;
         let remote_catalog_cache_mode = if force_refetch {
@@ -628,9 +626,11 @@ impl PluginRequestProcessor {
             let shared_plugin_ids_by_local_path = load_shared_plugin_ids_by_local_path(&config)?;
             match tokio::task::spawn_blocking(move || {
                 let outcome = plugins_manager_for_marketplace_listing
-                    .list_marketplaces_for_context(
+                    .plugin_provider()
+                    .list_marketplaces(
+                        &plugins_manager_for_marketplace_listing,
                         &context_for_marketplace_listing,
-                        /*include_openai_curated*/ !use_remote_global_catalog,
+                        catalog,
                     )?;
                 let local_marketplaces = outcome.marketplaces.clone();
                 Ok::<
@@ -658,6 +658,7 @@ impl PluginRequestProcessor {
                                 .map(|plugin| {
                                     convert_configured_marketplace_plugin_to_plugin_summary(
                                         plugin,
+                                        &plugins_manager_for_marketplace_listing,
                                         &shared_plugin_ids_by_local_path,
                                     )
                                 })
@@ -726,9 +727,7 @@ impl PluginRequestProcessor {
         }
 
         let mut remote_sources = Vec::new();
-        if use_remote_global_catalog {
-            remote_sources.push(RemoteMarketplaceSource::Global);
-        }
+        remote_sources.extend(catalog.remote_source());
         if include_created_by_me_remote {
             remote_sources.push(RemoteMarketplaceSource::CreatedByMeRemote);
         }
@@ -755,7 +754,7 @@ impl PluginRequestProcessor {
             tokio::pin!(marketplaces);
             let outcome = tokio::select! {
                 outcome = &mut marketplaces => outcome,
-                ids = &mut featured, if use_remote_global_catalog => {
+                ids = &mut featured, if remote_sources.contains(&RemoteMarketplaceSource::Global) => {
                     featured_result = Some(ids);
                     marketplaces.await
                 }
@@ -869,10 +868,10 @@ impl PluginRequestProcessor {
         let auth = self.auth_manager.auth().await;
         let auth_mode = auth.as_ref().map(CodexAuth::api_auth_mode);
 
-        let use_remote_global_catalog = context.remote_plugins_enabled()
-            && auth_mode.is_some_and(DomainAuthMode::uses_codex_backend);
+        let catalog =
+            plugins_manager.marketplace_sources(context.remote_plugins_enabled(), auth_mode);
         let remote_installed_plugin_visible_marketplaces =
-            remote_installed_plugin_visible_marketplaces(&config, use_remote_global_catalog);
+            remote_installed_plugin_visible_marketplaces(&config, catalog);
         plugins_manager.maybe_start_remote_installed_plugin_bundle_sync(
             &context.global_config,
             auth.clone(),
@@ -886,6 +885,7 @@ impl PluginRequestProcessor {
                 &config,
                 &context,
                 install_suggestion_plugin_names,
+                catalog,
             )
             .await?;
 
@@ -903,7 +903,7 @@ impl PluginRequestProcessor {
                     .await?,
             );
         }
-        filter_openai_curated_installed_conflicts(&mut data, use_remote_global_catalog);
+        filter_openai_curated_installed_conflicts(&mut data, catalog);
 
         Ok(PluginInstalledResponse {
             marketplaces: data,
@@ -954,6 +954,7 @@ impl PluginRequestProcessor {
         config: &Config,
         context: &PluginMarketplaceContext,
         install_suggestion_plugin_names: HashSet<String>,
+        catalog: MarketplaceSources,
     ) -> Result<
         (
             Vec<PluginMarketplaceEntry>,
@@ -964,8 +965,11 @@ impl PluginRequestProcessor {
         let shared_plugin_ids_by_local_path = load_shared_plugin_ids_by_local_path(config)?;
         let context = context.clone();
         match tokio::task::spawn_blocking(move || {
-            let outcome = plugins_manager
-                .list_marketplaces_for_context(&context, /*include_openai_curated*/ true)?;
+            let outcome = plugins_manager.plugin_provider().list_installed_plugins(
+                &plugins_manager,
+                &context,
+                catalog,
+            )?;
             Ok::<
                 (
                     Vec<PluginMarketplaceEntry>,
@@ -987,6 +991,7 @@ impl PluginRequestProcessor {
                             .map(|plugin| {
                                 convert_configured_marketplace_plugin_to_plugin_summary(
                                     plugin,
+                                    &plugins_manager,
                                     &shared_plugin_ids_by_local_path,
                                 )
                             })
@@ -1197,10 +1202,15 @@ impl PluginRequestProcessor {
                 } else {
                     None
                 };
+                let plugin = &outcome.plugin;
+                let cached_version = plugin.local_version.as_deref().filter(|_| plugin.installed);
                 PluginDetail {
                     marketplace_name: outcome.marketplace_name,
                     marketplace_path: outcome.marketplace_path,
                     summary: PluginSummary {
+                        installed_path: plugins_manager
+                            .cached_plugin_path(&plugin.id, cached_version)
+                            .map(Into::into),
                         id: outcome.plugin.id,
                         remote_plugin_id: None,
                         version: None,
@@ -2368,21 +2378,25 @@ fn installed_remote_plugin_summary_to_info(
     plugin_policy: &PluginsConfigToml,
     manager: &codex_core_plugins::PluginsManager,
 ) -> PluginSummary {
-    let local_version = if summary.installed {
-        manager.local_remote_plugin_version(&summary.id, &summary.remote_plugin_id)
+    let installation = if summary.installed {
+        manager.matching_remote_installation(&summary.id, &summary.remote_plugin_id)
     } else {
         None
     };
-    remote_plugin_summary_to_info(summary, plugin_policy, local_version)
+    remote_plugin_summary_to_info(summary, plugin_policy, installation)
 }
 
 fn remote_plugin_summary_to_info(
     summary: RemoteCatalogPluginSummary,
     plugin_policy: &PluginsConfigToml,
-    local_version: Option<String>,
+    installation: Option<codex_core_plugins::store::ActivePluginInstallation>,
 ) -> PluginSummary {
     let enabled = summary.enabled && plugin_policy.allows_plugin(&summary.id);
+    let (local_version, installed_path) = installation
+        .map(|plugin| (plugin.version, plugin.root.into()))
+        .unzip();
     PluginSummary {
+        installed_path,
         id: summary.id,
         remote_plugin_id: Some(summary.remote_plugin_id),
         version: summary.version,
@@ -2462,12 +2476,12 @@ fn remote_plugin_detail_to_info(
     plugin_policy: &PluginsConfigToml,
     manager: &codex_core_plugins::PluginsManager,
 ) -> PluginDetail {
-    let (local_version, hooks) = if detail.summary.installed {
+    let (installation, hooks) = if detail.summary.installed {
         manager.local_remote_plugin_details(&detail.summary.id, &detail.summary.remote_plugin_id)
     } else {
         (None, Vec::new())
     };
-    let summary = remote_plugin_summary_to_info(detail.summary, plugin_policy, local_version);
+    let summary = remote_plugin_summary_to_info(detail.summary, plugin_policy, installation);
     let app_templates = detail
         .app_templates
         .into_iter()

@@ -1,19 +1,33 @@
 import path from "node:path";
 
 import { Codex } from "../src/codex";
-import type { CodexConfigObject } from "../src/codexOptions";
+import type { CodexConfigObject, CodexOptions } from "../src/codexOptions";
+import type { ThreadItem } from "../src/items";
+
+// Linux runners may rely on the bundled bubblewrap. Its startup warning
+// precedes the turn and consumes an item ID, even with an empty Codex home.
+export function isBubblewrapWarning(item: ThreadItem) {
+  return (
+    item.type === "error" &&
+    item.severity === "warning" &&
+    item.message.startsWith("Codex could not find bubblewrap on PATH.")
+  );
+}
 
 export const codexExecPath =
   process.env.CODEX_EXEC_PATH ??
   path.join(process.cwd(), "..", "..", "codex-rs", "target", "debug", "codex");
 
 type CreateTestClientOptions = {
+  codexPathOverride?: string;
   apiKey?: string;
   baseUrl?: string;
   config?: CodexConfigObject;
   configOverrides?: string[];
+  requiredPreToolUseHook?: CodexOptions["requiredPreToolUseHook"];
   env?: Record<string, string>;
   inheritEnv?: boolean;
+  toolConcurrency?: CodexOptions["toolConcurrency"];
 };
 
 export type TestClient = {
@@ -44,11 +58,13 @@ export function createTestClient(options: CreateTestClientOptions = {}): TestCli
   return {
     cleanup: () => {},
     client: new Codex({
-      codexPathOverride: codexExecPath,
+      codexPathOverride: options.codexPathOverride ?? codexExecPath,
       baseUrl: options.baseUrl,
       apiKey: options.apiKey,
       config: mergeTestConfig(options.baseUrl, options.config),
       configOverrides: options.configOverrides,
+      requiredPreToolUseHook: options.requiredPreToolUseHook,
+      toolConcurrency: options.toolConcurrency,
       env,
     }),
   };

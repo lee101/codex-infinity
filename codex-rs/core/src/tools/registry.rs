@@ -131,6 +131,11 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         None
     }
 
+    /// Original model declaration size, only for tools from portable plugins.
+    fn agent_plugin_spec_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Returns the MCP tool advertised by this runtime.
     fn mcp_tool_info(&self) -> Option<&codex_mcp::ToolInfo> {
         None
@@ -225,7 +230,7 @@ pub(super) fn with_updated_function_input(
                 preserve_hook_selector(
                     &mut updated_input,
                     field,
-                    serde_json::json!(environment.selection.environment_id),
+                    serde_json::json!(invocation.step_context.environment_name(environment)?),
                 )?;
             }
         }

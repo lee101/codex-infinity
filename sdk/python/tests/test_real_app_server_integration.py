@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from app_server_helpers import assert_quickstart_output
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES_DIR = ROOT / "examples"
@@ -494,19 +495,21 @@ def test_real_turn_interrupt_smoke(runtime_env: PreparedRuntimeEnv) -> None:
             from openai_codex import Codex
 
             with Codex() as codex:
-                thread = codex.thread_start(
-                    model="gpt-5.4",
-                    config={"model_reasoning_effort": "high"},
-                )
+                thread = codex.thread_start()
                 turn = thread.turn("Count from 1 to 200 with commas.")
-                turn.interrupt()
+                status = None
+                for event in turn.stream():
+                    if event.method == "turn/started":
+                        turn.interrupt()
+                    elif event.method == "turn/completed":
+                        status = event.payload.turn.status.value
                 follow_up = thread.turn("Say 'ok' only.").run()
-                print(json.dumps({"status": follow_up.status.value}))
+                print(json.dumps({"interrupted_turn": status, "follow_up": follow_up.status.value}))
             """
         ),
     )
 
-    assert data["status"] in {"completed", "failed"}
+    assert data == {"interrupted_turn": "interrupted", "follow_up": "completed"}
 
 
 @pytest.mark.parametrize(("folder", "script"), EXAMPLE_CASES)
@@ -527,8 +530,7 @@ def test_real_examples_run_and_assert(
     out = result.stdout
 
     if folder == "01_quickstart_constructor":
-        assert "Server:" in out and "Items:" in out and "Text:" in out
-        assert "Server: unknown" not in out
+        assert_quickstart_output(out)
     elif folder == "02_turn_run":
         assert "thread_id:" in out and "turn_id:" in out and "status:" in out
         assert "items.count:" in out
@@ -565,5 +567,5 @@ def test_real_examples_run_and_assert(
             "selected.model:" in out and "agent.message.params:" in out and "items.params:" in out
         )
     elif folder == "14_turn_controls":
-        assert "steer.result:" in out and "steer.final.status:" in out
-        assert "interrupt.result:" in out and "interrupt.final.status:" in out
+        assert "steer.result:" in out and "steer.final.status: completed" in out
+        assert "interrupt.result:" in out and "interrupt.final.status: interrupted" in out

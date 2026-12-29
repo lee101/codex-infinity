@@ -115,6 +115,7 @@ pub use runtime::is_sqlite_full_error;
 pub use runtime::is_sqlite_lock_error;
 pub use runtime::model_ids::MemoryModelIdStore;
 pub use runtime::model_ids::ModelIdStoreFuture;
+pub use runtime::model_ids::NamespacePolicy;
 pub use runtime::model_ids::SessionModelIdMapping;
 pub use runtime::model_ids::SessionModelIdStore;
 pub use runtime::open_thread_history_db;

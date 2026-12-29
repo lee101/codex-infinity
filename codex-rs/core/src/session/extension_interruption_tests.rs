@@ -2,10 +2,9 @@
 #![cfg(test)]
 
 use super::*;
-use crate::session::tests::HeldStepTask;
 use crate::session::tests::make_session_and_context_with_rx;
 use crate::session::tests::make_thread_for_session;
-use crate::state::TaskKind;
+use crate::state::TurnKind;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use opentelemetry::trace::TracerProvider;
@@ -35,13 +34,10 @@ async fn interrupt_with_warning_exports_turn_profile_under_caller_span() -> anyh
     let _subscriber_guard = tracing::subscriber::set_default(subscriber);
     let (session, turn, events) = make_session_and_context_with_rx().await;
     session
-        .spawn_task(
+        .spawn_held_turn(
             Arc::clone(&turn),
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Regular,
-                finish: Arc::new(Notify::new()),
-            },
+            TurnKind::Regular,
+            Arc::new(Notify::new()),
         )
         .await;
     turn.turn_timing_state
@@ -113,13 +109,10 @@ async fn interrupt_with_warning_exports_turn_profile_under_caller_span() -> anyh
 async fn interrupt_if_no_pending_input_handles_cancelled_submission() {
     let (session, turn_context, rx_event) = make_session_and_context_with_rx().await;
     session
-        .spawn_task(
+        .spawn_held_turn(
             Arc::clone(&turn_context),
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Regular,
-                finish: Arc::new(Notify::new()),
-            },
+            TurnKind::Regular,
+            Arc::new(Notify::new()),
         )
         .await;
     let cancellation_token = session
@@ -128,7 +121,7 @@ async fn interrupt_if_no_pending_input_handles_cancelled_submission() {
         .await
         .as_ref()
         .expect("active turn")
-        .task()
+        .running()
         .expect("active task")
         .cancellation_token
         .clone();
@@ -155,7 +148,7 @@ async fn interrupt_if_no_pending_input_handles_cancelled_submission() {
     );
     assert!(!rx_sub.is_closed());
     assert_eq!(rx_sub.len(), 1);
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
 }
 
 #[tokio::test]

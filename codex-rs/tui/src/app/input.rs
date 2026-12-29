@@ -39,9 +39,13 @@ impl App {
         }
     }
 
-    pub(super) fn resolve_key_layout(&self, tui: &tui::Tui, key: KeyEvent) -> KeyEvent {
+    pub(super) fn resolve_key_layout(
+        &self,
+        tui: &tui::Tui,
+        key: KeyEvent,
+    ) -> (KeyEvent, BaseCommandCopy) {
         self.keymap
-            .resolve_layout(key, &self.key_chord_matcher, || {
+            .resolve_layout_with_copy(key, &self.key_chord_matcher, || {
                 self.key_chord_contexts(tui)
             })
     }
@@ -99,8 +103,12 @@ impl App {
                         .is_none()
                 })
         };
-        // Legacy terminals encode Alt+character and Escape+character identically. Active
-        // bindings and either stroke of a chord win; inactive bindings do not consume input.
+        // Legacy terminals encode Alt+character and Escape+character identically.
+        // Keep Esc h/l as Vim motions unless the user explicitly binds them.
+        let global = &self.local_settings.tui.keymap.global;
+        let implicit_navigation = active_contexts.allows_view_navigation()
+            && ((global.back.is_none() && self.keymap.app.back.is_pressed(key_event))
+                || (global.forward.is_none() && self.keymap.app.forward.is_pressed(key_event)));
         cfg!(unix)
             && !self.enhanced_keys_supported
             && !self.overlay_owns_input()
@@ -111,7 +119,7 @@ impl App {
             && (key_event.modifiers == KeyModifiers::ALT
                 || key_event.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT))
             && !self.fixed_composer_shortcut(key_event)
-            && !self.keymap.has_single_binding(key_event, active_contexts)
+            && (implicit_navigation || !self.keymap.has_single_binding(key_event, active_contexts))
             && match self.key_chord_matcher.clone().advance(
                 key_event,
                 &self.keymap.chords,
@@ -133,6 +141,15 @@ impl App {
         &mut self,
         tui: &mut tui::Tui,
         key_event: KeyEvent,
+    ) -> Option<KeyEvent> {
+        self.route_key_chord_event_with_copy(tui, key_event, BaseCommandCopy::Allowed)
+    }
+
+    pub(super) fn route_key_chord_event_with_copy(
+        &mut self,
+        tui: &mut tui::Tui,
+        key_event: KeyEvent,
+        base_command_copy: BaseCommandCopy,
     ) -> Option<KeyEvent> {
         self.routed_key_activation = None;
         self.expire_pending_key_chord(tui);
@@ -160,26 +177,27 @@ impl App {
             return None;
         }
         let contexts = self.key_chord_contexts(tui);
-        let select_mode_chord = self.select_mode_owns_chord(tui, key_event);
+        let selection_key = base_command_copy.selection_key(key_event);
+        let select_mode_chord = self.select_mode_owns_chord(tui, selection_key);
         if (self
             .overlay
             .as_ref()
             .and_then(Overlay::input_transcript)
-            .is_some_and(|view| view.owns_interaction_key(key_event))
+            .is_some_and(|view| view.owns_interaction_key(selection_key))
             || (tui.is_owned_screen()
                 && self.overlay.is_none()
                 && !self.focused_sidebar_chooser(tui)
                 && self.chat_widget.no_modal_or_popup_active()
                 && self.focused_document().map_or_else(
                     || {
-                        self.transcript_view.owns_interaction_key(key_event)
+                        self.transcript_view.owns_interaction_key(selection_key)
                             && (self.transcript_view.has_active_interaction()
                                 || self.backtrack.overlay_preview_active
                                 || crate::transcript_view::JumpTarget::from_key(key_event)
                                     .is_none())
                     },
                     |document| {
-                        document.owns_interaction_key(key_event)
+                        document.owns_interaction_key(selection_key)
                             && (!document.allows_tab_shortcut(key_event, &self.keymap)
                                 || crate::transcript_view::JumpTarget::from_key(key_event)
                                     .is_none())
@@ -265,7 +283,7 @@ impl App {
         if let KeyChordMatch::Pending(prefix) = matched
             && self.inactive_pane_prefix(prefix, contexts)
             && (self.fixed_composer_shortcut(key_event)
-                || self.transcript_view.owns_interaction_key(key_event))
+                || self.transcript_view.owns_interaction_key(selection_key))
         {
             self.cancel_pending_key_chord();
             return Some(key_event);
@@ -431,7 +449,9 @@ impl App {
             && let Some(view) = &self.agents_overview.workspace.view
         {
             use crate::bottom_pane::BottomPaneView;
-            return view.keymap_contexts().with_voice_toggle(&self.keymap);
+            return view
+                .active_keymap_contexts()
+                .with_voice_toggle(&self.keymap);
         }
         use crate::keymap::KeymapContext;
         use crate::keymap::KeymapContextSet;
@@ -456,7 +476,9 @@ impl App {
         if self.chat_widget.no_modal_or_popup_active()
             && let Some(doc) = self.focused_document()
         {
-            return if doc.path_actions.scroll.is_some() || doc.directory().is_some() {
+            return if doc.directory().is_some() && doc.path_actions.can_reveal_folder() {
+                KeymapContextSet::sidebar_folder()
+            } else if doc.path_actions.scroll.is_some() || doc.directory().is_some() {
                 KeymapContextSet::new(KeymapContext::List)
             } else if doc.is_search_editing() {
                 KeymapContextSet::new(KeymapContext::Editor)
@@ -496,9 +518,9 @@ impl App {
                     .displayed_docked_agent()
                     .is_some_and(|(_, agent)| self.agents().is_parent_owned(agent))
             {
-                contexts.with_chat_scroll()
+                contexts.with_chat_scroll().with_view_navigation()
             } else {
-                contexts
+                contexts.with_view_navigation()
             };
             if voice_available {
                 contexts.with(KeymapContext::Voice)
